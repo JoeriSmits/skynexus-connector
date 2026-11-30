@@ -1,0 +1,380 @@
+//! The Remote API's messages (wire protocol 1), cut down on arrival to the
+//! few fields SkyNexus uses: one handlerData patch is 1.7 MB, so nothing of
+//! a raw message is kept. Lenient by design: unknown types and keys are
+//! ignored, and a payload of the wrong type counts as not sent, so it can
+//! never clear good state.
+
+use serde_json::Value;
+
+use super::detect::Hello;
+
+/// `None`: the message did not carry it. `Some(None)`: GSX removed it
+/// (`null`). `Some(Some(_))`: its new value, the whole payload.
+pub type Change<T> = Option<Option<T>>;
+
+/// How far something is: passengers or ULDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    pub done: u32,
+    pub total: u32,
+}
+
+impl Count {
+    pub fn full(self) -> bool {
+        self.done >= self.total
+    }
+}
+
+/// The cargo of a service: the sum over its holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cargo {
+    pub sum: Count,
+    /// Every hold is full.
+    pub full: bool,
+}
+
+/// GSX raw states in which a service runs: requested, performing, completing.
+pub fn active(state: u8) -> bool {
+    matches!(state, 4 | 5 | 7)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Service {
+    pub id: String,
+    /// GSX raw state: 1 available, 2 unavailable, 3 bypassed, 4 requested,
+    /// 5 performing, 6 completed, 7 completing. 0 when unreadable.
+    pub state: u8,
+    pub can_trigger: bool,
+    pub pax: Option<Count>,
+    pub cargo: Option<Cargo>,
+    pub phase: Option<String>,
+}
+
+/// `handlerData`: where the aircraft is, and what it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handler {
+    /// The airport's ICAO code; None away from an airport GSX handles.
+    pub airport: Option<String>,
+    /// The parkings' `uiGateName`, as GSX has them (padded).
+    pub parkings: Vec<String>,
+    pub gate: Option<String>,
+    pub gate_type: Option<String>,
+    /// The aircraft's ICAO type.
+    pub aircraft: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Simbrief {
+    pub status: Option<String>,
+    pub gen: Option<u64>,
+}
+
+/// What a snapshot or a patch changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Update {
+    pub services: Change<Vec<Service>>,
+    pub handler: Change<Handler>,
+    pub simbrief: Change<Simbrief>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    /// Also sent again on an open connection, when GSX attaches to the sim.
+    Hello(Hello),
+    Update(Update),
+    /// `event {topic: "engine"}`: whether GSX runs.
+    Engine(bool),
+    /// Nothing SkyNexus uses.
+    Other,
+}
+
+impl Msg {
+    pub fn parse(v: &Value) -> Msg {
+        let of = |k: &str| v.get(k).and_then(Value::as_str);
+        match of("type") {
+            Some("hello") => parse_hello(v).map_or(Msg::Other, Msg::Hello),
+            Some("snapshot") => snapshot(v),
+            Some("patch") => patch(v),
+            Some("event") if of("topic") == Some("engine") => v
+                .get("gsxRunning")
+                .and_then(Value::as_bool)
+                .map_or(Msg::Other, Msg::Engine),
+            _ => Msg::Other,
+        }
+    }
+}
+
+/// Parses a `hello` message; None when it is not one we understand. Without
+/// `gsxRunning` GSX counts as running.
+pub fn parse_hello(v: &Value) -> Option<Hello> {
+    if v.get("type")?.as_str()? != "hello" {
+        return None;
+    }
+    // A number, or the same number as a digit string.
+    let protocol = match v.get("protocol")? {
+        Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        _ => return None,
+    };
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool);
+    Some(Hello::Valid {
+        protocol,
+        auth_required: flag("authRequired").unwrap_or(false),
+        gsx_running: flag("gsxRunning").unwrap_or(true),
+    })
+}
+
+/// The payloads are top-level keys of the message. One without services and
+/// handlerData is empty (GSX sends it before it runs) and says nothing.
+fn snapshot(v: &Value) -> Msg {
+    let u = Update {
+        services: v.get("services").and_then(services),
+        handler: v.get("handlerData").and_then(handler),
+        simbrief: v.get("simbrief").and_then(simbrief),
+    };
+    if u.services.is_none() && u.handler.is_none() {
+        return Msg::Other;
+    }
+    Msg::Update(u)
+}
+
+/// `{path, value}`: the new value of one whole top-level key.
+fn patch(v: &Value) -> Msg {
+    let (Some(path), Some(value)) = (v.get("path").and_then(Value::as_str), v.get("value")) else {
+        return Msg::Other;
+    };
+    let mut u = Update::default();
+    match path {
+        "/services" => u.services = services(value),
+        "/handlerData" => u.handler = handler(value),
+        "/simbrief" => u.simbrief = simbrief(value),
+        _ => {}
+    }
+    if u == Update::default() {
+        return Msg::Other;
+    }
+    Msg::Update(u)
+}
+
+/// A whole number of 0 or more.
+fn num(v: Option<&Value>) -> Option<u32> {
+    let v = v?;
+    let n = match v.as_u64() {
+        Some(n) => n,
+        None => v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0)? as u64,
+    };
+    u32::try_from(n).ok()
+}
+
+/// Text with something in it, as GSX has it (not trimmed).
+fn text(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?;
+    (!s.trim().is_empty()).then(|| s.to_string())
+}
+
+fn count(v: &Value) -> Option<Count> {
+    Some(Count {
+        done: num(v.get("done"))?,
+        total: num(v.get("total"))?,
+    })
+}
+
+fn cargo(v: &Value) -> Option<Cargo> {
+    let holds: Vec<Count> = v.as_array()?.iter().filter_map(count).collect();
+    if holds.is_empty() {
+        return None;
+    }
+    let sum = |f: fn(&Count) -> u32| holds.iter().map(f).fold(0u32, u32::saturating_add);
+    Some(Cargo {
+        sum: Count {
+            done: sum(|c| c.done),
+            total: sum(|c| c.total),
+        },
+        full: holds.iter().all(|c| c.full()),
+    })
+}
+
+fn service(v: &Value) -> Option<Service> {
+    let detail = v.get("detail");
+    let of = |k: &str| detail.and_then(|d| d.get(k));
+    Some(Service {
+        id: v.get("id")?.as_str()?.to_string(),
+        state: num(v.get("stateRaw")).and_then(|n| u8::try_from(n).ok()).unwrap_or(0),
+        can_trigger: v.get("canTrigger").and_then(Value::as_bool).unwrap_or(false),
+        pax: of("pax").and_then(count),
+        cargo: of("cargo").and_then(cargo),
+        phase: text(of("phase")),
+    })
+}
+
+fn services(v: &Value) -> Change<Vec<Service>> {
+    if v.is_null() {
+        return Some(None);
+    }
+    let list = v.as_array()?;
+    let got: Vec<Service> = list.iter().filter_map(service).collect();
+    // A list of which nothing can be read is not an empty list.
+    (list.is_empty() || !got.is_empty()).then_some(Some(got))
+}
+
+fn handler(v: &Value) -> Change<Handler> {
+    if v.is_null() {
+        return Some(None);
+    }
+    v.as_object()?;
+    let at = |p: &str| v.pointer(p);
+    let parkings = at("/airport/parkings").and_then(Value::as_array);
+    Some(Some(Handler {
+        airport: text(at("/airport/icao")),
+        parkings: parkings
+            .into_iter()
+            .flatten()
+            .filter_map(|p| text(p.get("uiGateName")))
+            .collect(),
+        gate: text(at("/gate/uiGateName")),
+        gate_type: text(at("/gate/uiType")),
+        aircraft: text(at("/aircraft/icaoType")),
+    }))
+}
+
+fn simbrief(v: &Value) -> Change<Simbrief> {
+    if v.is_null() {
+        return Some(None);
+    }
+    v.as_object()?;
+    Some(Some(Simbrief {
+        status: text(v.get("status")),
+        gen: v.get("gen").and_then(Value::as_u64),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn update(v: Value) -> Update {
+        match Msg::parse(&v) {
+            Msg::Update(u) => u,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn one(svc: Value) -> Service {
+        let u = update(json!({"type":"patch","path":"/services","value":[svc]}));
+        u.services.unwrap().unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_hello_without_gsx_running_counts_as_running() {
+        let hello = |v: Value| parse_hello(&v);
+        let want = |gsx_running| {
+            Some(Hello::Valid {
+                protocol: 1,
+                auth_required: false,
+                gsx_running,
+            })
+        };
+        assert_eq!(hello(json!({"type":"hello","protocol":1})), want(true));
+        assert_eq!(
+            hello(json!({"type":"hello","protocol":1,"gsxRunning":false})),
+            want(false)
+        );
+        assert_eq!(hello(json!({"type":"hello","protocol":1,"gsxRunning":"x"})), want(true));
+    }
+
+    #[test]
+    fn the_protocol_may_be_a_digit_string() {
+        let cases = [
+            (json!("1"), Some(1)),
+            (json!("12"), Some(12)),
+            (json!(1), Some(1)),
+            (json!("2a"), None),
+            (json!("-1"), None),
+            (json!(""), None),
+            (json!(2.5), None),
+            (json!(null), None),
+        ];
+        for (p, want) in cases {
+            let got = match parse_hello(&json!({"type":"hello","protocol":p})) {
+                Some(Hello::Valid { protocol, .. }) => Some(protocol),
+                _ => None,
+            };
+            assert_eq!(got, want, "{p}");
+        }
+    }
+
+    #[test]
+    fn null_removes_and_the_wrong_type_is_not_sent() {
+        for path in ["/services", "/handlerData", "/simbrief"] {
+            let u = update(json!({"type":"patch","path":path,"value":null}));
+            let removed = [
+                u.services == Some(None),
+                u.handler == Some(None),
+                u.simbrief == Some(None),
+            ];
+            assert_eq!(removed.iter().filter(|r| **r).count(), 1, "{path}");
+            let wrong = Msg::parse(&json!({"type":"patch","path":path,"value":"nope"}));
+            assert_eq!(wrong, Msg::Other, "{path}");
+        }
+        let junk = json!({"type":"patch","path":"/services","value":[1, {"x":2}, null]});
+        assert_eq!(Msg::parse(&junk), Msg::Other, "nothing readable in the list");
+        let deep = json!({"type":"patch","path":"/services/0/stateRaw","value":5});
+        assert_eq!(Msg::parse(&deep), Msg::Other, "only whole top-level keys");
+    }
+
+    #[test]
+    fn a_snapshot_without_services_and_handler_data_is_empty() {
+        assert_eq!(Msg::parse(&json!({"v":1,"type":"snapshot","ts":1})), Msg::Other);
+        let sb = json!({"type":"snapshot","state":3,"simbrief":{"status":"ok","gen":1}});
+        assert_eq!(Msg::parse(&sb), Msg::Other);
+        // No numeric `state` needed.
+        let u = update(json!({"type":"snapshot","services":[]}));
+        assert_eq!((u.services, u.handler), (Some(Some(vec![])), None));
+    }
+
+    #[test]
+    fn cargo_is_the_sum_over_the_holds() {
+        let hold = |done: u32, total: u32| json!({"hold":"x","done":done,"total":total,"unit":"ULDs"});
+        let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{
+            "pax":{"done":4,"total":11},"cargo":[hold(1, 1), hold(2, 5)]}}));
+        assert_eq!(s.pax, Some(Count { done: 4, total: 11 }));
+        let want = Count { done: 3, total: 6 };
+        assert_eq!(s.cargo, Some(Cargo { sum: want, full: false }));
+        // One hold over its total does not make up for the other.
+        let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":[hold(4, 2), hold(1, 2)]}}));
+        assert!(!s.cargo.unwrap().full);
+        for odd in [json!([]), json!("x"), json!([{"done":-1,"total":2}, {"done":1}])] {
+            let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":odd}}));
+            assert_eq!(s.cargo, None);
+        }
+    }
+
+    #[test]
+    fn odd_service_fields_read_as_absent() {
+        let s = one(json!({"id":"Boarding","stateRaw":"5","canTrigger":1,"detail":[]}));
+        let want = Service {
+            id: "Boarding".into(),
+            state: 0,
+            can_trigger: false,
+            pax: None,
+            cargo: None,
+            phase: None,
+        };
+        assert_eq!(s, want);
+        assert_eq!(one(json!({"id":"GPU","stateRaw":300})).state, 0);
+        assert_eq!(one(json!({"id":"GPU","stateRaw":5.0})).state, 5);
+        let s = one(json!({"id":"GPU","stateRaw":5,"detail":{"pax":{"done":1.5,"total":2}}}));
+        assert_eq!(s.pax, None);
+    }
+
+    #[test]
+    fn only_an_engine_event_with_a_bool_says_whether_gsx_runs() {
+        let ev = |topic: &str, r: Value| Msg::parse(&json!({"type":"event","topic":topic,"gsxRunning":r}));
+        assert_eq!(ev("engine", json!(true)), Msg::Engine(true));
+        assert_eq!(ev("engine", json!(false)), Msg::Engine(false));
+        assert_eq!(ev("engine", json!("yes")), Msg::Other);
+        assert_eq!(ev("menu", json!(true)), Msg::Other);
+        assert_eq!(Msg::parse(&json!({"type":"event","topic":"engine"})), Msg::Other);
+    }
+}

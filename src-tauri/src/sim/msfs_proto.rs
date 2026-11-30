@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::rate::RateMode;
+use super::SimExtras;
 use crate::frame::units::LB_TO_KG;
 use crate::frame::{infer_on_ground, valid_position, Own, Traffic};
 
@@ -205,28 +206,36 @@ pub fn decode_title(d: &[u8]) -> Option<String> {
 
 /// GSX Pro's L:vars, in a definition of their own so that a failure here
 /// never touches own-ship reading: couatl started, passengers boarding in
-/// total, passengers. L:vars are added by name with the `L:` prefix (SU12+).
-pub const GSX_DATUMS: [Datum; 3] = [
+/// total, passengers, cargo boarding percent. L:vars are added by name with
+/// the `L:` prefix (SU12+).
+pub const GSX_DATUMS: [Datum; 4] = [
     f64d("L:FSDT_GSX_COUATL_STARTED", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS_BOARDING_TOTAL", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS", "number", 0.0),
+    f64d("L:FSDT_GSX_BOARDING_CARGO_PERCENT", "number", 0.0),
 ];
-pub const GSX_DATA_LEN: usize = 3 * 8;
+pub const GSX_DATA_LEN: usize = GSX_DATUMS.len() * 8;
 
-/// A GSX L:var block as (couatl started, pax boarding total, pax). Counts
-/// are rounded and clamped; NaN or negative reads as 0.
-pub fn decode_gsx(d: &[u8]) -> Option<(bool, u32, u32)> {
+/// A GSX L:var block. Counts are rounded and clamped, the percentage to
+/// 100; NaN or negative reads as 0. All None when the block is too short.
+pub fn decode_gsx(d: &[u8]) -> SimExtras {
     if d.len() < GSX_DATA_LEN {
-        return None;
+        return SimExtras::default();
     }
-    let count = |v: f64| {
-        if v.is_finite() && v > 0.0 {
+    let count = |off: usize| {
+        let v = f64_at(d, off)?;
+        Some(if v.is_finite() && v > 0.0 {
             v.round().min(u32::MAX as f64) as u32
         } else {
             0
-        }
+        })
     };
-    Some((f64_at(d, 0)? >= 0.5, count(f64_at(d, 8)?), count(f64_at(d, 16)?)))
+    SimExtras {
+        couatl_started: f64_at(d, 0).map(|v| v >= 0.5),
+        pax_board: count(8),
+        pax_total: count(16),
+        cargo_pct: count(24).map(|p| p.min(100) as u8),
+    }
 }
 
 fn u32_at(b: &[u8], off: usize) -> Option<u32> {
@@ -433,12 +442,25 @@ pub(crate) mod tests {
 
     #[test]
     fn gsx_block_decodes_and_clamps() {
-        let mut d = Vec::new();
-        for v in [1.0f64, 12.4, -3.0] {
-            d.extend_from_slice(&v.to_le_bytes());
-        }
-        assert_eq!(decode_gsx(&d), Some((true, 12, 0)));
-        assert_eq!(decode_gsx(&d[..16]), None);
+        let bytes = |vals: [f64; 4]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let want = |started, board, total, pct| SimExtras {
+            couatl_started: Some(started),
+            pax_board: Some(board),
+            pax_total: Some(total),
+            cargo_pct: Some(pct),
+        };
+        let d = bytes([1.0, 12.4, -3.0, 34.6]);
+        assert_eq!(decode_gsx(&d), want(true, 12, 0, 35));
+        assert_eq!(
+            decode_gsx(&bytes([0.0, 1.0, 2.0, 250.0])),
+            want(false, 1, 2, 100),
+            "at most 100"
+        );
+        assert_eq!(
+            decode_gsx(&bytes([0.0, f64::NAN, f64::INFINITY, f64::NAN])),
+            want(false, 0, 0, 0)
+        );
+        assert_eq!(decode_gsx(&d[..24]), SimExtras::default(), "too short");
     }
 
     #[test]

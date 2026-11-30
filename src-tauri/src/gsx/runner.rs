@@ -7,12 +7,20 @@
 //!   reads only the hello and sends nothing; a socket that is not read is
 //!   closed with a Close frame. An installed GSX is always dialled: a valid
 //!   hello wins over `L:FSDT_GSX_COUATL_STARTED`.
-//! - POSTs `{health: {code, connectorVersion, schema: 1, gsxVersion?, reading}}`
-//!   only when (code, gsxVersion, reading) changed, and once after sign-in.
-//!   The last accepted value is kept on disk with a fingerprint of the
+//! - GSX's port answers before GSX runs, and says so (`gsxRunning`). Such a
+//!   socket is kept and read, but the health is `GSX_NOT_RUNNING`, no block
+//!   goes out and commands are `not_reading`. An `engine` event or another
+//!   hello on the same socket says when GSX starts (a snapshot is asked for,
+//!   every 10 s and at most 6 times more until everything is there) or
+//!   stops (the state and the block are cleared); either is posted at once.
+//! - POSTs `{health: {code, connectorVersion, schema: 1, reading}}` only
+//!   when (code, reading) changed, and once after sign-in or an update. The
+//!   last accepted value is kept on disk with a fingerprint of the
 //!   credential, so a restart without a change posts nothing. A GSX that is
 //!   not up yet in the first [`GsxTiming::settle`] after MSFS connected is
-//!   not posted: Couatl starts some seconds after the flight loads.
+//!   not posted: Couatl starts some seconds after the flight loads. For as
+//!   long after a socket dropped, a port that refuses is a GSX that
+//!   restarts (`GSX_NOT_RUNNING`), not one without the Remote API.
 //! - Nothing is read or posted before the first ticket (or after sign-out
 //!   until the next one).
 //! - Reads while `features.gsx && features.gsxRead && tray`, signed in and
@@ -22,6 +30,7 @@
 //!   ([`frame_json`]). Only the read loop subscribes (to `state`). A socket
 //!   that drops, the subscription included, is redialled after 2 s, doubling
 //!   to 30 s while sessions keep dropping, back to 2 s after one of 60 s.
+//!   What got done ([`Latch`]) outlives the socket, until MSFS is gone.
 //! - A 503 `disabled` stops posting until the next ticket; a 401 until the
 //!   credential changes; a 400 is not resent for the same health. Any other
 //!   failure (404, 5xx, network) holds that health for 30 s, doubling to
@@ -31,13 +40,13 @@
 //!   read switch until the next ticket; `gsx.gate` and `gsx.simbrief` run
 //!   in the read loop, one at a time, and their result rides on the blocks
 //!   as `last`. A gate GSX does not list is `unknown_gate`; nothing runs
-//!   while GSX is not read.
+//!   while GSX is not read or not running.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
@@ -45,8 +54,11 @@ use tokio::time::{sleep_until, Instant};
 use super::block::{block, parkings, CmdResult, Emitter, GsxBlock, GsxParkings};
 use super::client::GsxClient;
 use super::commands::{execute, parse_cmd, refused, resolve_gate, Cmd, BUSY, NOT_READING};
-use super::detect::{classify, GsxCode, Hello};
+use super::detect::{classify, GsxCode};
+use super::latch::Latch;
+use super::msg::Msg;
 use super::state::GsxState;
+use super::timeline::Timeline;
 use crate::api::{ApiClient, ApiError};
 use crate::config::{credential_fingerprint, load_gsx_posted, save_gsx_posted, GsxPosted};
 use crate::frame::{Frame, SimKind};
@@ -54,8 +66,6 @@ use crate::sim::SimExtras;
 
 /// The health object's schema version.
 pub const HEALTH_SCHEMA: u8 = 1;
-/// The server's cap on `gsxVersion`, in UTF-16 code units.
-const MAX_VERSION: usize = 24;
 /// The longest `Retry-After` honoured from the GSX route.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Commands queued for the read loop; it drains them even while busy.
@@ -63,6 +73,17 @@ const READER_QUEUE: usize = 4;
 /// A gate or SimBrief command that waited longer than this since the relay
 /// delivered it is dropped, not run late.
 const MAX_CMD_AGE: Duration = Duration::from_secs(10);
+
+/// While GSX runs but has not sent everything, a snapshot is asked for again
+/// this often, at most [`MAX_POLLS`] times.
+const POLL_EVERY: Duration = Duration::from_secs(10);
+const MAX_POLLS: u8 = 6;
+/// GSX only sends data when it runs: data for this long without the event
+/// that says so counts as running.
+const RUNS_AFTER: Duration = Duration::from_secs(5);
+
+/// The time now in epoch ms, for the times on the block.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// What the frame builder puts on the next frames: the block and GSX's
 /// gate list for its airport.
@@ -140,6 +161,7 @@ pub struct GsxRunnerCfg {
     pub timing: GsxTiming,
     /// The relay's `cmd` messages, unparsed, with the time each arrived.
     pub cmds: mpsc::Receiver<(Instant, Value)>,
+    pub clock: Clock,
 }
 
 fn code_str(c: GsxCode) -> &'static str {
@@ -152,25 +174,14 @@ fn code_str(c: GsxCode) -> &'static str {
     }
 }
 
-/// GSX's `engine` string as the server takes it (1..24 UTF-16 units, no
-/// control chars); anything else is left out rather than cut.
-fn version_of(engine: &str) -> Option<String> {
-    let v = engine.trim();
-    let ok = !v.is_empty() && v.encode_utf16().count() <= MAX_VERSION && !v.chars().any(char::is_control);
-    ok.then(|| v.to_string())
-}
-
-/// The POST body. `gsxVersion` is left out when there is none, never null.
+/// The POST body.
 fn body(p: &GsxPosted) -> Value {
-    let mut h = Map::new();
-    h.insert("code".into(), json!(code_str(p.code)));
-    h.insert("connectorVersion".into(), json!(env!("CARGO_PKG_VERSION")));
-    h.insert("schema".into(), json!(HEALTH_SCHEMA));
-    if let Some(v) = &p.gsx_version {
-        h.insert("gsxVersion".into(), json!(v));
-    }
-    h.insert("reading".into(), json!(p.reading));
-    json!({ "health": h })
+    json!({ "health": {
+        "code": code_str(p.code),
+        "connectorVersion": p.version,
+        "schema": HEALTH_SCHEMA,
+        "reading": p.reading,
+    }})
 }
 
 fn publish(out: &watch::Sender<Option<GsxFeed>>, v: Option<GsxFeed>) {
@@ -192,7 +203,8 @@ enum ToReader {
 /// The read loop's task; dropping it aborts the loop (and closes the socket).
 struct Reader {
     task: JoinHandle<()>,
-    version: Option<String>,
+    /// Whether GSX runs, as the socket last said.
+    running: watch::Receiver<bool>,
     started: Instant,
     cmds: mpsc::Sender<ToReader>,
 }
@@ -207,7 +219,7 @@ impl Drop for Reader {
 /// publishing cannot land after the `None` that follows.
 async fn stop(reader: &mut Option<Reader>) {
     if let Some(mut r) = reader.take() {
-        // A finished task may have been awaited already (`ended`).
+        // A finished task may have been awaited already (`reader_event`).
         if !r.task.is_finished() {
             r.task.abort();
             let _ = (&mut r.task).await;
@@ -221,77 +233,252 @@ async fn stop_reading(reader: &mut Option<Reader>, out: &watch::Sender<Option<Gs
     publish(out, None);
 }
 
-/// Resolves when the read loop ended by itself (the socket dropped).
-async fn ended(reader: &mut Option<Reader>) {
-    match reader {
-        Some(r) => {
-            let _ = (&mut r.task).await;
+/// Resolves when the read loop ended by itself (the socket dropped), or GSX
+/// started or stopped.
+async fn reader_event(reader: &mut Option<Reader>) -> Wake {
+    let Some(r) = reader else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = &mut r.task => return Wake::ReaderEnded,
+        c = r.running.changed() => if c.is_ok() { return Wake::Other },
+    }
+    // The loop let go of the watch: it is ending.
+    let _ = (&mut r.task).await;
+    Wake::ReaderEnded
+}
+
+/// The latch, also after a panic elsewhere: it holds plain values only.
+fn lock(latch: &Mutex<Latch>) -> MutexGuard<'_, Latch> {
+    latch.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the read loop must send GSX after a message or a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Nothing,
+    StateGet,
+    Subscribe,
+    /// Nothing: GSX no longer lets us read. The runner looks again.
+    End,
+}
+
+/// What the runner gives every read loop.
+struct Reading {
+    extras: watch::Receiver<SimExtras>,
+    out: watch::Sender<Option<GsxFeed>>,
+    latch: Arc<Mutex<Latch>>,
+    clock: Clock,
+}
+
+/// One connection that is read: the state GSX sent on it and when to ask
+/// again. Sends nothing itself.
+struct Session {
+    cfg: Reading,
+    running: watch::Sender<bool>,
+    state: GsxState,
+    last: Option<CmdResult>,
+    timeline: Timeline,
+    polls_left: u8,
+    next_poll: Option<Instant>,
+    /// Since when data arrives from a GSX that did not say it runs.
+    data_since: Option<Instant>,
+}
+
+impl Session {
+    fn new(cfg: Reading, running: watch::Sender<bool>) -> Self {
+        let mut s = Session {
+            cfg,
+            running,
+            state: GsxState::default(),
+            last: None,
+            timeline: Timeline::default(),
+            polls_left: 0,
+            next_poll: None,
+            data_since: None,
+        };
+        lock(&s.cfg.latch).pause();
+        if s.runs() {
+            s.expect_data();
         }
+        s
+    }
+
+    fn runs(&self) -> bool {
+        *self.running.borrow()
+    }
+
+    fn expect_data(&mut self) {
+        self.polls_left = MAX_POLLS;
+        self.next_poll = (!self.state.complete()).then(|| Instant::now() + POLL_EVERY);
+    }
+
+    fn set_running(&mut self, on: bool) {
+        let changed = self.running.send_if_modified(|r| std::mem::replace(r, on) != on);
+        if changed {
+            log::info!("gsx: GSX {}", if on { "runs" } else { "stopped" });
+        }
+        self.data_since = None;
+        if on {
+            self.expect_data();
+        } else {
+            self.state.clear();
+            self.next_poll = None;
+            lock(&self.cfg.latch).pause();
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg) -> Ask {
+        match msg {
+            Msg::Hello(h) => {
+                let Some(on) = h.open() else { return Ask::End };
+                self.set_running(on);
+                if on {
+                    return Ask::Subscribe;
+                }
+            }
+            Msg::Engine(on) => {
+                self.set_running(on);
+                if on {
+                    return Ask::StateGet;
+                }
+            }
+            Msg::Update(u) => {
+                self.state.apply(u);
+                if self.state.complete() {
+                    self.next_poll = None;
+                }
+                let has = self.state.airport().is_some() || !self.state.services().is_empty();
+                if self.runs() || !has {
+                    self.data_since = None;
+                } else {
+                    self.data_since.get_or_insert_with(Instant::now);
+                }
+            }
+            Msg::Other => {}
+        }
+        Ask::Nothing
+    }
+
+    /// There is a block to send.
+    fn shows(&self) -> bool {
+        self.runs() && self.state.has_data()
+    }
+
+    /// The next moment something has to happen without a message. What only
+    /// [`Session::publish`] moves on counts only while it has a block.
+    fn deadline(&self) -> Option<Instant> {
+        let latch = lock(&self.cfg.latch).deadline().filter(|_| self.shows());
+        let line = self.timeline.deadline().filter(|_| self.shows());
+        let runs = self.data_since.map(|t| t + RUNS_AFTER);
+        [self.next_poll, latch, line, runs].into_iter().flatten().min()
+    }
+
+    fn on_timer(&mut self) -> Ask {
+        let now = Instant::now();
+        if self.data_since.is_some_and(|t| now >= t + RUNS_AFTER) {
+            self.set_running(true);
+            return Ask::StateGet;
+        }
+        if self.next_poll.is_some_and(|t| now >= t) {
+            self.polls_left = self.polls_left.saturating_sub(1);
+            self.next_poll = (self.polls_left > 0).then(|| now + POLL_EVERY);
+            return Ask::StateGet;
+        }
+        Ask::Nothing
+    }
+
+    /// Puts the state on the frames, or nothing while GSX does not run or
+    /// has not said anything yet.
+    fn publish(&mut self) {
+        if !self.shows() {
+            publish(&self.cfg.out, None);
+            return;
+        }
+        let now = Instant::now();
+        let done = {
+            let mut latch = lock(&self.cfg.latch);
+            latch.observe(&self.state, now, (self.cfg.clock)());
+            latch.done().clone()
+        };
+        let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &done);
+        if let Some(line) = self.timeline.line(&block, now) {
+            log::info!("{line}");
+        }
+        let parkings = parkings(&self.state);
+        publish(&self.cfg.out, Some(GsxFeed { block, parkings }));
+    }
+
+    /// The command to run on GSX; None when it was refused (`last` says so).
+    /// Only a gate on GSX's own list for its airport is selected, by the
+    /// name as GSX has it.
+    fn accept(&mut self, id: String, cmd: Cmd, at: Instant) -> Option<(String, Cmd)> {
+        let verb = cmd.verb();
+        if at.elapsed() > MAX_CMD_AGE {
+            log::info!("gsx: {verb} dropped; it waited {} s", at.elapsed().as_secs());
+            return None;
+        }
+        if !self.runs() {
+            log::info!("gsx: {verb} not run ({NOT_READING}): GSX does not run");
+            self.last = Some(refused(id, NOT_READING));
+            return None;
+        }
+        let gates = parkings(&self.state).map(|p| p.names);
+        match resolve_gate(&id, cmd, gates.as_deref(), self.state.parkings()) {
+            Ok(cmd) => Some((id, cmd)),
+            Err(r) => {
+                self.last = Some(r);
+                None
+            }
+        }
+    }
+}
+
+async fn sleep_until_some(at: Option<Instant>) {
+    match at {
+        Some(t) => sleep_until(t).await,
         None => std::future::pending().await,
     }
 }
 
-fn feed(state: &GsxState, extras: &SimExtras, last: &Option<CmdResult>) -> GsxFeed {
-    GsxFeed {
-        block: block(state, extras, last.clone()),
-        parkings: parkings(state),
+async fn ask(client: &mut GsxClient, what: Ask) -> anyhow::Result<()> {
+    match what {
+        Ask::Nothing => Ok(()),
+        Ask::StateGet => client.state_get().await,
+        Ask::Subscribe => client.subscribe().await,
+        Ask::End => anyhow::bail!("GSX no longer lets it be read"),
     }
 }
 
 /// Reads one GSX session into a fresh state and publishes the feed after
-/// every message (and every L:var change, for the pax fallback). Runs the
-/// runner's commands one at a time; one that comes while another waits for
-/// GSX is `busy`. The latest result rides on every block as `last`. Clears
-/// the feed when the socket closes.
-async fn read_loop(
-    mut client: GsxClient,
-    hello: Value,
-    mut extras: watch::Receiver<SimExtras>,
-    out: watch::Sender<Option<GsxFeed>>,
-    mut cmds: mpsc::Receiver<ToReader>,
-) {
+/// every message (and every L:var change). Runs the runner's commands one at
+/// a time; one that comes while another waits for GSX is `busy`. The latest
+/// result rides on every block as `last`. Clears the feed when the socket
+/// closes.
+async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiver<ToReader>) {
     // Only a session that is read subscribes. A GSX that drops here ends
     // the loop like any dropped socket, so the runner redials it with backoff.
-    if let Err(e) = client.subscribe().await {
-        log::info!("gsx: the socket dropped before the subscription ({e})");
-        publish(&out, None);
-        return;
-    }
-    // `connect` consumed the hello: seed the new session's state with it.
-    let mut state = GsxState::default();
-    state.apply(&hello);
-    let mut has_state = false;
-    let mut last: Option<CmdResult> = None;
+    let mut todo = Ask::Subscribe;
     'session: loop {
+        if let Err(e) = ask(&mut client, todo).await {
+            log::info!("gsx: the socket is done ({e})");
+            break;
+        }
+        todo = Ask::Nothing;
+        let deadline = s.deadline();
         tokio::select! {
             msg = client.next() => {
                 let Some(msg) = msg else { break };
-                let kind = msg.get("type").and_then(Value::as_str);
-                has_state |= matches!(kind, Some("snapshot" | "patch"));
-                state.apply(&msg);
+                todo = s.on_msg(msg);
             }
-            r = extras.changed() => if r.is_err() { break },
+            r = s.cfg.extras.changed() => if r.is_err() { break },
+            _ = sleep_until_some(deadline) => todo = s.on_timer(),
             c = cmds.recv() => match c {
                 // The runner let go of this session.
                 None => break,
-                Some(ToReader::Show(r)) => last = Some(r),
+                Some(ToReader::Show(r)) => s.last = Some(r),
                 Some(ToReader::Run(id, cmd, at)) => {
-                    // Only a gate on GSX's own list for its airport is selected,
-                    // by the name as GSX has it.
-                    let gates = parkings(&state).map(|p| p.names);
-                    let cmd = if at.elapsed() > MAX_CMD_AGE {
-                        log::info!("gsx: {} dropped; it waited {} s", cmd.verb(), at.elapsed().as_secs());
-                        None
-                    } else {
-                        match resolve_gate(&id, cmd, gates.as_deref(), &state.parkings()) {
-                            Ok(cmd) => Some(cmd),
-                            Err(r) => {
-                                last = Some(r);
-                                None
-                            }
-                        }
-                    };
-                    if let Some(cmd) = cmd {
+                    if let Some((id, cmd)) = s.accept(id, cmd, at) {
                         let run = execute(&mut client, id, cmd);
                         tokio::pin!(run);
                         let done = loop {
@@ -300,25 +487,22 @@ async fn read_loop(
                                 c = cmds.recv() => {
                                     match c {
                                         None => break 'session,
-                                        Some(ToReader::Run(id, ..)) => last = Some(refused(id, BUSY)),
-                                        Some(ToReader::Show(r)) => last = Some(r),
+                                        Some(ToReader::Run(id, ..)) => s.last = Some(refused(id, BUSY)),
+                                        Some(ToReader::Show(r)) => s.last = Some(r),
                                     }
-                                    if has_state {
-                                        publish(&out, Some(feed(&state, &extras.borrow(), &last)));
-                                    }
+                                    s.publish();
                                 }
                             }
                         };
-                        last = Some(done);
+                        s.last = Some(done);
                     }
                 }
             },
         }
-        if has_state {
-            publish(&out, Some(feed(&state, &extras.borrow(), &last)));
-        }
+        s.publish();
     }
-    publish(&out, None);
+    lock(&s.cfg.latch).pause();
+    publish(&s.cfg.out, None);
 }
 
 /// Hands the `gsx.read` result to the read loop; kept until there is one.
@@ -368,33 +552,27 @@ fn on_cmd(
     false
 }
 
-/// One detection: the hello only, nothing is sent. With a readable GSX,
-/// also the open client and its hello, for the read loop; any other socket
-/// is closed with a Close frame. An installed GSX is always dialled: a
-/// valid hello wins over `L:FSDT_GSX_COUATL_STARTED`.
-async fn probe(p: &GsxProbe, couatl: Option<bool>) -> (GsxCode, Option<String>, Option<(GsxClient, Value)>) {
+/// One detection: the hello only, nothing is sent. With a GSX that can be
+/// read, also the open client and whether GSX runs, for the read loop; any
+/// other socket is closed with a Close frame. An installed GSX is always
+/// dialled: a valid hello wins over `L:FSDT_GSX_COUATL_STARTED`.
+async fn probe(p: &GsxProbe, couatl: Option<bool>) -> (GsxCode, Option<(GsxClient, bool)>) {
     if !(p.installed)() {
-        return (GsxCode::NotInstalled, None, None);
+        return (GsxCode::NotInstalled, None);
     }
-    let (hello, client) = match GsxClient::connect((p.port)()).await {
-        Ok((c, h)) => (h, Some(c)),
-        Err(h) => (h, None),
+    let (client, hello) = match GsxClient::connect((p.port)()).await {
+        Ok((c, h)) => (Some(c), h),
+        Err(h) => (None, h),
     };
-    let code = classify(true, couatl, hello.clone());
-    let (version, seed) = match hello {
-        Hello::Valid { protocol, engine, .. } => {
-            let seed = json!({"type": "hello", "protocol": protocol, "engine": engine});
-            (version_of(&engine), Some(seed))
-        }
-        _ => (None, None),
-    };
-    match (client, seed) {
-        (Some(c), Some(seed)) if code == GsxCode::Ok => (code, version, Some((c, seed))),
-        (Some(c), _) => {
+    let open = hello.open();
+    let code = classify(true, couatl, hello);
+    match (client, open) {
+        (Some(c), Some(running)) => (code, Some((c, running))),
+        (Some(c), None) => {
             c.close().await;
-            (code, version, None)
+            (code, None)
         }
-        (None, _) => (code, version, None),
+        (None, _) => (code, None),
     }
 }
 
@@ -495,6 +673,8 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut redial = Redial::new(t.reconnect_after, t.reconnect_max);
     // After a dropped socket: no probe (and no post) before this.
     let mut redial_at: Option<Instant> = None;
+    let mut dropped_at: Option<Instant> = None;
+    let latch = Arc::new(Mutex::new(Latch::default()));
     // `gsx.read` from SkyNexus; the next ticket clears it.
     let mut read_override: Option<bool> = None;
     // The `gsx.read` result, for the next block when GSX is read after it.
@@ -505,6 +685,11 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
         let msfs = *cfg.sim.borrow_and_update() == Some(SimKind::Msfs);
+        if !msfs {
+            stop_reading(&mut reader, &out).await;
+            lock(&latch).reset();
+            dropped_at = None;
+        }
         let signed_in_msfs = credential.clone().filter(|_| msfs);
         // The settle window starts when MSFS connects, not at the ticket.
         let since = signed_in_msfs
@@ -524,19 +709,27 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             // does not block, so tickets and switches are seen meanwhile.
             let redialing = reader.is_none() && redial_at.is_some_and(|d| Instant::now() < d);
             if !redialing {
-                let (code, version) = match &reader {
-                    Some(r) => (GsxCode::Ok, r.version.clone()),
+                let code = match reader.as_mut().map(|r| *r.running.borrow_and_update()) {
+                    Some(true) => GsxCode::Ok,
+                    Some(false) => GsxCode::NotRunning,
                     None => {
                         let couatl = cfg.extras.borrow().couatl_started;
-                        let (code, version, client) = probe(&cfg.probe, couatl).await;
+                        let (code, client) = probe(&cfg.probe, couatl).await;
                         match client {
-                            Some((client, hello)) if gsx && gsx_read && tray => {
+                            Some((client, running)) if gsx && gsx_read && tray => {
                                 let (tx, rx) = mpsc::channel(READER_QUEUE);
-                                let extras = cfg.extras.clone();
-                                let task = tokio::spawn(read_loop(client, hello, extras, out.clone(), rx));
+                                let (running_tx, running) = watch::channel(running);
+                                let reading = Reading {
+                                    extras: cfg.extras.clone(),
+                                    out: out.clone(),
+                                    latch: latch.clone(),
+                                    clock: cfg.clock.clone(),
+                                };
+                                let session = Session::new(reading, running_tx);
+                                let task = tokio::spawn(read_loop(client, session, rx));
                                 reader = Some(Reader {
                                     task,
-                                    version: version.clone(),
+                                    running,
                                     started: Instant::now(),
                                     cmds: tx,
                                 });
@@ -545,18 +738,21 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                             Some((client, _)) => client.close().await,
                             None => {}
                         }
-                        (code, version)
+                        let restarts = dropped_at.is_some_and(|t0| t0.elapsed() < t.settle);
+                        match code {
+                            GsxCode::NoApi if restarts => GsxCode::NotRunning,
+                            code => code,
+                        }
                     }
                 };
                 let current = GsxPosted {
                     credential: credential_fingerprint(credential),
                     code,
-                    gsx_version: version,
-                    reading: reader.is_some(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    reading: reader.is_some() && code == GsxCode::Ok,
                 };
                 if last_logged.as_ref() != Some(&current) {
-                    let v = current.gsx_version.as_deref().unwrap_or("-");
-                    log::info!("gsx: {} {v}, reading {}", code_str(code), current.reading);
+                    log::info!("gsx: {}, reading {}", code_str(code), current.reading);
                     last_logged = Some(current.clone());
                 }
                 let now = Instant::now();
@@ -625,7 +821,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             tokio::select! {
                 _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
                 _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
-                _ = ended(&mut reader) => break Wake::ReaderEnded,
+                w = reader_event(&mut reader) => break w,
                 r = cfg.features.changed() => break if r.is_err() { Wake::Closed } else { Wake::Ticket },
                 r = cfg.credential.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
                 r = cfg.tray.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
@@ -650,6 +846,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                 let ran = reader.as_ref().map_or(Duration::ZERO, |r| r.started.elapsed());
                 stop_reading(&mut reader, &out).await;
                 // A GSX that accepts and drops at once is not dialled every 2 s.
+                dropped_at = Some(Instant::now());
                 redial_at = Some(Instant::now() + redial.after(ran, t.stable_after));
             }
             Wake::Other => {}
@@ -685,6 +882,7 @@ pub fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::super::block::GsxLast;
+    use super::super::fixtures;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -694,17 +892,15 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    const HELLO: &str = r#"{"type":"hello","protocol":2,"engine":"4.0.8","authRequired":false}"#;
+    /// The hello of a GSX that runs.
+    const HELLO: &str =
+        r#"{"v":1,"type":"hello","protocol":1,"engine":"couatl","gsxRunning":true,"authRequired":false}"#;
 
+    /// The recording's snapshot at `gate` (H1 or H2).
     fn snapshot(gate: &str) -> String {
-        json!({"type":"snapshot","state":3,
-            "handlerData":{
-                "airport":{"icao":"EHAM",
-                    "parkings":[{"uiGateName":"D 7"},{"uiGateName":"D 8"}]},
-                "gate":{"uiName":"","uiGateName":gate,"uiType":"GATE_MEDIUM"}},
-            "services":[{"id":"Boarding","stateRaw":5,"canTrigger":false,
-                "progressText":"31/174 passengers"}]})
-        .to_string()
+        let mut v = fixtures::board().snapshot_at(60_000);
+        v["handlerData"]["gate"]["uiGateName"] = json!(format!(" {gate} "));
+        v.to_string()
     }
 
     /// A local GSX: each connection gets the next script (the last one
@@ -797,7 +993,7 @@ mod tests {
     }
 
     async fn gsx_up() -> FakeGsx {
-        fake_gsx(vec![(vec![HELLO.into(), snapshot("D 7")], false)]).await
+        fake_gsx(vec![(vec![HELLO.into(), snapshot("Gate H1")], false)]).await
     }
 
     fn refused_port() -> u16 {
@@ -917,6 +1113,7 @@ mod tests {
             posted_file: o.file,
             timing: o.timing,
             cmds: cmds_rx,
+            clock: Arc::new(crate::frame::now_ms),
         };
         let task = tokio::spawn(run(cfg, ApiClient::new(&app.uri()), out_tx));
         H {
@@ -1005,6 +1202,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_update_posts_once_though_nothing_else_changed() {
+        let file = temp_file("update");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let fp = credential_fingerprint("snc_1");
+        // What 0.1.5 left behind.
+        let old = json!({"credential":fp,"code":"GSX_NOT_INSTALLED","gsxVersion":"couatl","reading":false});
+        std::fs::write(&file, old.to_string()).unwrap();
+        let a = app(ResponseTemplate::new(204)).await;
+        let o = Opts {
+            installed: false,
+            file: Some(file),
+            ..opts(refused_port())
+        };
+        let _h = start(&a, o);
+        n_posts(&a, 1).await;
+        quiet().await;
+        assert_eq!(posts(&a).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_new_sign_in_posts_once_even_with_a_saved_value() {
         let file = temp_file("signin");
         let a = app(ResponseTemplate::new(204)).await;
@@ -1025,21 +1242,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gsx_up_posts_ok_with_version_then_streams_blocks() {
+    async fn gsx_up_posts_ok_then_streams_blocks() {
         let g = gsx_up().await;
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
         n_posts(&a, 1).await;
         let hl = health(&posts(&a).await[0]).clone();
         assert_eq!(hl["code"], "GSX_OK");
-        assert_eq!(hl["gsxVersion"], "4.0.8");
+        assert!(hl.get("gsxVersion").is_none(), "there is no version to tell");
         assert_eq!(hl["reading"], true);
         let feed = h.out.wait_for(Option::is_some).await.unwrap().clone().unwrap();
-        assert_eq!(feed.block.ver.as_deref(), Some("4.0.8"));
         assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
-        assert_eq!(feed.block.gate.as_deref(), Some("D 7"));
-        assert_eq!(feed.block.svc.len(), 1);
-        assert_eq!(feed.parkings.unwrap().names, vec!["D 7", "D 8"]);
+        assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
+        assert_eq!(feed.block.svc.len(), 12);
+        assert_eq!(feed.parkings.unwrap().names.len(), 260);
         quiet().await;
         assert_eq!(posts(&a).await.len(), 1, "no change, no post");
         assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no second socket");
@@ -1097,19 +1313,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_socket_clears_the_block_and_reconnects_fresh() {
-        let first = (vec![HELLO.into(), snapshot("D 7")], true);
+        let first = (vec![HELLO.into(), snapshot("Gate H1")], true);
         // The second session sends only a patch: no snapshot yet.
-        let patch = json!({"type":"patch","path":"/handlerData/gate/uiGateName","value":"D 8"});
+        let patch = json!({"type":"patch","path":"/services","value":[{"id":"GPU","stateRaw":5}]});
         let second = (vec![HELLO.into(), patch.to_string()], false);
         let g = fake_gsx(vec![first, second]).await;
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
         until("a reconnect", async || g.accepts.load(Ordering::SeqCst) >= 2).await;
-        let feed = h.out.wait_for(Option::is_some).await.unwrap().clone().unwrap();
+        let fresh = |f: &Option<GsxFeed>| f.as_ref().is_some_and(|f| f.block.svc.len() == 1);
+        let feed = tokio::time::timeout(Duration::from_secs(5), h.out.wait_for(fresh));
+        let feed = feed.await.expect("no fresh block").unwrap().clone().unwrap();
         let b = feed.block;
-        assert!(b.svc.is_empty(), "no services from the old session");
+        assert_eq!(b.svc[0].id, "GPU", "no services from the old session");
         assert_eq!((b.apt, b.gate), (None, None), "nothing from the old snapshot");
-        assert_eq!(b.ver.as_deref(), Some("4.0.8"), "seeded from the new hello");
         assert_eq!(feed.parkings, None);
     }
 
@@ -1190,11 +1407,11 @@ mod tests {
     async fn a_late_block_never_lands_after_the_none() {
         // A GSX that patches without pause: the read loop publishes all the time.
         let patches = (0..4000).map(|n| {
-            let gate = format!("D {}", n % 50);
-            let p = json!({"type":"patch","path":"/handlerData/gate/uiGateName","value":gate});
+            let value = json!({"gate":{"uiGateName":format!("D {}", n % 50)}});
+            let p = json!({"type":"patch","path":"/handlerData","value":value});
             p.to_string()
         });
-        let msgs = [HELLO.to_string(), snapshot("D 7")].into_iter().chain(patches);
+        let msgs = [HELLO.to_string(), snapshot("Gate H1")].into_iter().chain(patches);
         let g = fake_gsx(vec![(msgs.collect(), false)]).await;
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
@@ -1210,7 +1427,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_gsx_that_drops_at_once_is_redialled_ever_slower() {
-        let g = fake_gsx(vec![(vec![HELLO.into(), snapshot("D 7")], true)]).await;
+        let g = fake_gsx(vec![(vec![HELLO.into(), snapshot("Gate H1")], true)]).await;
         let a = app(ResponseTemplate::new(204)).await;
         let timing = GsxTiming {
             reconnect_after: Duration::from_millis(40),
@@ -1342,7 +1559,7 @@ mod tests {
         let p = |code| GsxPosted {
             credential: "f".into(),
             code,
-            gsx_version: None,
+            version: "0.1.6".into(),
             reading: false,
         };
         let (down, up) = (p(GsxCode::NotRunning), p(GsxCode::Ok));
@@ -1422,7 +1639,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_invalid_body_is_not_resent() {
-        let bad = json!({ "error": "invalid_body", "path": "health.gsxVersion" });
+        let bad = json!({ "error": "invalid_body", "path": "health.code" });
         let a = app(ResponseTemplate::new(400).set_body_json(bad)).await;
         let _h = start(
             &a,
@@ -1437,7 +1654,7 @@ mod tests {
     }
 
     async fn gsx_answering(wait_ms: u64) -> FakeGsx {
-        let script = vec![(vec![HELLO.into(), snapshot("D 7")], false)];
+        let script = vec![(vec![HELLO.into(), snapshot("Gate H1")], false)];
         fake_gsx_answering(script, Some((Duration::from_millis(wait_ms), true))).await
     }
 
@@ -1451,32 +1668,15 @@ mod tests {
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
         h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"D 8"})).await;
+        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
         h.last_is("c1", true, None).await;
         let got = sent(&g);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["verb"], "gate.select");
-        assert_eq!(got[0]["args"]["gate"], "D 8");
+        assert_eq!(got[0]["args"]["gate"], " Gate H2 ");
         h.cmd("c2", "gsx.simbrief", json!({})).await;
         h.last_is("c2", true, None).await;
         assert_eq!(sent(&g)[1]["args"]["command"], "RELOAD_SIMBRIEF");
-    }
-
-    #[tokio::test]
-    async fn a_padded_gate_is_shown_trimmed_and_selected_as_gsx_has_it() {
-        let snap = json!({"type":"snapshot","state":3,
-            "handlerData":{
-                "airport":{"icao":"EHAM","parkings":[{"uiGateName":" D 7 "},{"uiGateName":"D 8"}]},
-                "gate":{"uiName":"","uiGateName":"D 8","uiType":"GATE_MEDIUM"}}});
-        let script = vec![(vec![HELLO.into(), snap.to_string()], false)];
-        let g = fake_gsx_answering(script, Some((Duration::ZERO, true))).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        let feed = h.out.wait_for(Option::is_some).await.unwrap().clone().unwrap();
-        assert_eq!(feed.parkings.unwrap().names, vec!["D 7", "D 8"]);
-        h.cmd("c1", "gsx.gate", json!({"gate":"D 7"})).await;
-        h.last_is("c1", true, None).await;
-        assert_eq!(sent(&g)[0]["args"]["gate"], " D 7 ");
     }
 
     #[tokio::test]
@@ -1485,9 +1685,9 @@ mod tests {
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
         h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"Gate 14"})).await;
+        h.cmd("c1", "gsx.gate", json!({"gate":"Gate 999"})).await;
         h.last_is("c1", false, Some("unknown_gate")).await;
-        h.cmd("c2", "gsx.gate", json!({"gate":"d 8"})).await;
+        h.cmd("c2", "gsx.gate", json!({"gate":"gate h2"})).await;
         h.last_is("c2", false, Some("unknown_gate")).await;
         assert!(sent(&g).is_empty(), "GSX was never asked");
     }
@@ -1499,7 +1699,7 @@ mod tests {
         let mut h = start(&a, opts(g.port));
         h.out.wait_for(Option::is_some).await.unwrap();
         let old = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
-        h.cmd_at(old, "c1", "gsx.gate", json!({"gate":"D 8"})).await;
+        h.cmd_at(old, "c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
         h.cmd("c2", "gsx.simbrief", json!({})).await;
         h.last_is("c2", true, None).await;
         let got = sent(&g);
@@ -1510,8 +1710,8 @@ mod tests {
     #[tokio::test]
     async fn a_ticket_during_the_redial_wait_clears_the_read_override() {
         // Probe 1 stays open; the reading session (2) drops at once.
-        let up = (vec![HELLO.into(), snapshot("D 7")], false);
-        let drops = (vec![HELLO.into(), snapshot("D 7")], true);
+        let up = (vec![HELLO.into(), snapshot("Gate H1")], false);
+        let drops = (vec![HELLO.into(), snapshot("Gate H1")], true);
         let g = fake_gsx(vec![up.clone(), drops, up]).await;
         let a = app(ResponseTemplate::new(204)).await;
         let timing = GsxTiming {
@@ -1571,7 +1771,7 @@ mod tests {
         let a = app(ResponseTemplate::new(204)).await;
         let mut h = start(&a, opts(g.port));
         h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"D 8"})).await;
+        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
         until("c1 at GSX", async || sent(&g).len() == 1).await;
         h.cmd("c2", "gsx.simbrief", json!({})).await;
         h.last_is("c2", false, Some("busy")).await;
@@ -1589,7 +1789,7 @@ mod tests {
         };
         let h = start(&a, o);
         n_posts(&a, 1).await;
-        h.cmd("c1", "gsx.gate", json!({"gate":"D 8"})).await;
+        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
         h.cmd("c2", "gsx.simbrief", json!({})).await;
         quiet().await;
         assert!(sent(&g).is_empty());
@@ -1604,7 +1804,7 @@ mod tests {
         h.out.wait_for(Option::is_some).await.unwrap();
         h.cmd("c1", "gsx.service", json!({"service":"Boarding"})).await;
         h.cmd("c2", "gsx.push", json!({})).await;
-        h.cmd("c3", "gsx.gate", json!({"gate":"D 8"})).await;
+        h.cmd("c3", "gsx.gate", json!({"gate":"Gate H2"})).await;
         h.last_is("c3", true, None).await;
         assert_eq!(sent(&g).len(), 1, "only the gate");
     }
@@ -1642,14 +1842,6 @@ mod tests {
         h.out.wait_for(Option::is_none).await.unwrap();
     }
 
-    #[test]
-    fn versions_the_server_would_refuse_are_left_out() {
-        assert_eq!(version_of(" 4.0.8 ").as_deref(), Some("4.0.8"));
-        assert_eq!(version_of(""), None);
-        assert_eq!(version_of(&"9".repeat(25)), None);
-        assert_eq!(version_of("4.0\n8"), None);
-    }
-
     fn frame() -> Frame {
         let own = crate::frame::Own {
             lat: 52.3,
@@ -1669,10 +1861,11 @@ mod tests {
 
     fn feed() -> GsxFeed {
         let mut st = GsxState::default();
-        st.apply(&serde_json::from_str(HELLO).unwrap());
-        st.apply(&serde_json::from_str(&snapshot("D 7")).unwrap());
+        if let Msg::Update(u) = Msg::parse(&serde_json::from_str(&snapshot("Gate H1")).unwrap()) {
+            st.apply(u);
+        }
         GsxFeed {
-            block: block(&st, &SimExtras::default(), None),
+            block: block(&st, &SimExtras::default(), None, &Default::default()),
             parkings: parkings(&st),
         }
     }
@@ -1686,7 +1879,7 @@ mod tests {
         assert!(!plain.contains("gsx"));
         let fd = feed();
         let v: Value = serde_json::from_str(&frame_json(&f, None, &mut em, Some(&fd), at(250))).unwrap();
-        assert_eq!(v["gsx"]["gate"], "D 7");
+        assert_eq!(v["gsx"]["gate"], "Gate H1");
         assert_eq!(v["gsxParkings"]["apt"], "EHAM");
         let next = frame_json(&f, Some("0123456789ab"), &mut em, Some(&fd), at(500));
         assert!(!next.contains("gsx"), "unchanged: nothing until the heartbeat");

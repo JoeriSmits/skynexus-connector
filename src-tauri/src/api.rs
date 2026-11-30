@@ -20,7 +20,7 @@
 //!   422 `{error: "invalid_body", path}`; 429; 503 `disabled` (kill switch)
 //!   or another 503 (transient).
 //! - `POST /api/connector/gsx` with the bearer credential and
-//!   `{health: {code, connectorVersion, schema: 1, gsxVersion?, reading}}` -> 204;
+//!   `{health: {code, connectorVersion, schema: 1, reading}}` -> 204;
 //!   400 `{error: "invalid_body", path}`; 401; 429; 503 `disabled` (kill
 //!   switch) or another 503 (transient).
 

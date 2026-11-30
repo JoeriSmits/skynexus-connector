@@ -435,6 +435,7 @@ impl Engine {
             probe,
             posted_file,
             timing: GsxTiming::default(),
+            clock: Arc::new(crate::frame::now_ms),
             cmds: {
                 let (tx, rx) = mpsc::channel(GSX_CMD_QUEUE);
                 *self.gsx_cmds.lock().unwrap() = tx;
@@ -861,8 +862,8 @@ mod tests {
             tokio::spawn(async move {
                 let (s, _) = l.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
-                let hello = r#"{"type":"hello","protocol":2,"engine":"4.0.8"}"#;
-                let snap = r#"{"type":"snapshot","state":3,"handlerData":{"airport":{"icao":"EHAM"}}}"#;
+                let hello = r#"{"v":1,"type":"hello","protocol":1,"engine":"couatl","gsxRunning":true}"#;
+                let snap = r#"{"v":1,"type":"snapshot","state":3,"handlerData":{"airport":{"icao":"EHAM"}}}"#;
                 ws.send(Message::text(hello)).await.unwrap();
                 ws.send(Message::text(snap)).await.unwrap();
                 while let Some(Ok(_)) = ws.next().await {}

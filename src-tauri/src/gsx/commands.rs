@@ -8,10 +8,13 @@
 //! | `gsx.simbrief` | none            | `command.run {command: "RELOAD_SIMBRIEF"}`   |
 //! | `gsx.read`     | `{on}`          | nothing: the runner flips the read switch    |
 //!
-//! The GSX args follow Any2GSX's client (`GsxApiClient.GateSelect` and
-//! `CommandRun`, which maps `GsxCommandRunType.ReloadSimbrief` (4) to
-//! `"RELOAD_SIMBRIEF"`). `force` is false so a gate the pilot picked in
-//! GSX is not overridden. Anything else, `gsx.service` and `gsx.push`
+//! `gate.select` only prepares a gate. `force` is false so a gate the pilot
+//! picked in GSX is not overridden, and services are never revoked. It gets
+//! the name as GSX has it (padded), and on `not_found` once more trimmed.
+//! GSX's own codes are passed on: `not_found`, `ambiguous`,
+//! `already_parked`, `already_selected`, `services_active`,
+//! `assigned_to_other`, `no_airport`, `bad_args`, `gsx_not_running`.
+//! `RELOAD_SIMBRIEF` follows Any2GSX's client (`CommandRun`). Anything else, `gsx.service` and `gsx.push`
 //! included, is ignored: SkyNexus does not call services or push back.
 
 use serde_json::{json, Value};
@@ -19,8 +22,8 @@ use serde_json::{json, Value};
 use super::block::CmdResult;
 use super::client::{CommandError, GsxClient};
 
-/// The command was not run: GSX is not being read (switched off, or not
-/// `GSX_OK`).
+/// The command was not run: GSX is not being read (switched off, not
+/// running, or not `GSX_OK`).
 pub const NOT_READING: &str = "not_reading";
 /// The command was not run: another one was still waiting for GSX.
 pub const BUSY: &str = "busy";
@@ -28,6 +31,9 @@ pub const BUSY: &str = "busy";
 pub const TIMEOUT: &str = "timeout";
 /// The gate is not one of GSX's parkings for its airport; GSX was not asked.
 pub const UNKNOWN_GATE: &str = "unknown_gate";
+
+/// GSX's code for a gate it does not know by that name.
+const NOT_FOUND: &str = "not_found";
 
 const MAX_ID: usize = 32;
 const MAX_GATE: usize = 24;
@@ -115,27 +121,41 @@ fn gsx_call(cmd: &Cmd) -> Option<(&'static str, Value)> {
     }
 }
 
-/// Runs one command on GSX and waits for its result (3 s). GSX's own
-/// error code is passed on; no answer in time is `timeout`, a socket that
-/// failed meanwhile `not_reading`. `Read` sends nothing and is ok.
+/// Runs one command on GSX and waits for its result (3 s). A gate GSX does
+/// not find is asked for once more by its trimmed name. GSX's own error code
+/// is passed on; no answer in time is `timeout`, a socket that failed
+/// meanwhile `not_reading`. `Read` sends nothing and is ok.
 pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult {
-    let Some((verb, args)) = gsx_call(&cmd) else {
-        return CmdResult {
-            id,
-            ok: true,
-            code: None,
-        };
+    let r = call(client, &id, &cmd).await;
+    match &cmd {
+        Cmd::Gate(gate) if gate.trim() != gate && r.code.as_deref() == Some(NOT_FOUND) => {
+            call(client, &id, &Cmd::Gate(gate.trim().to_string())).await
+        }
+        _ => r,
+    }
+}
+
+async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
+    let ok = CmdResult {
+        id: id.to_string(),
+        ok: true,
+        code: None,
+    };
+    let Some((verb, args)) = gsx_call(cmd) else {
+        return ok;
     };
     match client.command(verb, args).await {
+        Ok(r) if r.ok => ok,
         Ok(r) => {
-            if !r.ok {
-                let code = r.code.as_deref().unwrap_or("-");
-                log::info!("gsx: {} refused by GSX ({code})", cmd.verb());
-            }
+            log::info!(
+                "gsx: {} refused by GSX ({})",
+                cmd.verb(),
+                r.code.as_deref().unwrap_or("-")
+            );
             CmdResult {
-                id,
-                ok: r.ok,
-                code: if r.ok { None } else { r.code },
+                ok: false,
+                code: r.code,
+                ..ok
             }
         }
         Err(e) => {
@@ -144,7 +164,7 @@ pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult 
                 CommandError::Timeout => TIMEOUT,
                 CommandError::Closed | CommandError::Send(_) => NOT_READING,
             };
-            refused(id, code)
+            refused(id.to_string(), code)
         }
     }
 }
@@ -153,13 +173,14 @@ pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult 
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
     type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-    const HELLO: &str = r#"{"type":"hello","protocol":2,"engine":"4.0.8"}"#;
+    const HELLO: &str = r#"{"v":1,"type":"hello","protocol":1,"engine":"couatl","gsxRunning":true}"#;
 
     fn cmd(verb: &str, args: Value) -> Value {
         json!({"type":"cmd","id":"c1","verb":verb,"args":args})
@@ -226,83 +247,118 @@ mod tests {
         assert_eq!(got, Ok(Cmd::Gate("D 8".into())));
     }
 
-    /// A GSX that answers the first command it gets with `answer` (or never).
-    async fn gsx(answer: Option<Value>) -> (u16, tokio::sync::oneshot::Receiver<Value>) {
+    /// A GSX that answers each command with the next of `answers` (then the
+    /// last one again; none at all means never), and what it got.
+    async fn gsx(answers: Vec<Value>) -> (u16, Arc<Mutex<Vec<Value>>>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
         tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
             let mut ws: ServerWs = tokio_tungstenite::accept_async(s).await.unwrap();
             ws.send(Message::text(HELLO)).await.unwrap();
-            let mut tx = Some(tx);
             while let Some(Ok(m)) = ws.next().await {
                 let Message::Text(t) = m else { continue };
                 let v: Value = serde_json::from_str(&t).unwrap();
-                if v["type"] != "command" || v["verb"] == "state.get" {
-                    continue;
-                }
-                if let Some(mut a) = answer.clone() {
+                let n = g.lock().unwrap().len();
+                g.lock().unwrap().push(v.clone());
+                if let Some(mut a) = answers.get(n).or(answers.last()).cloned() {
                     a["id"] = v["id"].clone();
                     ws.send(Message::text(a.to_string())).await.unwrap();
                 }
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(v);
-                }
             }
         });
-        (port, rx)
+        (port, got)
+    }
+
+    fn no(code: &str) -> Value {
+        json!({"type":"result","ok":false,"error":{"code":code,"message":"m"}})
+    }
+
+    fn args(got: &Mutex<Vec<Value>>) -> Vec<Value> {
+        got.lock().unwrap().iter().map(|v| v["args"].clone()).collect()
     }
 
     async fn client(port: u16) -> GsxClient {
         GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused")).0
     }
 
-    fn ok() -> Option<Value> {
-        Some(json!({"type":"result","ok":true}))
+    fn ok() -> Value {
+        json!({"type":"result","ok":true})
+    }
+
+    async fn run(answers: Vec<Value>, cmd: Cmd) -> (CmdResult, Arc<Mutex<Vec<Value>>>) {
+        let (port, got) = gsx(answers).await;
+        let mut c = client(port).await;
+        (execute(&mut c, "c1".into(), cmd).await, got)
+    }
+
+    fn done() -> CmdResult {
+        CmdResult {
+            id: "c1".into(),
+            ok: true,
+            code: None,
+        }
     }
 
     #[tokio::test]
-    async fn a_gate_selects_that_gate() {
-        let (port, sent) = gsx(ok()).await;
-        let mut c = client(port).await;
-        let r = execute(&mut c, "c1".into(), Cmd::Gate("Gate 14".into())).await;
-        assert_eq!(
-            r,
-            CmdResult {
-                id: "c1".into(),
-                ok: true,
-                code: None
-            }
-        );
-        let v = sent.await.unwrap();
-        assert_eq!(v["verb"], "gate.select");
-        assert_eq!(v["args"], json!({"gate":"Gate 14","force":false}));
+    async fn a_gate_selects_that_gate_as_gsx_has_it() {
+        let (r, got) = run(vec![ok()], Cmd::Gate(" Gate H1 ".into())).await;
+        assert_eq!(r, done());
+        assert_eq!(got.lock().unwrap()[0]["verb"], "gate.select");
+        // Exactly these: never a revokeServices.
+        assert_eq!(args(&got), [json!({"gate":" Gate H1 ","force":false})]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_not_found_is_asked_for_once_more_trimmed() {
+        let (r, got) = run(vec![no("not_found"), ok()], Cmd::Gate(" Gate H1 ".into())).await;
+        assert_eq!(r, done());
+        let want = [" Gate H1 ", "Gate H1"].map(|g| json!({"gate":g,"force":false}));
+        assert_eq!(args(&got), want);
+        let (r, got) = run(vec![no("not_found")], Cmd::Gate(" Gate H1 ".into())).await;
+        assert_eq!(r, refused("c1".into(), "not_found"));
+        assert_eq!(args(&got).len(), 2, "once more, not for ever");
+        let (r, got) = run(vec![no("not_found"), no("ambiguous")], Cmd::Gate(" Gate 16 ".into())).await;
+        assert_eq!(r, refused("c1".into(), "ambiguous"));
+        assert_eq!(args(&got).len(), 2);
+        let (_, got) = run(vec![no("not_found")], Cmd::Gate("Gate H1".into())).await;
+        assert_eq!(args(&got).len(), 1, "trimmed already");
+    }
+
+    #[tokio::test]
+    async fn the_other_gate_codes_are_passed_on_without_a_retry() {
+        for code in [
+            "ambiguous",
+            "already_parked",
+            "already_selected",
+            "services_active",
+            "assigned_to_other",
+            "no_airport",
+            "bad_args",
+            "gsx_not_running",
+        ] {
+            let (r, got) = run(vec![no(code)], Cmd::Gate(" Gate H1 ".into())).await;
+            assert_eq!(r, refused("c1".into(), code));
+            assert_eq!(args(&got).len(), 1, "{code}");
+        }
     }
 
     #[tokio::test]
     async fn simbrief_runs_reload_simbrief() {
-        let (port, sent) = gsx(ok()).await;
-        let mut c = client(port).await;
-        let r = execute(&mut c, "c2".into(), Cmd::Simbrief).await;
-        assert!(r.ok);
-        let v = sent.await.unwrap();
-        assert_eq!(v["verb"], "command.run");
-        assert_eq!(v["args"], json!({"command":"RELOAD_SIMBRIEF"}));
-    }
-
-    #[tokio::test]
-    async fn gsx_codes_are_passed_on() {
-        let no = json!({"type":"result","ok":false,"error":{"code":"NO_GATE"}});
-        let (port, _sent) = gsx(Some(no)).await;
-        let mut c = client(port).await;
-        let r = execute(&mut c, "c3".into(), Cmd::Gate("Z 99".into())).await;
-        assert_eq!(r, refused("c3".into(), "NO_GATE"));
+        let (r, got) = run(vec![ok()], Cmd::Simbrief).await;
+        assert_eq!(r, done());
+        assert_eq!(got.lock().unwrap()[0]["verb"], "command.run");
+        assert_eq!(args(&got), [json!({"command":"RELOAD_SIMBRIEF"})]);
+        let (r, got) = run(vec![no("not_found")], Cmd::Simbrief).await;
+        assert_eq!(r, refused("c1".into(), "not_found"));
+        assert_eq!(args(&got).len(), 1);
     }
 
     #[tokio::test]
     async fn no_result_in_time_is_timeout() {
-        let (port, _sent) = gsx(None).await;
+        let (port, _got) = gsx(vec![]).await;
         let mut c = client(port).await;
         c.set_result_timeout(Duration::from_millis(100));
         let r = execute(&mut c, "c4".into(), Cmd::Simbrief).await;
@@ -311,11 +367,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_sends_nothing_to_gsx() {
-        let (port, mut sent) = gsx(ok()).await;
-        let mut c = client(port).await;
-        let r = execute(&mut c, "c5".into(), Cmd::Read(true)).await;
+        let (r, got) = run(vec![ok()], Cmd::Read(true)).await;
         assert!(r.ok);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(sent.try_recv().is_err());
+        assert!(got.lock().unwrap().is_empty());
     }
 }

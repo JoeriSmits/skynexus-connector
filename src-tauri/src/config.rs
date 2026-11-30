@@ -23,8 +23,9 @@ pub struct GsxPosted {
     /// [`credential_fingerprint`] of the credential it was posted with.
     pub credential: String,
     pub code: GsxCode,
+    /// The version of the Connector that posted it, so an update posts once.
     #[serde(default)]
-    pub gsx_version: Option<String>,
+    pub version: String,
     pub reading: bool,
 }
 
@@ -470,7 +471,7 @@ mod tests {
         let p = GsxPosted {
             credential: credential_fingerprint("snc_1"),
             code: GsxCode::Ok,
-            gsx_version: Some("4.0.8".into()),
+            version: "0.1.6".into(),
             reading: true,
         };
         save_gsx_posted(&f, &p).unwrap();

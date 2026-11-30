@@ -64,6 +64,8 @@ pub struct SimExtras {
     pub couatl_started: Option<bool>,
     pub pax_board: Option<u32>,
     pub pax_total: Option<u32>,
+    /// How far GSX's cargo boarding is, 0..100. Not in its Remote API.
+    pub cargo_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone)]

@@ -437,14 +437,7 @@ impl Sim for MsfsSim {
                             self.title = decode_title(od.data);
                         }
                         if od.request_id == REQ_GSX && self.gsx_defined {
-                            self.extras = match decode_gsx(od.data) {
-                                Some((started, board, total)) => SimExtras {
-                                    couatl_started: Some(started),
-                                    pax_board: Some(board),
-                                    pax_total: Some(total),
-                                },
-                                None => SimExtras::default(),
-                            };
+                            self.extras = decode_gsx(od.data);
                         }
                         if od.request_id == REQ_OWN {
                             if let Some(own) = decode_own(od.data) {

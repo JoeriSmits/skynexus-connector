@@ -4,8 +4,8 @@
 //! Layout: `frame` (wire schema), `api` (web app routes), `pairing`,
 //! `credentials`, `ticket`, `relay`, `sim` (adapters and pacing), `engine`
 //! (lifetimes), `tray` (UI), `config` (flags), `msfs_launch` (start and stop
-//! with MSFS), `logs` (the log file), `techlog` (the TechLog link), `gsx`
-//! (GSX Pro).
+//! with MSFS), `logs` (the log file), `run_log` (how a run ended), `techlog`
+//! (the TechLog link), `gsx` (GSX Pro).
 
 pub mod api;
 pub mod config;
@@ -17,6 +17,7 @@ pub mod logs;
 pub mod msfs_launch;
 pub mod pairing;
 pub mod relay;
+pub mod run_log;
 pub mod sim;
 pub mod techlog;
 pub mod ticket;
@@ -33,13 +34,15 @@ use engine::Engine;
 use frame::SimKind;
 use sim::SimState;
 
-/// Logs to stderr and to the log file (see `logs`).
+/// Logs to stderr and to the log file (see `logs`), panics included.
 fn init_logging() {
-    let file = logs::log_dir().and_then(|d| logs::open(&d));
+    let dir = logs::log_dir();
+    let file = dir.as_deref().and_then(logs::open);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,tao=warn,wry=warn"))
         .format_timestamp_secs()
         .target(env_logger::Target::Pipe(Box::new(logs::Tee::new(file))))
         .init();
+    run_log::log_panics(dir);
 }
 
 /// The uninstaller's step: take our entry out of every MSFS exe.xml.
@@ -67,6 +70,7 @@ pub fn run() {
     init_logging();
     if cfg.remove_msfs_entry {
         remove_msfs_entries();
+        run_log::end("exe.xml entries removed");
         return;
     }
     if let Some(path) = cfg.gsx_record.clone() {
@@ -93,6 +97,7 @@ pub fn run() {
     let engine = Engine::new(cfg, store, rt.handle().clone());
     if headless {
         rt.block_on(run_headless(engine));
+        run_log::end("closed");
         return;
     }
     run_tray(&rt, engine);
@@ -128,8 +133,10 @@ fn run_gsx_record(path: &std::path::Path) {
         .expect("tokio runtime");
     if let Err(e) = rt.block_on(gsx::record::run(path, port)) {
         eprintln!("gsx-record: {e:#}");
+        run_log::end("gsx-record failed");
         std::process::exit(1);
     }
+    run_log::end("gsx-record done");
 }
 
 /// Logs each change of the tray lines, in both modes.
@@ -218,7 +225,7 @@ async fn run_headless(engine: Arc<Engine>) {
     let follow_msfs = engine.config().launched_by_msfs;
     let closed = engine.clone();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
+        _ = tokio::signal::ctrl_c() => log::info!("stopped with Ctrl+C"),
         _ = msfs_closed(closed), if follow_msfs => {}
     }
     let e = engine.clone();
@@ -247,6 +254,10 @@ fn run_tray(rt: &tokio::runtime::Runtime, engine: Arc<Engine>) {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             app.manage(setup_engine.clone());
+            // A second copy never gets here, so the marker is this one's.
+            if let Some(dir) = logs::log_dir() {
+                run_log::begin(&dir);
+            }
             let entry = msfs_entry(app, setup_engine.config());
             let msfs_on = entry.as_ref().map(|(dir, exe)| msfs_launch::apply(dir, exe));
             // The saved "Read TechLog" choice must be in place before the first read.
@@ -285,6 +296,7 @@ fn run_tray(rt: &tokio::runtime::Runtime, engine: Arc<Engine>) {
         // Tray only: there are no windows, so never exit for want of one.
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         RunEvent::Exit => {
+            log::info!("closing");
             engine.shutdown();
             // A downloaded update waits for Quit when a sim was connected.
             if let Some((update, bytes)) = pending.lock().unwrap().take() {
@@ -293,6 +305,7 @@ fn run_tray(rt: &tokio::runtime::Runtime, engine: Arc<Engine>) {
                     log::warn!("updater: install failed: {e}");
                 }
             }
+            run_log::end("closed");
         }
         _ => {}
     });
@@ -338,7 +351,14 @@ async fn update_loop(app: tauri::AppHandle, engine: Arc<Engine>, pending: Pendin
     use tauri_plugin_updater::UpdaterExt;
     loop {
         if pending.lock().unwrap().is_none() {
-            match app.updater() {
+            // On Windows installing ends the process from inside the plugin,
+            // right after this hook (the first line is the plugin's own hook).
+            let exiting = app.clone();
+            let builder = app.updater_builder().on_before_exit(move || {
+                exiting.cleanup_before_exit();
+                run_log::end("an update is being installed");
+            });
+            match builder.build() {
                 Ok(updater) => match updater.check().await {
                     Ok(Some(update)) => match update.download(|_, _| {}, || {}).await {
                         Ok(bytes) => {

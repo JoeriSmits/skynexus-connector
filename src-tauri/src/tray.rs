@@ -245,7 +245,10 @@ pub fn build(app: &App, engine: Arc<Engine>, msfs: Option<MsfsEntry>) -> tauri::
                 }
                 None => log::warn!("no log folder on this system"),
             },
-            "quit" => app.exit(0),
+            "quit" => {
+                log::info!("Quit chosen in the tray");
+                app.exit(0);
+            }
             _ => {}
         })
         .build(app)?;

@@ -70,7 +70,7 @@ All web app request and response shapes live in `src-tauri/src/api.rs`; the rela
 
 Auto-detect tries, every 5 s until one answers: MSFS, the X-Plane web API, X-Plane UDP.
 
-- **MSFS 2020/2024 (Windows):** SimConnect, with `SimConnect.dll` loaded at runtime from an absolute path beside the exe only (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`; never the current directory or `PATH`). Without the DLL the tray says "SimConnect.dll missing next to the app; reinstall". The DLL is in `src-tauri/vendor/` (Microsoft's, from the MSFS SDK, under its EULA and not MIT; see the README there); the installer places it next to the exe. For a debug build, copy it next to `target/debug/skynexus-connector.exe`. Own aircraft with the changed-only flag (position epsilon 0.000001°, about 0.1 m): once per second in the air (every 11th visual frame at `--hz 2`), every 3rd visual frame on the ground below 40 kt (5 Hz even at 15 fps; the driver sends 4). The request is replaced only when the aircraft changes between those states, so the airborne part of a flight costs no more SimConnect traffic than at 1 Hz; traffic (aircraft and helicopters within 80 km) every 2 s. vPilot never sets the on-ground flag for injected aircraft, so it is inferred from height above ground and speed. Every 2 s it also asks the "Sim" system state: 1 is a flight, 0 the menus or loading (tray: "MSFS running, no flight loaded", nothing streamed). MSFS 2024 answers nothing at all while it starts, and a connection opened too early can stay mute for good, so one with no "Sim" answer 45 s after opening is replaced; after that, 15 s of silence in a flight or 120 s outside one counts as gone.
+- **MSFS 2020/2024 (Windows):** SimConnect, with `SimConnect.dll` loaded at runtime from an absolute path beside the exe only (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`; never the current directory or `PATH`). It is loaded once and never unloaded: its pipe I/O completes on the thread pool, also after a connection is closed (`tests/simconnect_close.rs` tests that against a fake server). `SimConnect_Open` is called only when MSFS's pipe exists (or a `SimConnect.cfg` or the registry points elsewhere), as each failed call leaves handles open. Without the DLL the tray says "SimConnect.dll missing next to the app; reinstall". The DLL is in `src-tauri/vendor/` (Microsoft's, from the MSFS SDK, under its EULA and not MIT; see the README there); the installer places it next to the exe. For a debug build, copy it next to `target/debug/skynexus-connector.exe`. Own aircraft with the changed-only flag (position epsilon 0.000001°, about 0.1 m): once per second in the air (every 11th visual frame at `--hz 2`), every 3rd visual frame on the ground below 40 kt (5 Hz even at 15 fps; the driver sends 4). The request is replaced only when the aircraft changes between those states, so the airborne part of a flight costs no more SimConnect traffic than at 1 Hz; traffic (aircraft and helicopters within 80 km) every 2 s. vPilot never sets the on-ground flag for injected aircraft, so it is inferred from height above ground and speed. Every 2 s it also asks the "Sim" system state: 1 is a flight, 0 the menus or loading (tray: "MSFS running, no flight loaded", nothing streamed). MSFS 2024 answers nothing at all while it starts, and a connection opened too early can stay mute for good, so one with no "Sim" answer 45 s after opening is replaced; after that, 15 s of silence in a flight or 120 s outside one counts as gone.
 - **X-Plane 12.1.1+:** the built-in web API on `localhost:8086`. If X-Plane answers 403, untick "Disable incoming traffic" in Settings > Network. X-Plane pushes changed values at about 10 Hz, enough for the 4 Hz taxi rate. Traffic comes from the TCAS target datarefs that xPilot (XPMP2), LiveTraffic and X-Plane AI fill.
 - **X-Plane 11 and 12.0:** UDP RREF to port 49000 from an ephemeral local port, own aircraft at 10 Hz (so each 4 Hz taxi frame has a fresh sample) and the multiplayer slots at 5 Hz. Traffic from the 19 legacy multiplayer slots, without callsigns.
 
@@ -104,6 +104,8 @@ All of it is in `src-tauri/src/msfs_launch.rs`.
 ## Logs
 
 Release builds on Windows have no console, so every log line (but of `--gsx-record` and `--gsx-gate-test`, which run next to the tray app) also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services, the gates SkyNexus asked it for (with the airport and whether the aircraft was on the ground) with its answers, the gate it has, the status of its SimBrief plan and why it stopped are. `RUST_LOG` still sets the level.
+
+Every ending is in the log: Quit, each other exit and a panic (source line and fixed text only, never a formatted message) write a line. A native crash, a kill or a power loss cannot, so while the tray app runs a file `running.txt` next to the log holds its version and start time; the next start that still finds it logs that the previous run ended without closing. Nothing is uploaded.
 
 ## Diagnostics
 
@@ -147,6 +149,7 @@ src-tauri/
     engine.rs             lifetimes of the sim thread, pairing and relay; tray status lines
     tray.rs               tray menu
     msfs_launch.rs        Start with MSFS: the exe.xml entry, quit when MSFS closes
+    run_log.rs            how a run ended: exits, panics, the running.txt marker
     logs.rs               the log file, rotation, diagnostics.txt
     gsx/                  GSX Pro: detection, health, read loop, block, commands
     techlog/              TechLog: presence, snapshots
@@ -159,6 +162,7 @@ src-tauri/
       xplane_udp.rs       X-Plane UDP RREF
       msfs_proto.rs       SimConnect constants, layouts, decoding (all platforms, tested)
       msfs.rs             SimConnect FFI (Windows only)
+      msfs_probe.rs       is there an MSFS to connect to (Windows only)
 ```
 
 ## Updates and releases

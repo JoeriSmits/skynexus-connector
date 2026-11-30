@@ -44,9 +44,17 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
 
+      # A step of its own: it starts (and must not crash) child processes,
+      # and its result does not wait for the rest of the tests.
+      - name: Test closing SimConnect and the run log
+        working-directory: src-tauri
+        timeout-minutes: 15
+        run: cargo test --test simconnect_close --test run_log
+
       - name: Test
         working-directory: src-tauri
-        run: cargo test
+        timeout-minutes: 15
+        run: cargo test -- --skip closing_a_connection_never_crashes
 
   release-config:
     name: Release config script

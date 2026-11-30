@@ -29,6 +29,7 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 - Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services, the gates SkyNexus asked GSX for, with GSX's airport, whether the aircraft was on the ground, and GSX's answers (which name the gate, or the gates it could be), the gate GSX has, the status of its SimBrief plan, and when and why GSX stopped. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
 - The file of the GSX gate test (`--gsx-gate-test`), if you run it, where you want it: gate names, the airport and GSX's answers (their text only where it is a code or a gate) and small values, and the names of the fields of a gate that changed, without anything of you, your flight, the aircraft or the airline. The test sends nothing to SkyNexus.
 - Its settings, and on Windows one entry in MSFS's `exe.xml` add-on list ("Start with MSFS").
+- `running.txt` next to the logs while it runs: its version and start time, so the next start can log that a run ended without closing. Never uploaded.
 
 ## How to stop it
 

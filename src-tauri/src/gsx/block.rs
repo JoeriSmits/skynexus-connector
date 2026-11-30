@@ -195,7 +195,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, done
         _ => None,
     };
     let pax = boarding.and_then(|b| b.pax).and_then(valid).or(l_pax.and_then(valid));
-    let cargo = boarding.and_then(|b| b.cargo).and_then(|c| valid(c.sum));
+    let cargo = boarding.and_then(|b| b.cargo).and_then(|c| c.sum).and_then(valid);
     let last = last.and_then(|r| {
         let ok_id = r.id.chars().count() <= MAX_ID && r.id.chars().all(|c| (' '..='~').contains(&c));
         (!r.id.trim().is_empty() && ok_id).then(|| GsxLast {

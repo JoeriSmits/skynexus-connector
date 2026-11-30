@@ -25,10 +25,11 @@ impl Count {
     }
 }
 
-/// The cargo of a service: the sum over its holds.
+/// The cargo of a service: the sum over its holds. None when one of them
+/// cannot be read, and then it is not full either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cargo {
-    pub sum: Count,
+    pub sum: Option<Count>,
     /// Every hold is full.
     pub full: bool,
 }
@@ -180,16 +181,19 @@ fn count(v: &Value) -> Option<Count> {
 }
 
 fn cargo(v: &Value) -> Option<Cargo> {
-    let holds: Vec<Count> = v.as_array()?.iter().filter_map(count).collect();
-    if holds.is_empty() {
+    if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
         return None;
     }
+    let holds: Option<Vec<Count>> = v.as_array().and_then(|a| a.iter().map(count).collect());
+    let Some(holds) = holds else {
+        return Some(Cargo { sum: None, full: false });
+    };
     let sum = |f: fn(&Count) -> u32| holds.iter().map(f).fold(0u32, u32::saturating_add);
     Some(Cargo {
-        sum: Count {
+        sum: Some(Count {
             done: sum(|c| c.done),
             total: sum(|c| c.total),
-        },
+        }),
         full: holds.iter().all(|c| c.full()),
     })
 }
@@ -340,13 +344,33 @@ mod tests {
             "pax":{"done":4,"total":11},"cargo":[hold(1, 1), hold(2, 5)]}}));
         assert_eq!(s.pax, Some(Count { done: 4, total: 11 }));
         let want = Count { done: 3, total: 6 };
-        assert_eq!(s.cargo, Some(Cargo { sum: want, full: false }));
+        let sum = Some(want);
+        assert_eq!(s.cargo, Some(Cargo { sum, full: false }));
         // One hold over its total does not make up for the other.
         let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":[hold(4, 2), hold(1, 2)]}}));
         assert!(!s.cargo.unwrap().full);
-        for odd in [json!([]), json!("x"), json!([{"done":-1,"total":2}, {"done":1}])] {
-            let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":odd}}));
+        for none in [json!([]), json!(null)] {
+            let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":none}}));
             assert_eq!(s.cargo, None);
+        }
+    }
+
+    #[test]
+    fn a_hold_that_cannot_be_read_gives_no_sum_and_is_not_full() {
+        let full = json!({"hold":"front","done":1,"total":1});
+        let odd = [
+            json!([full, {"hold":"rear","done":-1,"total":1}]),
+            json!([full, {"hold":"rear","done":1}]),
+            json!([full, {"hold":"rear","done":"1","total":1}]),
+            json!([full, 7]),
+            json!([null]),
+            json!("x"),
+            json!({"front":full}),
+        ];
+        for cargo in odd {
+            let s = one(json!({"id":"Boarding","stateRaw":5,"detail":{"cargo":cargo}}));
+            let c = s.cargo.unwrap_or_else(|| panic!("{cargo}: as if never given"));
+            assert_eq!((c.sum, c.full), (None, false), "{cargo}");
         }
     }
 

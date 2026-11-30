@@ -243,6 +243,17 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_that_cannot_be_read_is_not_full() {
+        let mut t = T::new();
+        let b = |state: u8| {
+            json!([{"id":"Boarding","stateRaw":state,"detail":{
+            "cargo":[{"done":1,"total":1},{"done":null,"total":1}]}}])
+        };
+        t.svc(b(5));
+        assert!(t.svc(b(6)).is_empty());
+    }
+
+    #[test]
     fn the_last_detail_may_come_with_completed() {
         let mut t = T::new();
         t.boarding(5, 10, 0);

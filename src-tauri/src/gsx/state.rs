@@ -134,7 +134,7 @@ mod tests {
         let f = fixtures::board();
         let at = |ms| state_at(&f, ms).service("Boarding").cloned().unwrap();
         let cargo = |done| {
-            let sum = Count { done, total: 2 };
+            let sum = Some(Count { done, total: 2 });
             Some(Cargo { sum, full: done == 2 })
         };
         let b = at(650_000);

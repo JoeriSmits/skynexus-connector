@@ -1991,7 +1991,7 @@ mod tests {
         let p = |code| GsxPosted {
             credential: "f".into(),
             code,
-            version: "0.1.7".into(),
+            version: "0.1.8".into(),
             reading: false,
         };
         let (down, up) = (p(GsxCode::NotRunning), p(GsxCode::Ok));

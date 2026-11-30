@@ -88,7 +88,7 @@ fn big_log(dir: &Path) -> PathBuf {
 /// or removed: not by a run that ends, fails, or is killed.
 #[test]
 fn the_log_and_the_marker_of_the_tray_app_are_not_touched() {
-    let marker = "0.1.7 2026-11-30T20:40:52Z\n";
+    let marker = "0.1.8 2026-11-30T20:40:52Z\n";
     for with_marker in [true, false] {
         let home = Home::new(if with_marker { "log" } else { "log2" }, closed_port());
         let log = big_log(&home.logs());

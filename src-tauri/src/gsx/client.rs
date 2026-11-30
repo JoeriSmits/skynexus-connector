@@ -21,6 +21,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const HELLO_WITHIN: usize = 1_000;
 /// Messages kept for `next` while a command waits; the oldest are dropped.
 const BACKLOG_MAX: usize = 256;
+/// After our Close frame, how long GSX gets to close its side.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -110,9 +112,13 @@ impl GsxClient {
             .await
     }
 
-    /// Sends a Close frame (time-boxed) and drops the socket.
+    /// Sends a Close frame (time-boxed), reads what GSX still had on its way
+    /// until it closes too (bounded), and drops the socket. A socket dropped
+    /// with unread data is reset on Windows, and the Close frame with it.
     pub async fn close(mut self) {
         let _ = tokio::time::timeout(SEND_TIMEOUT, self.ws.close(None)).await;
+        let drain = async { while let Some(Ok(_)) = self.ws.next().await {} };
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, drain).await;
     }
 
     async fn send(&mut self, v: &Value) -> anyhow::Result<()> {

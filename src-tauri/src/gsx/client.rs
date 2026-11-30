@@ -17,6 +17,8 @@ use super::msg::{parse_hello, Msg};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// GSX says hello right after connecting; no hello in this time is Invalid.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Anything else before it is skipped, up to this many messages.
+const HELLO_WITHIN: usize = 1_000;
 /// Messages kept for `next` while a command waits; the oldest are dropped.
 const BACKLOG_MAX: usize = 256;
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -59,7 +61,8 @@ pub struct GsxClient {
 impl GsxClient {
     /// Connects to `ws://127.0.0.1:port` and reads the hello; sends nothing.
     /// `Err(Hello::Refused)` when nobody answers. Otherwise the hello GSX
-    /// sent (`Invalid` when it was missing or malformed). Detection needs
+    /// sent, whatever came before it (`Invalid` when none came in time that
+    /// we understand). Detection needs
     /// only this; [`GsxClient::subscribe`] starts the stream, and
     /// [`GsxClient::close`] says goodbye.
     pub async fn connect(port: u16) -> Result<(GsxClient, Hello), Hello> {
@@ -75,10 +78,16 @@ impl GsxClient {
             backlog: VecDeque::new(),
             result_timeout: RESULT_TIMEOUT,
         };
-        let hello = match tokio::time::timeout(HELLO_TIMEOUT, c.read_json()).await {
-            Ok(Some(v)) => parse_hello(&v).unwrap_or(Hello::Invalid),
-            _ => Hello::Invalid,
+        let first_hello = async {
+            for _ in 0..HELLO_WITHIN {
+                if let Some(h) = parse_hello(&c.read_json().await?) {
+                    return Some(h);
+                }
+            }
+            None
         };
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, first_hello).await;
+        let hello = hello.ok().flatten().unwrap_or(Hello::Invalid);
         Ok((c, hello))
     }
 
@@ -290,12 +299,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frames_before_the_hello_are_skipped() {
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                for m in fixtures::garbage() {
+                    ws.send(Message::text(m.to_string())).await.unwrap();
+                }
+                ws.send(Message::text("not json")).await.unwrap();
+                ws.send(Message::binary(vec![1u8, 2])).await.unwrap();
+                let snap = fixtures::board().snapshot_at(60_000);
+                ws.send(Message::text(snap.to_string())).await.unwrap();
+                ws.send(hello()).await.unwrap();
+                let _ = ws.next().await;
+            })
+            .await;
+            let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            assert_eq!(hello.open(), Some(false));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn frames_without_end_and_no_hello_is_invalid() {
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                // Faster than they are read, and never a hello.
+                while ws.send(Message::text(r#"{"type":"patch"}"#)).await.is_ok() {}
+            })
+            .await;
+            let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            assert_eq!(hello, Hello::Invalid);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn malformed_hello_is_invalid() {
         fixtures::limit(async {
             for bad in ["not json", r#"{"type":"hello"}"#, r#"{"type":"patch"}"#] {
                 let port = server(move |mut ws| async move {
                     ws.send(Message::text(bad)).await.unwrap();
-                    let _ = ws.next().await;
+                    let _ = ws.close(None).await;
                 })
                 .await;
                 let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));

@@ -2091,6 +2091,50 @@ mod tests {
         }
     }
 
+    /// A ticket and a command that says nothing about reading, in one turn:
+    /// whichever arm the runner takes, the ticket counts, and at once.
+    #[tokio::test]
+    async fn a_ticket_that_comes_with_another_command_counts_at_once() {
+        for _ in 0..RACES {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut o = opts(g.port);
+            // The next detection must not be what notices it.
+            o.timing.detect_every = Duration::from_secs(600);
+            let mut h = start(&a, o);
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("r1", "gsx.read", json!({"on":false})).await;
+            h.out.wait_for(Option::is_none).await.unwrap();
+            // Until it waits again.
+            n_posts(&a, 2).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h.features.send_replace(Some((true, true)));
+            h.cmd("s1", "gsx.simbrief", json!({})).await;
+            let read = tokio::time::timeout(Duration::from_secs(2), h.out.wait_for(Option::is_some));
+            assert!(read.await.is_ok(), "the ticket ends what gsx.read said");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_comes_with_another_command_is_asked_about_again() {
+        let off = json!({ "error": "disabled" });
+        for _ in 0..RACES {
+            let resp = ResponseTemplate::new(503).set_body_json(off.clone());
+            let a = app(resp).await;
+            let mut o = Opts {
+                installed: false,
+                ..opts(refused_port())
+            };
+            o.timing.detect_every = Duration::from_secs(600);
+            let h = start(&a, o);
+            n_posts(&a, 1).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h.features.send_replace(Some((true, true)));
+            h.cmd("s1", "gsx.simbrief", json!({})).await;
+            n_posts(&a, 2).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_ticket_during_the_post_that_gets_disabled_counts() {
         let off = json!({ "error": "disabled" });

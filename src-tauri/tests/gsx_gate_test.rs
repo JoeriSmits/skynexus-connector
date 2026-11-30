@@ -84,22 +84,43 @@ fn big_log(dir: &Path) -> PathBuf {
     log
 }
 
+/// Neither the log nor the marker of the tray app's run is written, rotated
+/// or removed: not by a run that ends, fails, or is killed.
 #[test]
-fn the_log_of_the_tray_app_is_not_touched() {
-    let home = Home::new("log", closed_port());
-    let log = big_log(&home.logs());
-    assert!(wait(home.start(&["--gsx-gate-test", "report.txt"]), 30));
-    assert!(home.report().contains("MISSING: nothing answers"), "{}", home.report());
-    let mut record = home.start(&["--gsx-record", "record.jsonl"]);
-    std::thread::sleep(Duration::from_millis(1_500));
-    let _ = record.kill();
-    let _ = record.wait();
-    let names: Vec<_> = std::fs::read_dir(home.logs())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["connector.log"], "not rotated");
-    assert_eq!(std::fs::metadata(log).unwrap().len(), 6 * 1024 * 1024, "not written to");
+fn the_log_and_the_marker_of_the_tray_app_are_not_touched() {
+    let marker = "0.1.7 2026-11-30T20:40:52Z\n";
+    for with_marker in [true, false] {
+        let home = Home::new(if with_marker { "log" } else { "log2" }, closed_port());
+        let log = big_log(&home.logs());
+        let path = home.logs().join("running.txt");
+        if with_marker {
+            std::fs::write(&path, marker).unwrap();
+        }
+        assert!(wait(home.start(&["--gsx-gate-test", "report.txt"]), 30));
+        assert!(home.report().contains("MISSING: nothing answers"), "{}", home.report());
+        // A file that cannot be written: both end with an error.
+        assert!(wait(home.start(&["--gsx-gate-test", "no/such/folder/x.txt"]), 30));
+        assert!(wait(home.start(&["--gsx-record", "no/such/folder/x.jsonl"]), 30));
+        let mut record = home.start(&["--gsx-record", "record.jsonl"]);
+        std::thread::sleep(Duration::from_millis(1_500));
+        let _ = record.kill();
+        let _ = record.wait();
+        let mut names: Vec<_> = std::fs::read_dir(home.logs())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let want: &[&str] = if with_marker {
+            &["connector.log", "running.txt"]
+        } else {
+            &["connector.log"]
+        };
+        assert_eq!(names, want);
+        assert_eq!(std::fs::metadata(log).unwrap().len(), 6 * 1024 * 1024, "not written to");
+        if with_marker {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), marker);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -247,6 +268,9 @@ mod scenarios {
     async fn run(name: &str, f: Fake, watch: bool, int: Option<u64>) -> Run {
         let (port, got) = serve(f).await;
         let home = Home::new(name, port);
+        let marker = home.logs().join("running.txt");
+        std::fs::create_dir_all(home.logs()).unwrap();
+        std::fs::write(&marker, "of the tray app").unwrap();
         let started = Instant::now();
         let mut args = vec!["--gsx-gate-test", "report.txt"];
         args.extend(watch.then_some("--watch"));
@@ -282,6 +306,8 @@ mod scenarios {
         }
         let text = home.report();
         assert!(done, "it did not end\n{text}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "of the tray app");
+        assert_eq!(std::fs::read_dir(home.logs()).unwrap().count(), 1, "no log either");
         let got = got.lock().unwrap();
         for w in got.windows(2) {
             assert!(w[1].0 - w[0].0 >= Duration::from_millis(250), "too close\n{text}");

@@ -1162,393 +1162,453 @@ mod tests {
 
     #[tokio::test]
     async fn x_plane_and_replays_never_probe_or_post() {
-        for sim in [SimKind::Xplane, SimKind::Replay] {
-            let g = gsx_up().await;
-            let a = app(ResponseTemplate::new(204)).await;
-            let h = start(&a, Opts { sim, ..opts(g.port) });
-            quiet().await;
-            assert_eq!(g.accepts.load(Ordering::SeqCst), 0, "{sim:?}");
-            assert!(posts(&a).await.is_empty(), "{sim:?}");
-            assert_eq!(*h.out.borrow(), None);
-        }
+        fixtures::limit(async {
+            for sim in [SimKind::Xplane, SimKind::Replay] {
+                let g = gsx_up().await;
+                let a = app(ResponseTemplate::new(204)).await;
+                let h = start(&a, Opts { sim, ..opts(g.port) });
+                quiet().await;
+                assert_eq!(g.accepts.load(Ordering::SeqCst), 0, "{sim:?}");
+                assert!(posts(&a).await.is_empty(), "{sim:?}");
+                assert_eq!(*h.out.borrow(), None);
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn not_installed_posts_once_and_a_restart_posts_nothing() {
-        let file = temp_file("restart");
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = || Opts {
-            installed: false,
-            file: Some(file.clone()),
-            ..opts(refused_port())
-        };
-        let h = start(&a, o());
-        n_posts(&a, 1).await;
-        quiet().await;
-        let sent = posts(&a).await;
-        assert_eq!(sent.len(), 1, "several detections, one POST");
-        let hl = health(&sent[0]);
-        assert_eq!(hl["code"], "GSX_NOT_INSTALLED");
-        assert_eq!(hl["reading"], false);
-        assert_eq!(hl["schema"], 1);
-        assert_eq!(hl["connectorVersion"], env!("CARGO_PKG_VERSION"));
-        assert!(hl.get("gsxVersion").is_none(), "absent, never null");
-        assert_eq!(sent[0].as_object().unwrap().len(), 1, "only health");
-        drop(h);
-        // A restart with the saved value: nothing new to say.
-        let _h = start(&a, o());
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1);
+        fixtures::limit(async {
+            let file = temp_file("restart");
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = || Opts {
+                installed: false,
+                file: Some(file.clone()),
+                ..opts(refused_port())
+            };
+            let h = start(&a, o());
+            n_posts(&a, 1).await;
+            quiet().await;
+            let sent = posts(&a).await;
+            assert_eq!(sent.len(), 1, "several detections, one POST");
+            let hl = health(&sent[0]);
+            assert_eq!(hl["code"], "GSX_NOT_INSTALLED");
+            assert_eq!(hl["reading"], false);
+            assert_eq!(hl["schema"], 1);
+            assert_eq!(hl["connectorVersion"], env!("CARGO_PKG_VERSION"));
+            assert!(hl.get("gsxVersion").is_none(), "absent, never null");
+            assert_eq!(sent[0].as_object().unwrap().len(), 1, "only health");
+            drop(h);
+            // A restart with the saved value: nothing new to say.
+            let _h = start(&a, o());
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn an_update_posts_once_though_nothing_else_changed() {
-        let file = temp_file("update");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let fp = credential_fingerprint("snc_1");
-        // What 0.1.5 left behind.
-        let old = json!({"credential":fp,"code":"GSX_NOT_INSTALLED","gsxVersion":"couatl","reading":false});
-        std::fs::write(&file, old.to_string()).unwrap();
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            installed: false,
-            file: Some(file),
-            ..opts(refused_port())
-        };
-        let _h = start(&a, o);
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1);
+        fixtures::limit(async {
+            let file = temp_file("update");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let fp = credential_fingerprint("snc_1");
+            // What 0.1.5 left behind.
+            let old = json!({"credential":fp,"code":"GSX_NOT_INSTALLED","gsxVersion":"couatl","reading":false});
+            std::fs::write(&file, old.to_string()).unwrap();
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                installed: false,
+                file: Some(file),
+                ..opts(refused_port())
+            };
+            let _h = start(&a, o);
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_new_sign_in_posts_once_even_with_a_saved_value() {
-        let file = temp_file("signin");
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            installed: false,
-            file: Some(file),
-            ..opts(refused_port())
-        };
-        let h = start(&a, o);
-        n_posts(&a, 1).await;
-        h.credential.send_replace(None);
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1, "nothing while signed out");
-        h.credential.send_replace(Some("snc_2".into()));
-        n_posts(&a, 2).await;
-        let reqs = a.received_requests().await.unwrap();
-        assert_eq!(reqs[1].headers["authorization"], "Bearer snc_2");
+        fixtures::limit(async {
+            let file = temp_file("signin");
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                installed: false,
+                file: Some(file),
+                ..opts(refused_port())
+            };
+            let h = start(&a, o);
+            n_posts(&a, 1).await;
+            h.credential.send_replace(None);
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1, "nothing while signed out");
+            h.credential.send_replace(Some("snc_2".into()));
+            n_posts(&a, 2).await;
+            let reqs = a.received_requests().await.unwrap();
+            assert_eq!(reqs[1].headers["authorization"], "Bearer snc_2");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn gsx_up_posts_ok_then_streams_blocks() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        n_posts(&a, 1).await;
-        let hl = health(&posts(&a).await[0]).clone();
-        assert_eq!(hl["code"], "GSX_OK");
-        assert!(hl.get("gsxVersion").is_none(), "there is no version to tell");
-        assert_eq!(hl["reading"], true);
-        let feed = h.out.wait_for(Option::is_some).await.unwrap().clone().unwrap();
-        assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
-        assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
-        assert_eq!(feed.block.svc.len(), 12);
-        assert_eq!(feed.parkings.unwrap().names.len(), 260);
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1, "no change, no post");
-        assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no second socket");
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            n_posts(&a, 1).await;
+            let hl = health(&posts(&a).await[0]).clone();
+            assert_eq!(hl["code"], "GSX_OK");
+            assert!(hl.get("gsxVersion").is_none(), "there is no version to tell");
+            assert_eq!(hl["reading"], true);
+            let feed = h.out.wait_for(Option::is_some).await.unwrap().clone().unwrap();
+            assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
+            assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
+            assert_eq!(feed.block.svc.len(), 12);
+            assert_eq!(feed.parkings.unwrap().names.len(), 260);
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1, "no change, no post");
+            assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no second socket");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn gsx_read_off_posts_reading_false_once_and_publishes_none() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let h = start(
-            &a,
-            Opts {
-                features: Some((true, false)),
-                ..opts(g.port)
-            },
-        );
-        n_posts(&a, 1).await;
-        quiet().await;
-        let sent = posts(&a).await;
-        assert_eq!(sent.len(), 1);
-        assert_eq!(health(&sent[0])["code"], "GSX_OK");
-        assert_eq!(health(&sent[0])["reading"], false);
-        assert_eq!(*h.out.borrow(), None);
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let h = start(
+                &a,
+                Opts {
+                    features: Some((true, false)),
+                    ..opts(g.port)
+                },
+            );
+            n_posts(&a, 1).await;
+            quiet().await;
+            let sent = posts(&a).await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(health(&sent[0])["code"], "GSX_OK");
+            assert_eq!(health(&sent[0])["reading"], false);
+            assert_eq!(*h.out.borrow(), None);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn the_tray_switch_and_the_kill_switch_stop_reading() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.tray.send_replace(false);
-        h.out.wait_for(Option::is_none).await.unwrap();
-        n_posts(&a, 2).await;
-        assert_eq!(health(&posts(&a).await[1])["reading"], false);
-        until("the socket closed", async || g.closed.load(Ordering::SeqCst) >= 1).await;
-        h.tray.send_replace(true);
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.features.send_replace(Some((false, true)));
-        h.out.wait_for(Option::is_none).await.unwrap();
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.tray.send_replace(false);
+            h.out.wait_for(Option::is_none).await.unwrap();
+            n_posts(&a, 2).await;
+            assert_eq!(health(&posts(&a).await[1])["reading"], false);
+            until("the socket closed", async || g.closed.load(Ordering::SeqCst) >= 1).await;
+            h.tray.send_replace(true);
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.features.send_replace(Some((false, true)));
+            h.out.wait_for(Option::is_none).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn leaving_msfs_aborts_the_read_loop() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.sim.send_replace(None);
-        h.out.wait_for(Option::is_none).await.unwrap();
-        until("the socket closed", async || g.closed.load(Ordering::SeqCst) == 1).await;
-        quiet().await;
-        assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no probes without MSFS");
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.sim.send_replace(None);
+            h.out.wait_for(Option::is_none).await.unwrap();
+            until("the socket closed", async || g.closed.load(Ordering::SeqCst) == 1).await;
+            quiet().await;
+            assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no probes without MSFS");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_dropped_socket_clears_the_block_and_reconnects_fresh() {
-        let first = (vec![HELLO.into(), snapshot("Gate H1")], true);
-        // The second session sends only a patch: no snapshot yet.
-        let patch = json!({"type":"patch","path":"/services","value":[{"id":"GPU","stateRaw":5}]});
-        let second = (vec![HELLO.into(), patch.to_string()], false);
-        let g = fake_gsx(vec![first, second]).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        until("a reconnect", async || g.accepts.load(Ordering::SeqCst) >= 2).await;
-        let fresh = |f: &Option<GsxFeed>| f.as_ref().is_some_and(|f| f.block.svc.len() == 1);
-        let feed = tokio::time::timeout(Duration::from_secs(5), h.out.wait_for(fresh));
-        let feed = feed.await.expect("no fresh block").unwrap().clone().unwrap();
-        let b = feed.block;
-        assert_eq!(b.svc[0].id, "GPU", "no services from the old session");
-        assert_eq!((b.apt, b.gate), (None, None), "nothing from the old snapshot");
-        assert_eq!(feed.parkings, None);
+        fixtures::limit(async {
+            let first = (vec![HELLO.into(), snapshot("Gate H1")], true);
+            // The second session sends only a patch: no snapshot yet.
+            let patch = json!({"type":"patch","path":"/services","value":[{"id":"GPU","stateRaw":5}]});
+            let second = (vec![HELLO.into(), patch.to_string()], false);
+            let g = fake_gsx(vec![first, second]).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            until("a reconnect", async || g.accepts.load(Ordering::SeqCst) >= 2).await;
+            let fresh = |f: &Option<GsxFeed>| f.as_ref().is_some_and(|f| f.block.svc.len() == 1);
+            let feed = tokio::time::timeout(Duration::from_secs(5), h.out.wait_for(fresh));
+            let feed = feed.await.expect("no fresh block").unwrap().clone().unwrap();
+            let b = feed.block;
+            assert_eq!(b.svc[0].id, "GPU", "no services from the old session");
+            assert_eq!((b.apt, b.gate), (None, None), "nothing from the old snapshot");
+            assert_eq!(feed.parkings, None);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn not_up_yet_after_msfs_connects_waits_for_the_settle_time() {
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            settle: Duration::from_secs(30),
-            ..fast()
-        };
-        let _h = start(
-            &a,
-            Opts {
-                timing,
-                ..opts(refused_port())
-            },
-        );
-        quiet().await;
-        assert!(posts(&a).await.is_empty(), "GSX_NOT_RUNNING is held back");
+        fixtures::limit(async {
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                settle: Duration::from_secs(30),
+                ..fast()
+            };
+            let _h = start(
+                &a,
+                Opts {
+                    timing,
+                    ..opts(refused_port())
+                },
+            );
+            quiet().await;
+            assert!(posts(&a).await.is_empty(), "GSX_NOT_RUNNING is held back");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn the_settle_window_elapses_then_not_running_posts() {
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            settle: Duration::from_millis(300),
-            ..fast()
-        };
-        let o = Opts {
-            timing,
-            ..opts(refused_port())
-        };
-        let t0 = std::time::Instant::now();
-        let _h = start(&a, o);
-        n_posts(&a, 1).await;
-        assert!(t0.elapsed() >= Duration::from_millis(300), "not inside the window");
-        assert_eq!(health(&posts(&a).await[0])["code"], "GSX_NOT_RUNNING");
+        fixtures::limit(async {
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                settle: Duration::from_millis(300),
+                ..fast()
+            };
+            let o = Opts {
+                timing,
+                ..opts(refused_port())
+            };
+            let t0 = std::time::Instant::now();
+            let _h = start(&a, o);
+            n_posts(&a, 1).await;
+            assert!(t0.elapsed() >= Duration::from_millis(300), "not inside the window");
+            assert_eq!(health(&posts(&a).await[0])["code"], "GSX_NOT_RUNNING");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn gsx_ok_posts_at_once_inside_the_settle_window() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            settle: Duration::from_secs(30),
-            ..fast()
-        };
-        let o = Opts { timing, ..opts(g.port) };
-        let _h = start(&a, o);
-        n_posts(&a, 1).await;
-        assert_eq!(health(&posts(&a).await[0])["code"], "GSX_OK");
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                settle: Duration::from_secs(30),
+                ..fast()
+            };
+            let o = Opts { timing, ..opts(g.port) };
+            let _h = start(&a, o);
+            n_posts(&a, 1).await;
+            assert_eq!(health(&posts(&a).await[0])["code"], "GSX_OK");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn nothing_is_read_or_posted_before_the_first_ticket() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            features: None,
-            ..opts(g.port)
-        };
-        let mut h = start(&a, o);
-        quiet().await;
-        assert!(posts(&a).await.is_empty(), "no post before a ticket");
-        assert_eq!(g.accepts.load(Ordering::SeqCst), 0, "no read");
-        assert_eq!(*h.out.borrow(), None);
-        h.features.send_replace(Some((true, true)));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1, "then once");
-        // Signed out (or a new account): back to waiting.
-        h.features.send_replace(None);
-        h.out.wait_for(Option::is_none).await.unwrap();
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                features: None,
+                ..opts(g.port)
+            };
+            let mut h = start(&a, o);
+            quiet().await;
+            assert!(posts(&a).await.is_empty(), "no post before a ticket");
+            assert_eq!(g.accepts.load(Ordering::SeqCst), 0, "no read");
+            assert_eq!(*h.out.borrow(), None);
+            h.features.send_replace(Some((true, true)));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1, "then once");
+            // Signed out (or a new account): back to waiting.
+            h.features.send_replace(None);
+            h.out.wait_for(Option::is_none).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_block_never_lands_after_the_none() {
-        // A GSX that patches without pause: the read loop publishes all the time.
-        let patches = (0..4000).map(|n| {
-            let value = json!({"gate":{"uiGateName":format!("D {}", n % 50)}});
-            let p = json!({"type":"patch","path":"/handlerData","value":value});
-            p.to_string()
-        });
-        let msgs = [HELLO.to_string(), snapshot("Gate H1")].into_iter().chain(patches);
-        let g = fake_gsx(vec![(msgs.collect(), false)]).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        for _ in 0..10 {
-            h.out.wait_for(Option::is_some).await.unwrap();
-            h.tray.send_replace(false);
-            h.out.wait_for(Option::is_none).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            assert_eq!(*h.out.borrow(), None, "a block landed after the None");
-            h.tray.send_replace(true);
-        }
+        fixtures::limit(async {
+            // A GSX that patches without pause: the read loop publishes all the time.
+            let patches = (0..4000).map(|n| {
+                let value = json!({"gate":{"uiGateName":format!("D {}", n % 50)}});
+                let p = json!({"type":"patch","path":"/handlerData","value":value});
+                p.to_string()
+            });
+            let msgs = [HELLO.to_string(), snapshot("Gate H1")].into_iter().chain(patches);
+            let g = fake_gsx(vec![(msgs.collect(), false)]).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            for _ in 0..10 {
+                h.out.wait_for(Option::is_some).await.unwrap();
+                h.tray.send_replace(false);
+                h.out.wait_for(Option::is_none).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(*h.out.borrow(), None, "a block landed after the None");
+                h.tray.send_replace(true);
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_gsx_that_drops_at_once_is_redialled_ever_slower() {
-        let g = fake_gsx(vec![(vec![HELLO.into(), snapshot("Gate H1")], true)]).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            reconnect_after: Duration::from_millis(40),
-            reconnect_max: Duration::from_millis(320),
-            ..fast()
-        };
-        let _h = start(&a, Opts { timing, ..opts(g.port) });
-        // Waits 40, 80, 160, 320: five dials in 600 ms, not fifteen.
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let n = g.accepts.load(Ordering::SeqCst);
-        assert!((3..=6).contains(&n), "{n} dials");
+        fixtures::limit(async {
+            let g = fake_gsx(vec![(vec![HELLO.into(), snapshot("Gate H1")], true)]).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                reconnect_after: Duration::from_millis(40),
+                reconnect_max: Duration::from_millis(320),
+                ..fast()
+            };
+            let _h = start(&a, Opts { timing, ..opts(g.port) });
+            // Waits 40, 80, 160, 320: five dials in 600 ms, not fifteen.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let n = g.accepts.load(Ordering::SeqCst);
+            assert!((3..=6).contains(&n), "{n} dials");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_gsx_that_drops_right_after_its_hello_is_redialled_ever_slower() {
-        // Hello, then a Close before the subscription: the read loop ends at
-        // once and the runner backs off, on every OS.
-        let g = fake_gsx(vec![(vec![HELLO.into()], true)]).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            reconnect_after: Duration::from_millis(40),
-            reconnect_max: Duration::from_millis(320),
-            ..fast()
-        };
-        let _h = start(&a, Opts { timing, ..opts(g.port) });
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let n = g.accepts.load(Ordering::SeqCst);
-        assert!((3..=6).contains(&n), "{n} dials");
+        fixtures::limit(async {
+            // Hello, then a Close before the subscription: the read loop ends at
+            // once and the runner backs off, on every OS.
+            let g = fake_gsx(vec![(vec![HELLO.into()], true)]).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                reconnect_after: Duration::from_millis(40),
+                reconnect_max: Duration::from_millis(320),
+                ..fast()
+            };
+            let _h = start(&a, Opts { timing, ..opts(g.port) });
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let n = g.accepts.load(Ordering::SeqCst);
+            assert!((3..=6).contains(&n), "{n} dials");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn with_reading_off_detection_only_reads_the_hello() {
-        for features in [(true, false), (false, true)] {
-            let g = gsx_up().await;
-            let a = app(ResponseTemplate::new(204)).await;
-            let o = Opts {
-                features: Some(features),
-                ..opts(g.port)
-            };
-            let _h = start(&a, o);
-            n_posts(&a, 1).await;
-            until("three probes", async || g.accepts.load(Ordering::SeqCst) >= 3).await;
-            until("closed probes", async || g.close_frames.load(Ordering::SeqCst) >= 2).await;
-            let all = g.all.lock().unwrap().clone();
-            assert!(all.is_empty(), "{features:?}: no subscribe or state.get: {all:?}");
-        }
+        fixtures::limit(async {
+            for features in [(true, false), (false, true)] {
+                let g = gsx_up().await;
+                let a = app(ResponseTemplate::new(204)).await;
+                let o = Opts {
+                    features: Some(features),
+                    ..opts(g.port)
+                };
+                let _h = start(&a, o);
+                n_posts(&a, 1).await;
+                until("three probes", async || g.accepts.load(Ordering::SeqCst) >= 3).await;
+                until("closed probes", async || g.close_frames.load(Ordering::SeqCst) >= 2).await;
+                let all = g.all.lock().unwrap().clone();
+                assert!(all.is_empty(), "{features:?}: no subscribe or state.get: {all:?}");
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn couatl_reading_zero_does_not_stop_a_gsx_that_says_hello() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            couatl: Some(false),
-            ..opts(g.port)
-        };
-        let mut h = start(&a, o);
-        let up = tokio::time::timeout(Duration::from_secs(5), h.out.wait_for(Option::is_some));
-        up.await.expect("GSX was not read").unwrap();
-        n_posts(&a, 1).await;
-        assert_eq!(health(&posts(&a).await[0])["code"], "GSX_OK");
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                couatl: Some(false),
+                ..opts(g.port)
+            };
+            let mut h = start(&a, o);
+            let up = tokio::time::timeout(Duration::from_secs(5), h.out.wait_for(Option::is_some));
+            up.await.expect("GSX was not read").unwrap();
+            n_posts(&a, 1).await;
+            assert_eq!(health(&posts(&a).await[0])["code"], "GSX_OK");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn failed_posts_back_off_and_success_resets() {
-        let a = MockServer::start().await;
-        let down = ResponseTemplate::new(503).set_body_json(json!({ "error": "unavailable" }));
-        Mock::given(method("POST"))
-            .respond_with(down)
-            .up_to_n_times(5)
-            .with_priority(1)
-            .mount(&a)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(204))
-            .with_priority(5)
-            .mount(&a)
-            .await;
-        let timing = GsxTiming {
-            detect_every: Duration::from_millis(5),
-            post_backoff: Duration::from_millis(20),
-            post_backoff_max: Duration::from_millis(160),
-            ..fast()
-        };
-        let o = Opts {
-            installed: false,
-            timing,
-            ..opts(refused_port())
-        };
-        let t0 = std::time::Instant::now();
-        let h = start(&a, o);
-        // Waits 20, 40, 80, 160, 160 ms: about 460 ms for five failures.
-        n_posts(&a, 6).await;
-        let took = t0.elapsed();
-        assert!(took >= Duration::from_millis(400), "{took:?}");
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 6, "accepted, then quiet");
-        // A new sign-in after the success posts at once.
-        h.credential.send_replace(Some("snc_2".into()));
-        n_posts(&a, 7).await;
+        fixtures::limit(async {
+            let a = MockServer::start().await;
+            let down = ResponseTemplate::new(503).set_body_json(json!({ "error": "unavailable" }));
+            Mock::given(method("POST"))
+                .respond_with(down)
+                .up_to_n_times(5)
+                .with_priority(1)
+                .mount(&a)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(204))
+                .with_priority(5)
+                .mount(&a)
+                .await;
+            let timing = GsxTiming {
+                detect_every: Duration::from_millis(5),
+                post_backoff: Duration::from_millis(20),
+                post_backoff_max: Duration::from_millis(160),
+                ..fast()
+            };
+            let o = Opts {
+                installed: false,
+                timing,
+                ..opts(refused_port())
+            };
+            let t0 = std::time::Instant::now();
+            let h = start(&a, o);
+            // Waits 20, 40, 80, 160, 160 ms: about 460 ms for five failures.
+            n_posts(&a, 6).await;
+            let took = t0.elapsed();
+            assert!(took >= Duration::from_millis(400), "{took:?}");
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 6, "accepted, then quiet");
+            // A new sign-in after the success posts at once.
+            h.credential.send_replace(Some("snc_2".into()));
+            n_posts(&a, 7).await;
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_changed_health_posts_at_once_during_the_backoff() {
-        let g = gsx_up().await;
-        let a = app(ResponseTemplate::new(404)).await;
-        let timing = GsxTiming {
-            post_backoff: Duration::from_secs(10),
-            post_backoff_max: Duration::from_secs(60),
-            ..fast()
-        };
-        let mut h = start(&a, Opts { timing, ..opts(g.port) });
-        h.out.wait_for(Option::is_some).await.unwrap();
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1, "404: held for the backoff");
-        h.tray.send_replace(false);
-        n_posts(&a, 2).await;
-        assert_eq!(health(&posts(&a).await[1])["reading"], false);
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 2);
+        fixtures::limit(async {
+            let g = gsx_up().await;
+            let a = app(ResponseTemplate::new(404)).await;
+            let timing = GsxTiming {
+                post_backoff: Duration::from_secs(10),
+                post_backoff_max: Duration::from_secs(60),
+                ..fast()
+            };
+            let mut h = start(&a, Opts { timing, ..opts(g.port) });
+            h.out.wait_for(Option::is_some).await.unwrap();
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1, "404: held for the backoff");
+            h.tray.send_replace(false);
+            n_posts(&a, 2).await;
+            assert_eq!(health(&posts(&a).await[1])["reading"], false);
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 2);
+        })
+        .await;
     }
 
     #[test]
@@ -1589,68 +1649,77 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_stops_posting_until_the_next_ticket() {
-        let a = MockServer::start().await;
-        let off = json!({ "error": "disabled" });
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(503).set_body_json(off))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&a)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(204))
-            .with_priority(5)
-            .mount(&a)
-            .await;
-        let h = start(
-            &a,
-            Opts {
-                installed: false,
-                ..opts(refused_port())
-            },
-        );
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1, "no retries while switched off");
-        h.features.send_replace(Some((true, true)));
-        n_posts(&a, 2).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 2, "accepted, then quiet");
+        fixtures::limit(async {
+            let a = MockServer::start().await;
+            let off = json!({ "error": "disabled" });
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(503).set_body_json(off))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&a)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(204))
+                .with_priority(5)
+                .mount(&a)
+                .await;
+            let h = start(
+                &a,
+                Opts {
+                    installed: false,
+                    ..opts(refused_port())
+                },
+            );
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1, "no retries while switched off");
+            h.features.send_replace(Some((true, true)));
+            n_posts(&a, 2).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 2, "accepted, then quiet");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_refused_credential_stops_until_it_changes() {
-        let a = app(ResponseTemplate::new(401).set_body_json(json!({ "error": "revoked" }))).await;
-        let h = start(
-            &a,
-            Opts {
-                installed: false,
-                ..opts(refused_port())
-            },
-        );
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1);
-        h.credential.send_replace(Some("snc_2".into()));
-        n_posts(&a, 2).await;
-        let reqs = a.received_requests().await.unwrap();
-        assert_eq!(reqs[1].headers["authorization"], "Bearer snc_2");
+        fixtures::limit(async {
+            let a = app(ResponseTemplate::new(401).set_body_json(json!({ "error": "revoked" }))).await;
+            let h = start(
+                &a,
+                Opts {
+                    installed: false,
+                    ..opts(refused_port())
+                },
+            );
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1);
+            h.credential.send_replace(Some("snc_2".into()));
+            n_posts(&a, 2).await;
+            let reqs = a.received_requests().await.unwrap();
+            assert_eq!(reqs[1].headers["authorization"], "Bearer snc_2");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn an_invalid_body_is_not_resent() {
-        let bad = json!({ "error": "invalid_body", "path": "health.code" });
-        let a = app(ResponseTemplate::new(400).set_body_json(bad)).await;
-        let _h = start(
-            &a,
-            Opts {
-                installed: false,
-                ..opts(refused_port())
-            },
-        );
-        n_posts(&a, 1).await;
-        quiet().await;
-        assert_eq!(posts(&a).await.len(), 1);
+        fixtures::limit(async {
+            let bad = json!({ "error": "invalid_body", "path": "health.code" });
+            let a = app(ResponseTemplate::new(400).set_body_json(bad)).await;
+            let _h = start(
+                &a,
+                Opts {
+                    installed: false,
+                    ..opts(refused_port())
+                },
+            );
+            n_posts(&a, 1).await;
+            quiet().await;
+            assert_eq!(posts(&a).await.len(), 1);
+        })
+        .await;
     }
 
     async fn gsx_answering(wait_ms: u64) -> FakeGsx {
@@ -1664,182 +1733,212 @@ mod tests {
 
     #[tokio::test]
     async fn a_gate_runs_on_gsx_and_its_result_lands_on_the_block() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
-        h.last_is("c1", true, None).await;
-        let got = sent(&g);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["verb"], "gate.select");
-        assert_eq!(got[0]["args"]["gate"], " Gate H2 ");
-        h.cmd("c2", "gsx.simbrief", json!({})).await;
-        h.last_is("c2", true, None).await;
-        assert_eq!(sent(&g)[1]["args"]["command"], "RELOAD_SIMBRIEF");
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+            h.last_is("c1", true, None).await;
+            let got = sent(&g);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0]["verb"], "gate.select");
+            assert_eq!(got[0]["args"]["gate"], " Gate H2 ");
+            h.cmd("c2", "gsx.simbrief", json!({})).await;
+            h.last_is("c2", true, None).await;
+            assert_eq!(sent(&g)[1]["args"]["command"], "RELOAD_SIMBRIEF");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_gate_gsx_does_not_list_is_unknown_and_not_sent() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"Gate 999"})).await;
-        h.last_is("c1", false, Some("unknown_gate")).await;
-        h.cmd("c2", "gsx.gate", json!({"gate":"gate h2"})).await;
-        h.last_is("c2", false, Some("unknown_gate")).await;
-        assert!(sent(&g).is_empty(), "GSX was never asked");
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("c1", "gsx.gate", json!({"gate":"Gate 999"})).await;
+            h.last_is("c1", false, Some("unknown_gate")).await;
+            h.cmd("c2", "gsx.gate", json!({"gate":"gate h2"})).await;
+            h.last_is("c2", false, Some("unknown_gate")).await;
+            assert!(sent(&g).is_empty(), "GSX was never asked");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_command_older_than_10_s_is_dropped() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        let old = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
-        h.cmd_at(old, "c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
-        h.cmd("c2", "gsx.simbrief", json!({})).await;
-        h.last_is("c2", true, None).await;
-        let got = sent(&g);
-        assert_eq!(got.len(), 1, "c1 never ran");
-        assert_eq!(got[0]["verb"], "command.run");
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            let old = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
+            h.cmd_at(old, "c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+            h.cmd("c2", "gsx.simbrief", json!({})).await;
+            h.last_is("c2", true, None).await;
+            let got = sent(&g);
+            assert_eq!(got.len(), 1, "c1 never ran");
+            assert_eq!(got[0]["verb"], "command.run");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_ticket_during_the_redial_wait_clears_the_read_override() {
-        // Probe 1 stays open; the reading session (2) drops at once.
-        let up = (vec![HELLO.into(), snapshot("Gate H1")], false);
-        let drops = (vec![HELLO.into(), snapshot("Gate H1")], true);
-        let g = fake_gsx(vec![up.clone(), drops, up]).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            reconnect_after: Duration::from_millis(400),
-            ..fast()
-        };
-        let o = Opts {
-            features: Some((true, false)),
-            timing,
-            ..opts(g.port)
-        };
-        let h = start(&a, o);
-        n_posts(&a, 1).await;
-        h.cmd("r1", "gsx.read", json!({"on":true})).await;
-        until("the session dropped", async || g.closed.load(Ordering::SeqCst) >= 1).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Inside the 400 ms wait: the ticket says GSX is not read.
-        h.features.send_replace(Some((true, false)));
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert_eq!(*h.out.borrow(), None, "the override outlived the ticket");
-        let last = posts(&a).await.last().cloned().unwrap();
-        assert_eq!(health(&last)["reading"], false);
+        fixtures::limit(async {
+            // Probe 1 stays open; the reading session (2) drops at once.
+            let up = (vec![HELLO.into(), snapshot("Gate H1")], false);
+            let drops = (vec![HELLO.into(), snapshot("Gate H1")], true);
+            let g = fake_gsx(vec![up.clone(), drops, up]).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                reconnect_after: Duration::from_millis(400),
+                ..fast()
+            };
+            let o = Opts {
+                features: Some((true, false)),
+                timing,
+                ..opts(g.port)
+            };
+            let h = start(&a, o);
+            n_posts(&a, 1).await;
+            h.cmd("r1", "gsx.read", json!({"on":true})).await;
+            until("the session dropped", async || g.closed.load(Ordering::SeqCst) >= 1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Inside the 400 ms wait: the ticket says GSX is not read.
+            h.features.send_replace(Some((true, false)));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(*h.out.borrow(), None, "the override outlived the ticket");
+            let last = posts(&a).await.last().cloned().unwrap();
+            assert_eq!(health(&last)["reading"], false);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn the_same_gsx_read_twice_probes_once() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let timing = GsxTiming {
-            detect_every: Duration::from_secs(30),
-            ..fast()
-        };
-        let o = Opts {
-            features: Some((true, false)),
-            timing,
-            ..opts(g.port)
-        };
-        let mut h = start(&a, o);
-        n_posts(&a, 1).await;
-        h.tray.send_replace(false);
-        until("a probe for the tray", async || g.accepts.load(Ordering::SeqCst) >= 2).await;
-        quiet().await;
-        let before = g.accepts.load(Ordering::SeqCst);
-        h.cmd("r1", "gsx.read", json!({"on":true})).await;
-        until("a probe for r1", async || g.accepts.load(Ordering::SeqCst) > before).await;
-        h.cmd("r2", "gsx.read", json!({"on":true})).await;
-        quiet().await;
-        assert_eq!(g.accepts.load(Ordering::SeqCst), before + 1, "r2 changed nothing");
-        // Tray back on: reading, and r2's ok is the last result.
-        h.tray.send_replace(true);
-        h.last_is("r2", true, None).await;
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let timing = GsxTiming {
+                detect_every: Duration::from_secs(30),
+                ..fast()
+            };
+            let o = Opts {
+                features: Some((true, false)),
+                timing,
+                ..opts(g.port)
+            };
+            let mut h = start(&a, o);
+            n_posts(&a, 1).await;
+            h.tray.send_replace(false);
+            until("a probe for the tray", async || g.accepts.load(Ordering::SeqCst) >= 2).await;
+            quiet().await;
+            let before = g.accepts.load(Ordering::SeqCst);
+            h.cmd("r1", "gsx.read", json!({"on":true})).await;
+            until("a probe for r1", async || g.accepts.load(Ordering::SeqCst) > before).await;
+            h.cmd("r2", "gsx.read", json!({"on":true})).await;
+            quiet().await;
+            assert_eq!(g.accepts.load(Ordering::SeqCst), before + 1, "r2 changed nothing");
+            // Tray back on: reading, and r2's ok is the last result.
+            h.tray.send_replace(true);
+            h.last_is("r2", true, None).await;
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_second_command_while_one_runs_is_busy() {
-        let g = gsx_answering(400).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
-        until("c1 at GSX", async || sent(&g).len() == 1).await;
-        h.cmd("c2", "gsx.simbrief", json!({})).await;
-        h.last_is("c2", false, Some("busy")).await;
-        h.last_is("c1", true, None).await;
-        assert_eq!(sent(&g).len(), 1, "c2 never reached GSX");
+        fixtures::limit(async {
+            let g = gsx_answering(400).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+            until("c1 at GSX", async || sent(&g).len() == 1).await;
+            h.cmd("c2", "gsx.simbrief", json!({})).await;
+            h.last_is("c2", false, Some("busy")).await;
+            h.last_is("c1", true, None).await;
+            assert_eq!(sent(&g).len(), 1, "c2 never reached GSX");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn commands_while_not_reading_are_not_run() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            features: Some((true, false)),
-            ..opts(g.port)
-        };
-        let h = start(&a, o);
-        n_posts(&a, 1).await;
-        h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
-        h.cmd("c2", "gsx.simbrief", json!({})).await;
-        quiet().await;
-        assert!(sent(&g).is_empty());
-        assert_eq!(*h.out.borrow(), None);
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                features: Some((true, false)),
+                ..opts(g.port)
+            };
+            let h = start(&a, o);
+            n_posts(&a, 1).await;
+            h.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+            h.cmd("c2", "gsx.simbrief", json!({})).await;
+            quiet().await;
+            assert!(sent(&g).is_empty());
+            assert_eq!(*h.out.borrow(), None);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn services_and_pushback_never_reach_gsx() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("c1", "gsx.service", json!({"service":"Boarding"})).await;
-        h.cmd("c2", "gsx.push", json!({})).await;
-        h.cmd("c3", "gsx.gate", json!({"gate":"Gate H2"})).await;
-        h.last_is("c3", true, None).await;
-        assert_eq!(sent(&g).len(), 1, "only the gate");
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("c1", "gsx.service", json!({"service":"Boarding"})).await;
+            h.cmd("c2", "gsx.push", json!({})).await;
+            h.cmd("c3", "gsx.gate", json!({"gate":"Gate H2"})).await;
+            h.last_is("c3", true, None).await;
+            assert_eq!(sent(&g).len(), 1, "only the gate");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn gsx_read_off_holds_until_the_next_ticket() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let mut h = start(&a, opts(g.port));
-        h.out.wait_for(Option::is_some).await.unwrap();
-        h.cmd("r1", "gsx.read", json!({"on":false})).await;
-        h.out.wait_for(Option::is_none).await.unwrap();
-        n_posts(&a, 2).await;
-        assert_eq!(health(&posts(&a).await[1])["reading"], false);
-        quiet().await;
-        assert_eq!(*h.out.borrow(), None, "still off");
-        // The next ticket wins again.
-        h.features.send_replace(Some((true, true)));
-        h.out.wait_for(Option::is_some).await.unwrap();
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let mut h = start(&a, opts(g.port));
+            h.out.wait_for(Option::is_some).await.unwrap();
+            h.cmd("r1", "gsx.read", json!({"on":false})).await;
+            h.out.wait_for(Option::is_none).await.unwrap();
+            n_posts(&a, 2).await;
+            assert_eq!(health(&posts(&a).await[1])["reading"], false);
+            quiet().await;
+            assert_eq!(*h.out.borrow(), None, "still off");
+            // The next ticket wins again.
+            h.features.send_replace(Some((true, true)));
+            h.out.wait_for(Option::is_some).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn gsx_read_on_reads_against_the_ticket_and_says_ok() {
-        let g = gsx_answering(0).await;
-        let a = app(ResponseTemplate::new(204)).await;
-        let o = Opts {
-            features: Some((true, false)),
-            ..opts(g.port)
-        };
-        let mut h = start(&a, o);
-        n_posts(&a, 1).await;
-        h.cmd("r1", "gsx.read", json!({"on":true})).await;
-        h.last_is("r1", true, None).await;
-        h.features.send_replace(Some((true, false)));
-        h.out.wait_for(Option::is_none).await.unwrap();
+        fixtures::limit(async {
+            let g = gsx_answering(0).await;
+            let a = app(ResponseTemplate::new(204)).await;
+            let o = Opts {
+                features: Some((true, false)),
+                ..opts(g.port)
+            };
+            let mut h = start(&a, o);
+            n_posts(&a, 1).await;
+            h.cmd("r1", "gsx.read", json!({"on":true})).await;
+            h.last_is("r1", true, None).await;
+            h.features.send_replace(Some((true, false)));
+            h.out.wait_for(Option::is_none).await.unwrap();
+        })
+        .await;
     }
 
     fn frame() -> Frame {

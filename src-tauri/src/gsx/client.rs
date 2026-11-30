@@ -209,8 +209,10 @@ mod tests {
 
     async fn text(ws: &mut ServerWs) -> Value {
         loop {
-            if let Some(Ok(Message::Text(t))) = ws.next().await {
-                return serde_json::from_str(&t).unwrap();
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                Some(Ok(_)) => {}
+                gone => panic!("the client is gone: {gone:?}"),
             }
         }
     }
@@ -224,161 +226,185 @@ mod tests {
 
     #[tokio::test]
     async fn refused_port_is_refused() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        assert!(matches!(GsxClient::connect(port).await, Err(Hello::Refused)));
+        fixtures::limit(async {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            drop(l);
+            assert!(matches!(GsxClient::connect(port).await, Err(Hello::Refused)));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn subscribe_asks_for_state_only_then_a_snapshot() {
-        let port = server(|mut ws| async move {
-            ws.send(hello()).await.unwrap();
-            let a = text(&mut ws).await;
-            let b = text(&mut ws).await;
-            assert_eq!(a["type"], "subscribe");
-            assert_eq!(a["channels"], json!(["state"]));
-            assert_eq!(b["verb"], "state.get");
-            let snap = fixtures::board().snapshot_at(60_000);
-            ws.send(Message::text(snap.to_string())).await.unwrap();
-            let c = text(&mut ws).await;
-            assert_eq!((&b["id"], &c["id"]), (&json!("state.get.1"), &json!("state.get.2")));
-            let _ = ws.next().await;
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                ws.send(hello()).await.unwrap();
+                let a = text(&mut ws).await;
+                let b = text(&mut ws).await;
+                assert_eq!(a["type"], "subscribe");
+                assert_eq!(a["channels"], json!(["state"]));
+                assert_eq!(b["verb"], "state.get");
+                let snap = fixtures::board().snapshot_at(60_000);
+                ws.send(Message::text(snap.to_string())).await.unwrap();
+                let c = text(&mut ws).await;
+                assert_eq!((&b["id"], &c["id"]), (&json!("state.get.1"), &json!("state.get.2")));
+                let _ = ws.next().await;
+            })
+            .await;
+            let (mut c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            let want = Hello::Valid {
+                protocol: 1,
+                auth_required: false,
+                gsx_running: false,
+            };
+            assert_eq!(hello, want);
+            c.subscribe().await.unwrap();
+            assert!(matches!(c.next().await, Some(Msg::Update(_))));
+            c.state_get().await.unwrap();
         })
         .await;
-        let (mut c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        let want = Hello::Valid {
-            protocol: 1,
-            auth_required: false,
-            gsx_running: false,
-        };
-        assert_eq!(hello, want);
-        c.subscribe().await.unwrap();
-        assert!(matches!(c.next().await, Some(Msg::Update(_))));
-        c.state_get().await.unwrap();
     }
 
     #[tokio::test]
     async fn connect_sends_nothing_and_close_sends_a_close_frame() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let port = server(|mut ws| async move {
-            ws.send(hello()).await.unwrap();
-            let mut got = vec![];
-            while let Some(Ok(m)) = ws.next().await {
-                got.push(m);
-            }
-            let _ = tx.send(got);
+        fixtures::limit(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let port = server(|mut ws| async move {
+                ws.send(hello()).await.unwrap();
+                let mut got = vec![];
+                while let Some(Ok(m)) = ws.next().await {
+                    got.push(m);
+                }
+                let _ = tx.send(got);
+            })
+            .await;
+            let (c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            assert!(matches!(hello, Hello::Valid { .. }));
+            c.close().await;
+            let got = rx.await.unwrap();
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(matches!(got[0], Message::Close(_)), "{got:?}");
         })
         .await;
-        let (c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        assert!(matches!(hello, Hello::Valid { .. }));
-        c.close().await;
-        let got = rx.await.unwrap();
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert!(matches!(got[0], Message::Close(_)), "{got:?}");
     }
 
     #[tokio::test]
     async fn malformed_hello_is_invalid() {
-        for bad in ["not json", r#"{"type":"hello"}"#, r#"{"type":"patch"}"#] {
-            let port = server(move |mut ws| async move {
-                ws.send(Message::text(bad)).await.unwrap();
-                let _ = ws.next().await;
-            })
-            .await;
-            let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-            assert_eq!(hello, Hello::Invalid, "{bad}");
-        }
+        fixtures::limit(async {
+            for bad in ["not json", r#"{"type":"hello"}"#, r#"{"type":"patch"}"#] {
+                let port = server(move |mut ws| async move {
+                    ws.send(Message::text(bad)).await.unwrap();
+                    let _ = ws.next().await;
+                })
+                .await;
+                let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+                assert_eq!(hello, Hello::Invalid, "{bad}");
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn auth_required_hello_does_not_subscribe() {
-        let port = server(|mut ws| async move {
-            let h = r#"{"type":"hello","protocol":1,"engine":"couatl","authRequired":true}"#;
-            ws.send(Message::text(h)).await.unwrap();
-            let got = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
-            assert!(got.is_err() || !matches!(got, Ok(Some(Ok(Message::Text(_))))));
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                let h = r#"{"type":"hello","protocol":1,"engine":"couatl","authRequired":true}"#;
+                ws.send(Message::text(h)).await.unwrap();
+                let got = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
+                assert!(got.is_err() || !matches!(got, Ok(Some(Ok(Message::Text(_))))));
+            })
+            .await;
+            let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            assert!(matches!(
+                hello,
+                Hello::Valid {
+                    auth_required: true,
+                    ..
+                }
+            ));
         })
         .await;
-        let (_c, hello) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        assert!(matches!(
-            hello,
-            Hello::Valid {
-                auth_required: true,
-                ..
-            }
-        ));
     }
 
     #[tokio::test]
     async fn command_matches_its_result_and_keeps_other_messages() {
-        let port = server(|mut ws| async move {
-            ws.send(hello()).await.unwrap();
-            text(&mut ws).await;
-            text(&mut ws).await;
-            let cmd = text(&mut ws).await;
-            assert_eq!(cmd["id"], "sn.1");
-            assert_eq!(cmd["verb"], "gate.select");
-            assert_eq!(cmd["args"]["gate"], "D 7");
-            for m in [
-                r#"{"type":"patch","path":"/state","value":1}"#,
-                r#"{"type":"patch","path":"/services","value":[]}"#,
-                r#"{"type":"result","id":"other","ok":true}"#,
-                r#"{"type":"event","topic":"engine","gsxRunning":false}"#,
-            ] {
-                ws.send(Message::text(m)).await.unwrap();
-            }
-            let r = r#"{"type":"result","id":"sn.1","ok":false,"error":{"code":"not_found","message":"m"}}"#;
-            ws.send(Message::text(r)).await.unwrap();
-            let _ = ws.next().await;
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                ws.send(hello()).await.unwrap();
+                text(&mut ws).await;
+                text(&mut ws).await;
+                let cmd = text(&mut ws).await;
+                assert_eq!(cmd["id"], "sn.1");
+                assert_eq!(cmd["verb"], "gate.select");
+                assert_eq!(cmd["args"]["gate"], "D 7");
+                for m in [
+                    r#"{"type":"patch","path":"/state","value":1}"#,
+                    r#"{"type":"patch","path":"/services","value":[]}"#,
+                    r#"{"type":"result","id":"other","ok":true}"#,
+                    r#"{"type":"event","topic":"engine","gsxRunning":false}"#,
+                ] {
+                    ws.send(Message::text(m)).await.unwrap();
+                }
+                let r = r#"{"type":"result","id":"sn.1","ok":false,"error":{"code":"not_found","message":"m"}}"#;
+                ws.send(Message::text(r)).await.unwrap();
+                let _ = ws.next().await;
+            })
+            .await;
+            let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            c.subscribe().await.unwrap();
+            let r = c.command("gate.select", json!({"gate":"D 7"})).await.unwrap();
+            assert!(!r.ok);
+            assert_eq!(r.code.as_deref(), Some("not_found"));
+            assert!(matches!(c.next().await, Some(Msg::Update(_))));
+            assert_eq!(c.next().await, Some(Msg::Engine(false)));
         })
         .await;
-        let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        c.subscribe().await.unwrap();
-        let r = c.command("gate.select", json!({"gate":"D 7"})).await.unwrap();
-        assert!(!r.ok);
-        assert_eq!(r.code.as_deref(), Some("not_found"));
-        assert!(matches!(c.next().await, Some(Msg::Update(_))));
-        assert_eq!(c.next().await, Some(Msg::Engine(false)));
     }
 
     #[tokio::test]
     async fn command_times_out_without_a_result() {
-        let port = server(|mut ws| async move {
-            ws.send(hello()).await.unwrap();
-            while ws.next().await.is_some() {}
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                ws.send(hello()).await.unwrap();
+                while ws.next().await.is_some() {}
+            })
+            .await;
+            let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            c.result_timeout = Duration::from_millis(200);
+            let e = c.command("menu.close", json!({})).await.unwrap_err();
+            assert!(matches!(e, CommandError::Timeout), "{e}");
         })
         .await;
-        let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        c.result_timeout = Duration::from_millis(200);
-        let e = c.command("menu.close", json!({})).await.unwrap_err();
-        assert!(matches!(e, CommandError::Timeout), "{e}");
     }
 
     #[tokio::test]
     async fn backlog_is_capped_dropping_the_oldest() {
-        let port = server(|mut ws| async move {
-            ws.send(hello()).await.unwrap();
-            text(&mut ws).await;
-            text(&mut ws).await;
-            text(&mut ws).await;
-            for n in 0..300 {
-                let p = format!(r#"{{"type":"patch","path":"/simbrief","value":{{"gen":{n}}}}}"#);
-                ws.send(Message::text(p)).await.unwrap();
-            }
-            ws.send(Message::text(r#"{"type":"result","id":"sn.1","ok":true}"#))
-                .await
-                .unwrap();
-            let _ = ws.next().await;
+        fixtures::limit(async {
+            let port = server(|mut ws| async move {
+                ws.send(hello()).await.unwrap();
+                text(&mut ws).await;
+                text(&mut ws).await;
+                text(&mut ws).await;
+                for n in 0..300 {
+                    let p = format!(r#"{{"type":"patch","path":"/simbrief","value":{{"gen":{n}}}}}"#);
+                    ws.send(Message::text(p)).await.unwrap();
+                }
+                ws.send(Message::text(r#"{"type":"result","id":"sn.1","ok":true}"#))
+                    .await
+                    .unwrap();
+                let _ = ws.next().await;
+            })
+            .await;
+            let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
+            c.subscribe().await.unwrap();
+            c.command("menu.close", json!({})).await.unwrap();
+            assert_eq!(c.backlog.len(), BACKLOG_MAX);
+            let Some(Msg::Update(u)) = c.next().await else {
+                panic!("no update");
+            };
+            assert_eq!(u.simbrief.unwrap().unwrap().gen, Some(300 - BACKLOG_MAX as u64));
         })
         .await;
-        let (mut c, _) = GsxClient::connect(port).await.unwrap_or_else(|_| panic!("refused"));
-        c.subscribe().await.unwrap();
-        c.command("menu.close", json!({})).await.unwrap();
-        assert_eq!(c.backlog.len(), BACKLOG_MAX);
-        let Some(Msg::Update(u)) = c.next().await else {
-            panic!("no update");
-        };
-        assert_eq!(u.simbrief.unwrap().unwrap().gen, Some(300 - BACKLOG_MAX as u64));
     }
 }

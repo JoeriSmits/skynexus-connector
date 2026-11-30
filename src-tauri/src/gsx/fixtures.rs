@@ -2,7 +2,9 @@
 //! Remote API at EHAM, `tests/fixtures/gsx/turnaround-*.jsonl`, one
 //! `{"at": ms, "msg": {..}}` per line.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -137,4 +139,11 @@ pub fn garbage() -> Vec<Value> {
         json!({"type":"hello","protocol":"x","gsxRunning":false}),
         json!({"type":"mystery","x":1}),
     ]
+}
+
+/// A test that hangs fails.
+pub async fn limit<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), test)
+        .await
+        .expect("the test hangs")
 }

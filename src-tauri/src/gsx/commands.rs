@@ -171,6 +171,7 @@ async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{Arc, Mutex};
@@ -304,72 +305,90 @@ mod tests {
 
     #[tokio::test]
     async fn a_gate_selects_that_gate_as_gsx_has_it() {
-        let (r, got) = run(vec![ok()], Cmd::Gate(" Gate H1 ".into())).await;
-        assert_eq!(r, done());
-        assert_eq!(got.lock().unwrap()[0]["verb"], "gate.select");
-        // Exactly these: never a revokeServices.
-        assert_eq!(args(&got), [json!({"gate":" Gate H1 ","force":false})]);
+        fixtures::limit(async {
+            let (r, got) = run(vec![ok()], Cmd::Gate(" Gate H1 ".into())).await;
+            assert_eq!(r, done());
+            assert_eq!(got.lock().unwrap()[0]["verb"], "gate.select");
+            // Exactly these: never a revokeServices.
+            assert_eq!(args(&got), [json!({"gate":" Gate H1 ","force":false})]);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_gate_not_found_is_asked_for_once_more_trimmed() {
-        let (r, got) = run(vec![no("not_found"), ok()], Cmd::Gate(" Gate H1 ".into())).await;
-        assert_eq!(r, done());
-        let want = [" Gate H1 ", "Gate H1"].map(|g| json!({"gate":g,"force":false}));
-        assert_eq!(args(&got), want);
-        let (r, got) = run(vec![no("not_found")], Cmd::Gate(" Gate H1 ".into())).await;
-        assert_eq!(r, refused("c1".into(), "not_found"));
-        assert_eq!(args(&got).len(), 2, "once more, not for ever");
-        let (r, got) = run(vec![no("not_found"), no("ambiguous")], Cmd::Gate(" Gate 16 ".into())).await;
-        assert_eq!(r, refused("c1".into(), "ambiguous"));
-        assert_eq!(args(&got).len(), 2);
-        let (_, got) = run(vec![no("not_found")], Cmd::Gate("Gate H1".into())).await;
-        assert_eq!(args(&got).len(), 1, "trimmed already");
+        fixtures::limit(async {
+            let (r, got) = run(vec![no("not_found"), ok()], Cmd::Gate(" Gate H1 ".into())).await;
+            assert_eq!(r, done());
+            let want = [" Gate H1 ", "Gate H1"].map(|g| json!({"gate":g,"force":false}));
+            assert_eq!(args(&got), want);
+            let (r, got) = run(vec![no("not_found")], Cmd::Gate(" Gate H1 ".into())).await;
+            assert_eq!(r, refused("c1".into(), "not_found"));
+            assert_eq!(args(&got).len(), 2, "once more, not for ever");
+            let (r, got) = run(vec![no("not_found"), no("ambiguous")], Cmd::Gate(" Gate 16 ".into())).await;
+            assert_eq!(r, refused("c1".into(), "ambiguous"));
+            assert_eq!(args(&got).len(), 2);
+            let (_, got) = run(vec![no("not_found")], Cmd::Gate("Gate H1".into())).await;
+            assert_eq!(args(&got).len(), 1, "trimmed already");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn the_other_gate_codes_are_passed_on_without_a_retry() {
-        for code in [
-            "ambiguous",
-            "already_parked",
-            "already_selected",
-            "services_active",
-            "assigned_to_other",
-            "no_airport",
-            "bad_args",
-            "gsx_not_running",
-        ] {
-            let (r, got) = run(vec![no(code)], Cmd::Gate(" Gate H1 ".into())).await;
-            assert_eq!(r, refused("c1".into(), code));
-            assert_eq!(args(&got).len(), 1, "{code}");
-        }
+        fixtures::limit(async {
+            for code in [
+                "ambiguous",
+                "already_parked",
+                "already_selected",
+                "services_active",
+                "assigned_to_other",
+                "no_airport",
+                "bad_args",
+                "gsx_not_running",
+            ] {
+                let (r, got) = run(vec![no(code)], Cmd::Gate(" Gate H1 ".into())).await;
+                assert_eq!(r, refused("c1".into(), code));
+                assert_eq!(args(&got).len(), 1, "{code}");
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn simbrief_runs_reload_simbrief() {
-        let (r, got) = run(vec![ok()], Cmd::Simbrief).await;
-        assert_eq!(r, done());
-        assert_eq!(got.lock().unwrap()[0]["verb"], "command.run");
-        assert_eq!(args(&got), [json!({"command":"RELOAD_SIMBRIEF"})]);
-        let (r, got) = run(vec![no("not_found")], Cmd::Simbrief).await;
-        assert_eq!(r, refused("c1".into(), "not_found"));
-        assert_eq!(args(&got).len(), 1);
+        fixtures::limit(async {
+            let (r, got) = run(vec![ok()], Cmd::Simbrief).await;
+            assert_eq!(r, done());
+            assert_eq!(got.lock().unwrap()[0]["verb"], "command.run");
+            assert_eq!(args(&got), [json!({"command":"RELOAD_SIMBRIEF"})]);
+            let (r, got) = run(vec![no("not_found")], Cmd::Simbrief).await;
+            assert_eq!(r, refused("c1".into(), "not_found"));
+            assert_eq!(args(&got).len(), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn no_result_in_time_is_timeout() {
-        let (port, _got) = gsx(vec![]).await;
-        let mut c = client(port).await;
-        c.set_result_timeout(Duration::from_millis(100));
-        let r = execute(&mut c, "c4".into(), Cmd::Simbrief).await;
-        assert_eq!(r, refused("c4".into(), TIMEOUT));
+        fixtures::limit(async {
+            let (port, _got) = gsx(vec![]).await;
+            let mut c = client(port).await;
+            c.set_result_timeout(Duration::from_millis(100));
+            let r = execute(&mut c, "c4".into(), Cmd::Simbrief).await;
+            assert_eq!(r, refused("c4".into(), TIMEOUT));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn read_sends_nothing_to_gsx() {
-        let (r, got) = run(vec![ok()], Cmd::Read(true)).await;
-        assert!(r.ok);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(got.lock().unwrap().is_empty());
+        fixtures::limit(async {
+            let (r, got) = run(vec![ok()], Cmd::Read(true)).await;
+            assert!(r.ok);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(got.lock().unwrap().is_empty());
+        })
+        .await;
     }
 }

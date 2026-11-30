@@ -167,7 +167,8 @@ fn judge(result: &Value, asked: &str) -> Judged {
     };
     let (ui_gate, ui, short) = (name("uiGateName"), name("uiName"), name("gate"));
     let tail = |n: &str, t: &str, sep: &str| n.strip_suffix(t).is_some_and(|rest| rest.ends_with(sep));
-    let full = [ui_gate, ui, short].contains(&Some(asked)) || ui.is_some_and(|n| tail(n, asked, " | ") || tail(n, asked, "   "));
+    let full = [ui_gate, ui, short].contains(&Some(asked))
+        || ui.is_some_and(|n| tail(n, asked, " | ") || tail(n, asked, "   "));
     let by_short = ui_gate.is_none() && ui.is_none() && short.is_some_and(|n| tail(asked, n, " "));
     match (ui_gate, ui, short) {
         (None, None, None) => Judged::Unknown,

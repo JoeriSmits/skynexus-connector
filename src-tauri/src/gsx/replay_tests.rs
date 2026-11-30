@@ -25,10 +25,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::block::Emitter;
 use super::fixtures::{self, fold, Fixture, EPOCH_MS};
-use super::runner::{frame_json, run, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming};
+use super::runner::{frame_json, run, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink};
 use crate::api::ApiClient;
 use crate::frame::{Frame, Own, SimKind};
-use crate::sim::SimExtras;
+use crate::sim::{SimExtras, SimState};
 
 /// Real milliseconds; the virtual clock stands still.
 async fn real_ms(ms: u64) {
@@ -139,7 +139,7 @@ struct Rig {
     conn: Option<Conn>,
     out: watch::Receiver<Option<GsxFeed>>,
     features: watch::Sender<Option<(bool, bool)>>,
-    sim: watch::Sender<Option<SimKind>>,
+    sim: watch::Sender<SimLink>,
     extras: watch::Sender<SimExtras>,
     cmds: mpsc::Sender<(Instant, Value)>,
     app: MockServer,
@@ -192,7 +192,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
     let (credential, credential_rx) = watch::channel(Some("snc_1".to_string()));
     let (features, features_rx) = watch::channel(Some((true, true)));
     let (tray, tray_rx) = watch::channel(true);
-    let (sim, sim_rx) = watch::channel(Some(SimKind::Msfs));
+    let (sim, sim_rx) = watch::channel(SimLink::flying(SimKind::Msfs));
     let (extras, extras_rx) = watch::channel(SimExtras {
         couatl_started: couatl,
         ..SimExtras::default()
@@ -951,12 +951,12 @@ async fn done_after(secs: u64, away: impl Fn(&Rig), back: impl Fn(&Rig)) -> usiz
 
 #[tokio::test(start_paused = true)]
 async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
-    // The ESC menu, a stall, Searching: the driver says there is no flight.
+    // The ESC menu, a stall: the driver says there is no flight.
     let gone = |r: &Rig| {
-        let _ = r.sim.send_replace(None);
+        let _ = r.sim.send_replace(SimLink::default());
     };
     let msfs = |r: &Rig| {
-        let _ = r.sim.send_replace(Some(SimKind::Msfs));
+        let _ = r.sim.send_replace(SimLink::flying(SimKind::Msfs));
     };
     assert_eq!(done_after(0, gone, msfs).await, 3);
     assert_eq!(done_after(20, gone, msfs).await, 3);
@@ -965,13 +965,65 @@ async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lost_simulator_forgets_what_got_done_after_60_s() {
+    // What the sim driver said, through the link the engine keeps.
+    let say = |r: &Rig, s: SimState| {
+        let next = r.sim.borrow().after(&s, Instant::now());
+        let _ = r.sim.send_replace(next);
+    };
+    let menu = || SimState::NoFlight { kind: SimKind::Msfs };
+    let flight = |r: &Rig| {
+        say(
+            r,
+            SimState::Connected {
+                kind: SimKind::Msfs,
+                detail: String::new(),
+            },
+        )
+    };
+    let lost = |r: &Rig| say(r, SimState::Searching);
+    assert_eq!(done_after(0, lost, flight).await, 3);
+    assert_eq!(done_after(59, lost, flight).await, 3);
+    assert_eq!(done_after(60, lost, flight).await, 0);
+    assert_eq!(done_after(250, |r| say(r, menu()), flight).await, 3, "the menus");
+    // A crash: MSFS is back within the minute, in its menus, and the flight
+    // takes longer.
+    let crash = |r: &Rig| {
+        lost(r);
+        say(r, menu());
+    };
+    assert_eq!(done_after(59, crash, flight).await, 3);
+    assert_eq!(done_after(60, crash, flight).await, 0);
+    // First the menus, then the crash: the 60 s start there.
+    let f = fixtures::board();
+    for (secs, want) in [(59, 3), (60, 0)] {
+        let mut r = boarded(1_400_000).await;
+        say(&r, menu());
+        r.until("no block", |r| r.feed().is_none()).await;
+        r.conn = None;
+        r.pass(100).await;
+        lost(&r);
+        real_ms(20).await;
+        r.pass(secs).await;
+        real_ms(20).await;
+        flight(&r);
+        r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_400_000));
+        r.accept_within(0).await;
+        r.raw(Message::text(hello(true).to_string()));
+        r.until("a block", |r| r.feed().is_some()).await;
+        let done = r.block()["done"].as_object().map_or(0, |d| d.len());
+        assert_eq!(done, want, "{secs}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn another_sim_or_account_forgets_what_got_done_at_once() {
     let msfs = |r: &Rig| {
-        let _ = r.sim.send_replace(Some(SimKind::Msfs));
+        let _ = r.sim.send_replace(SimLink::flying(SimKind::Msfs));
     };
     for other in [SimKind::Xplane, SimKind::Replay] {
         let away = |r: &Rig| {
-            let _ = r.sim.send_replace(Some(other));
+            let _ = r.sim.send_replace(SimLink::flying(other));
         };
         assert_eq!(done_after(0, away, msfs).await, 0, "{other:?}");
     }

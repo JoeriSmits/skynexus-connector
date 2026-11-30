@@ -33,8 +33,9 @@
 //!   that drops, the subscription included, is redialled after 2 s, doubling
 //!   to 30 s while sessions keep dropping (or, for the first 2 minutes, the
 //!   port refuses), back to 2 s after one of 60 s.
-//!   What got done ([`Latch`]) outlives the socket, and MSFS in its menus
-//!   or gone for less than 5 minutes; another sim or account forgets it.
+//!   What got done ([`Latch`]) outlives the socket, MSFS without a flight
+//!   for less than 5 minutes, and a lost connection to MSFS when the flight
+//!   is back within 60 s; another sim or account forgets it.
 //! - A 503 `disabled` stops posting until the next ticket; a 401 until the
 //!   credential changes; a 400 is not resent for the same health. Any other
 //!   failure (404, 5xx, network) holds that health for 30 s, doubling to
@@ -71,7 +72,7 @@ use super::timeline::Timeline;
 use crate::api::{ApiClient, ApiError};
 use crate::config::{credential_fingerprint, load_gsx_posted, save_gsx_posted, GsxPosted};
 use crate::frame::{Frame, SimKind};
-use crate::sim::SimExtras;
+use crate::sim::{SimExtras, SimState};
 
 /// The health object's schema version.
 pub const HEALTH_SCHEMA: u8 = 1;
@@ -97,9 +98,12 @@ const MAX_POLLS: u8 = 6;
 /// After a dropped socket a port that refuses is dialled on the redial wait
 /// this long, then every [`GsxTiming::detect_every`].
 const REDIAL_FOR: Duration = Duration::from_secs(120);
-/// MSFS in its menus, searched for or disconnected keeps what got done for
-/// this long.
+/// MSFS without a flight (its menus, a stall) keeps what got done for this
+/// long.
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
+/// And one whose connection is lost this long, until a flight is loaded
+/// again: an MSFS that crashed and came back at the same gate is not ready.
+const MSFS_LOST: Duration = Duration::from_secs(60);
 
 /// The time now in epoch ms, for the times on the block.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -166,6 +170,40 @@ impl Default for GsxTiming {
     }
 }
 
+/// The simulator as the runner sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimLink {
+    /// The connected sim with a flight loaded; None otherwise.
+    pub kind: Option<SimKind>,
+    /// Since when the connection to the sim is lost. Stays when it comes back
+    /// without a flight: an MSFS that crashed starts in its menus.
+    pub lost: Option<Instant>,
+}
+
+impl SimLink {
+    pub fn flying(kind: SimKind) -> SimLink {
+        SimLink {
+            kind: Some(kind),
+            lost: None,
+        }
+    }
+
+    /// The link after the sim driver said `s` at `now`.
+    pub fn after(self, s: &SimState, now: Instant) -> SimLink {
+        match s {
+            SimState::Connected { kind, .. } => SimLink::flying(*kind),
+            SimState::NoFlight { .. } => SimLink {
+                kind: None,
+                lost: self.lost,
+            },
+            SimState::Searching | SimState::Unavailable { .. } | SimState::Finished => SimLink {
+                kind: None,
+                lost: self.lost.or(Some(now)),
+            },
+        }
+    }
+}
+
 pub struct GsxRunnerCfg {
     /// The connector credential; None while signed out.
     pub credential: watch::Receiver<Option<String>>,
@@ -174,8 +212,7 @@ pub struct GsxRunnerCfg {
     pub features: watch::Receiver<Option<(bool, bool)>>,
     /// The tray's "Read GSX".
     pub tray: watch::Receiver<bool>,
-    /// The connected sim with a flight loaded; None otherwise.
-    pub sim: watch::Receiver<Option<SimKind>>,
+    pub sim: watch::Receiver<SimLink>,
     /// GSX L:vars from MSFS.
     pub extras: watch::Receiver<SimExtras>,
     pub probe: GsxProbe,
@@ -865,9 +902,10 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut known: Option<GsxCode> = None;
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
-    // The account the latch is of, and since when MSFS is away.
+    // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
     let mut away_since: Option<Instant> = None;
+    let mut lost_since: Option<Instant> = None;
     // `gsx.read` from SkyNexus; the next ticket clears it.
     let mut read_override: Option<bool> = None;
     // The `gsx.read` result, for the next block when GSX is read after it.
@@ -878,7 +916,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         let credential = cfg.credential.borrow_and_update().clone();
         let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
-        let sim = *cfg.sim.borrow_and_update();
+        let SimLink { kind: sim, lost } = *cfg.sim.borrow_and_update();
         let msfs = sim == Some(SimKind::Msfs);
         let other_account = latch_of != credential;
         if !msfs || other_account {
@@ -886,9 +924,13 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             dropped_at = None;
         }
         let gone_for_good = match sim {
-            Some(SimKind::Msfs) => away_since.take().is_some_and(|t0| t0.elapsed() >= MSFS_AWAY),
+            Some(SimKind::Msfs) => {
+                let over = |t0: Option<Instant>, d| t0.is_some_and(|t0: Instant| t0.elapsed() >= d);
+                over(away_since.take(), MSFS_AWAY) || over(lost_since.take(), MSFS_LOST)
+            }
             Some(_) => true,
             None => {
+                lost_since = lost_since.or(lost);
                 away_since.get_or_insert_with(Instant::now);
                 false
             }
@@ -1282,7 +1324,7 @@ mod tests {
         credential: watch::Sender<Option<String>>,
         features: watch::Sender<Option<(bool, bool)>>,
         tray: watch::Sender<bool>,
-        sim: watch::Sender<Option<SimKind>>,
+        sim: watch::Sender<SimLink>,
         _extras: watch::Sender<SimExtras>,
         cmds: mpsc::Sender<(Instant, Value)>,
         task: JoinHandle<()>,
@@ -1323,7 +1365,7 @@ mod tests {
         let (credential, credential_rx) = watch::channel(Some("snc_1".to_string()));
         let (features, features_rx) = watch::channel(o.features);
         let (tray, tray_rx) = watch::channel(true);
-        let (sim, sim_rx) = watch::channel(Some(o.sim));
+        let (sim, sim_rx) = watch::channel(SimLink::flying(o.sim));
         let ex = SimExtras {
             couatl_started: o.couatl,
             ..SimExtras::default()
@@ -1390,6 +1432,33 @@ mod tests {
         let d = std::env::temp_dir().join(format!("snx-gsx-runner-{name}-{pid}"));
         let _ = std::fs::remove_dir_all(&d);
         d.join("gsx-health.json")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_connection_stays_lost_until_a_flight_is_loaded() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let flight = |kind| SimState::Connected {
+            kind,
+            detail: String::new(),
+        };
+        let menu = SimState::NoFlight { kind: SimKind::Msfs };
+        let none = |lost| SimLink { kind: None, lost };
+        let flying = SimLink::default().after(&flight(SimKind::Msfs), at(0));
+        assert_eq!(flying, SimLink::flying(SimKind::Msfs));
+        assert_eq!(flying.after(&menu, at(1)), none(None), "the menus are no loss");
+        for gone in [
+            SimState::Searching,
+            SimState::Unavailable { reason: "x".into() },
+            SimState::Finished,
+        ] {
+            let lost = flying.after(&gone, at(5));
+            assert_eq!(lost, none(Some(at(5))));
+            assert_eq!(lost.after(&SimState::Searching, at(9)), lost, "since the first");
+            assert_eq!(lost.after(&menu, at(9)), lost, "connected, but no flight yet");
+            let back = lost.after(&flight(SimKind::Xplane), at(9));
+            assert_eq!(back, SimLink::flying(SimKind::Xplane));
+        }
     }
 
     #[tokio::test]
@@ -1558,7 +1627,7 @@ mod tests {
             let a = app(ResponseTemplate::new(204)).await;
             let mut h = start(&a, opts(g.port));
             h.out.wait_for(Option::is_some).await.unwrap();
-            h.sim.send_replace(None);
+            h.sim.send_replace(SimLink::default());
             h.out.wait_for(Option::is_none).await.unwrap();
             until("the socket closed", async || g.closed.load(Ordering::SeqCst) == 1).await;
             quiet().await;

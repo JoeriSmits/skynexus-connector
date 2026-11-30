@@ -2,7 +2,7 @@
 //! for only 10 s and then as available again, so the moment is kept here:
 //! Boarding, Refueling and Catering, for the measured READY in SkyNexus. The
 //! runner owns it, so a dropped socket, a restarted GSX or a visit to the
-//! menus of MSFS keeps it.
+//! menus of MSFS keeps it; an MSFS that crashed does not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;

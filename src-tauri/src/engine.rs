@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::credentials::CredentialStore;
 use crate::frame::{Frame, SimKind};
 use crate::gsx::block::Emitter;
-use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming};
+use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink};
 use crate::pairing::{self, PairEvent, PollTiming};
 use crate::relay::{FrameSlot, Relay, RelayExit, RelayState, RelayTiming};
 use crate::sim::{self, SimState, Source};
@@ -148,8 +148,8 @@ pub struct Engine {
     aircraft: watch::Sender<Option<String>>,
     /// GSX L:vars from MSFS, every 5 s; all None without them.
     sim_extras: watch::Sender<sim::SimExtras>,
-    /// The connected sim while a flight is loaded; None otherwise.
-    sim_kind: watch::Sender<Option<SimKind>>,
+    /// The connected sim while a flight is loaded, and since when it is lost.
+    sim_link: watch::Sender<SimLink>,
     /// `(features.gsx, features.gsxRead)` of every ticket; None until the
     /// first ticket, so GSX is neither read nor posted before one.
     gsx_features: watch::Sender<Option<(bool, bool)>>,
@@ -195,7 +195,7 @@ impl Engine {
             sim_on: watch::channel(false).0,
             aircraft: watch::channel(None).0,
             sim_extras: watch::channel(sim::SimExtras::default()).0,
-            sim_kind: watch::channel(None).0,
+            sim_link: watch::channel(SimLink::default()).0,
             gsx_features: watch::channel(None).0,
             read_gsx: watch::channel(true).0,
             gsx: watch::channel(None).0,
@@ -300,7 +300,7 @@ impl Engine {
         let sim_on = self.sim_on.clone();
         let aircraft = self.aircraft.clone();
         let sim_extras = self.sim_extras.clone();
-        let sim_kind = self.sim_kind.clone();
+        let sim_link = self.sim_link.clone();
         let gsx = self.gsx.subscribe();
         let relay = self.relay_state.subscribe();
         let mut gsx_emitter = Emitter::default();
@@ -343,11 +343,10 @@ impl Engine {
                         if !connected {
                             frames.send_replace(None);
                         }
-                        let kind = match &s {
-                            SimState::Connected { kind, .. } => Some(*kind),
-                            _ => None,
-                        };
-                        sim_kind.send_if_modified(|cur| std::mem::replace(cur, kind) != kind);
+                        sim_link.send_if_modified(|cur| {
+                            let next = cur.after(&s, tokio::time::Instant::now());
+                            std::mem::replace(cur, next) != next
+                        });
                         sim_on.send_if_modified(|cur| std::mem::replace(cur, connected) != connected);
                         status.send_modify(|st| st.sim = s)
                     },
@@ -430,7 +429,7 @@ impl Engine {
             credential: self.credential_tx.subscribe(),
             features: self.gsx_features.subscribe(),
             tray: self.read_gsx.subscribe(),
-            sim: self.sim_kind.subscribe(),
+            sim: self.sim_link.subscribe(),
             extras: self.sim_extras.subscribe(),
             probe,
             posted_file,
@@ -887,7 +886,7 @@ mod tests {
         let secs = std::time::Duration::from_secs;
         engine.credential_tx.send_replace(Some("snc_1".into()));
         engine.gsx_features.send_replace(Some((true, true)));
-        engine.sim_kind.send_replace(Some(SimKind::Msfs));
+        engine.sim_link.send_replace(SimLink::flying(SimKind::Msfs));
         rt.block_on(async {
             let up = tokio::time::timeout(secs(5), gsx.wait_for(Option::is_some));
             let feed = up.await.unwrap().unwrap().clone().unwrap();

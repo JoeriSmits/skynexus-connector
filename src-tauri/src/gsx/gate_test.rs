@@ -9,8 +9,8 @@
 //! `already_selected`) and nothing changes. A form GSX could take for another
 //! parking is not sent, and an ok (a gate was prepared) ends the test. What it
 //! can send is [`Ask`]: the menu is opened and closed, nothing in it is
-//! picked, and only a menu it opened itself is closed, unless that went away
-//! meanwhile. With `--watch` it keeps writing what changes in GSX's state, so a
+//! picked, and only a menu it opened itself is closed, as long as it is still
+//! that one ([`super::own_menu`]). With `--watch` it keeps writing what changes in GSX's state, so a
 //! pilot can pick a gate by hand.
 //!
 //! What it writes of GSX's state is gate names, flags and small numbers: no
@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::commands::{answers_to, brief, digits_mean, may_have_number};
 use super::msg::{parking, Parking};
+use super::own_menu::{MenuTimes, OwnMenu};
 
 /// The most of a small value, and of an answer of GSX, on one line.
 const SMALL: usize = 200;
@@ -43,6 +44,10 @@ const NAME_MIN: usize = 3;
 const PARKINGS_MAX: usize = 5;
 const FIELDS_MAX: usize = 12;
 const CHANGES_MAX: usize = 2_000;
+/// What waits for the menu to be as it was looks this often, and waits so many
+/// redraws at most.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
+const REDRAWS_MAX: u32 = 8;
 /// So many answers missing in a row end the test.
 const MAX_SILENT: u32 = 3;
 
@@ -59,9 +64,11 @@ pub struct Timing {
     /// After this no gate is asked for any more.
     pub tries: Duration,
     /// After this everything stops but closing the menu, reading what still
-    /// comes and closing the socket: three answers and two gaps more at most.
+    /// comes and closing the socket: at most three answers, two gaps and the
+    /// wait for the menu more.
     pub hard: Duration,
     pub watch: Duration,
+    pub menu_times: MenuTimes,
 }
 
 impl Default for Timing {
@@ -76,6 +83,11 @@ impl Default for Timing {
             tries: s(60),
             hard: s(75),
             watch: s(30 * 60),
+            menu_times: MenuTimes {
+                redraw: Duration::from_millis(300),
+                freeze: Duration::from_millis(100),
+                text: s(2),
+            },
         }
     }
 }
@@ -180,7 +192,7 @@ pub async fn run_until(
         _ = tokio::time::sleep_until(hard) => End::TooLong,
     };
     // Whatever ended the test, the menu it opened is closed after it.
-    if s.menu == Menu::Ours {
+    if matches!(s.menu, Menu::Ours(_)) {
         s.report.line("closing the menu of the test");
         if s.close_menu().await == Err(End::Gone) {
             end = End::Gone;
@@ -462,8 +474,6 @@ struct World {
     /// GSX said of every service that it does not run.
     idle: bool,
     menu_shown: Option<bool>,
-    /// GSX said (again) that no menu is shown, or restarted.
-    menu_gone: bool,
     /// The airport the fields below are of.
     prints_of: Option<String>,
     /// The field names there were, and of every parking its name and what
@@ -568,7 +578,6 @@ impl World {
     /// GSX starts over: nothing it said of the aircraft or a menu counts.
     fn forget(&mut self) {
         (self.state, self.parking, self.idle, self.menu_shown) = (None, None, false, None);
-        self.menu_gone = true;
     }
 
     /// Why the aircraft is not parked at `gate`, as far as GSX says: what it
@@ -590,10 +599,7 @@ impl World {
             "handlerData" => return self.handler_data(v, out),
             "parking" => self.parking = v.as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
             "state" => self.state = v.as_i64(),
-            "menuShown" => {
-                self.menu_shown = v.as_bool();
-                self.menu_gone |= self.menu_shown != Some(true);
-            }
+            "menuShown" => self.menu_shown = v.as_bool(),
             "menu" => {
                 for (what, at) in [("subtitle", "/subtitle"), ("entries[0]", "/entries/0")] {
                     let text = redact(v.pointer(at).unwrap_or(&Value::Null), &self.names);
@@ -793,13 +799,13 @@ impl World {
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The menu that is shown, if any.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Menu {
     /// Not one the test may close.
     NotOurs,
-    /// The test opened it, and GSX has not said since that none is shown.
-    Ours,
-    /// It was the test's, and went away; what is shown since is not.
+    /// The test opened it.
+    Ours(OwnMenu),
+    /// It was the test's; what is shown since is not.
     Lost,
 }
 
@@ -866,14 +872,54 @@ impl Session<'_> {
                 }
                 continue;
             }
-            self.world.menu_gone = false;
             for line in self.world.take(&v) {
                 self.report.line(&line);
             }
-            if self.world.menu_gone && self.menu == Menu::Ours {
+            if let Menu::Ours(m) = &mut self.menu {
+                m.message(&v, Instant::now());
+            }
+            self.menu_lost();
+        }
+    }
+
+    /// The menu of the test is not (or no longer) there; the first time it
+    /// says so.
+    fn menu_lost(&mut self) -> bool {
+        if let Menu::Ours(m) = &mut self.menu {
+            if !m.lost(Instant::now()) {
+                return false;
+            }
+            self.menu = Menu::Lost;
+            self.report.line(End::MenuLost.text());
+        }
+        true
+    }
+
+    fn menu_settled(&mut self) -> bool {
+        match &mut self.menu {
+            Menu::Ours(m) => m.settled(Instant::now()),
+            _ => false,
+        }
+    }
+
+    /// Waits until the menu of the test is there and stays as it is. One that
+    /// does not come to rest is as good as lost.
+    async fn settle(&mut self) -> Result<(), End> {
+        let t = self.t.menu_times;
+        let end = Instant::now() + t.redraw * REDRAWS_MAX;
+        loop {
+            if self.menu_lost() {
+                return Err(End::MenuLost);
+            }
+            if self.menu_settled() {
+                return Ok(());
+            }
+            if Instant::now() >= end {
                 self.menu = Menu::Lost;
                 self.report.line(End::MenuLost.text());
+                return Err(End::MenuLost);
             }
+            self.drain(Instant::now() + LOOK_EVERY, None).await?;
         }
     }
 
@@ -901,9 +947,6 @@ impl Session<'_> {
         if *ask == Ask::MenuOpen && self.world.menu_shown != Some(false) {
             return Err(End::MenuShown);
         }
-        if self.needs_menu && self.menu != Menu::Ours {
-            return Err(End::MenuLost);
-        }
         Ok(())
     }
 
@@ -913,6 +956,12 @@ impl Session<'_> {
     async fn send(&mut self, ask: &Ask, found: Option<&Found>) -> Result<(String, String), End> {
         if let Some(t) = self.last_sent {
             self.hear(t + self.t.gap, None).await?;
+        }
+        if self.needs_menu {
+            self.settle().await?;
+        }
+        if self.prepared {
+            return Err(End::Prepared);
         }
         if let Some(found) = found {
             self.allowed(ask, found)?;
@@ -926,7 +975,7 @@ impl Session<'_> {
         let text = ask.json(&id).to_string();
         match ask {
             Ask::Gate(_) => self.open_ids.push(id.clone()),
-            Ask::MenuOpen => self.menu = Menu::Ours,
+            Ask::MenuOpen => self.menu = Menu::Ours(OwnMenu::opened(Instant::now(), self.t.menu_times)),
             Ask::MenuClose => self.menu = Menu::NotOurs,
             Ask::Subscribe | Ask::StateGet => {}
         }
@@ -938,13 +987,16 @@ impl Session<'_> {
         }
     }
 
-    /// Closes the menu of the test, whatever else comes meanwhile; not when
-    /// it went away by itself.
+    /// Closes the menu of the test, whatever else comes meanwhile; not one
+    /// that is not the test's any more, and none while it is away.
     async fn close_menu(&mut self) -> Result<(), End> {
         let before = self.last_sent.map_or(Instant::now(), |t| t + self.t.gap);
         let mut r = self.drain(before, None).await.map(|_| ());
-        if self.menu != Menu::Ours {
-            return r;
+        if r.is_ok() && matches!(self.menu, Menu::Ours(_)) {
+            r = self.settle().await;
+        }
+        if !matches!(self.menu, Menu::Ours(_)) {
+            return if r == Err(End::MenuLost) { Ok(()) } else { r };
         }
         if r.is_ok() {
             match self.put(&Ask::MenuClose).await {
@@ -1188,6 +1240,11 @@ mod tests {
             tries: ms(20_000),
             hard: ms(25_000),
             watch: ms(100),
+            menu_times: MenuTimes {
+                redraw: ms(80),
+                freeze: ms(20),
+                text: ms(400),
+            },
         }
     }
 
@@ -1289,6 +1346,8 @@ mod tests {
         after: Vec<(usize, u64, Value)>,
         /// The same after `menu.open`.
         after_menu: Vec<(u64, Value)>,
+        /// What GSX draws when it opened its menu.
+        draws: Vec<Value>,
         /// The answer to `menu.open`.
         opens: Value,
         /// Gates asked for with the menu open get no answer, but the first
@@ -1298,6 +1357,8 @@ mod tests {
         ok_after_close: Option<u64>,
         /// The socket drops when so many gates were asked for.
         drop_at: Option<usize>,
+        /// The answer to a gate comes after so many ms.
+        answers_after: u64,
         /// This gate gets no answer.
         silent_at: Option<usize>,
     }
@@ -1319,10 +1380,12 @@ mod tests {
             menu: json!(false),
             after: vec![],
             after_menu: vec![],
+            draws: vec![patch("menuShown", json!(true)), own_menu()],
             opens: json!({"ok":true}),
             late_ok_in_menu: None,
             ok_after_close: None,
             drop_at: None,
+            answers_after: 0,
             silent_at: None,
         }
     }
@@ -1396,7 +1459,9 @@ mod tests {
                         send(0, r);
                         if s.opens["ok"] == true {
                             f.lock().unwrap().menu = true;
-                            send(0, json!({"type":"patch","path":"/menuShown","value":true}));
+                            for m in &s.draws {
+                                send(0, m.clone());
+                            }
                         }
                         s.after_menu.iter().for_each(|(d, m)| send(*d, m.clone()));
                     }
@@ -1409,6 +1474,7 @@ mod tests {
                             send(0, json!({"type":"result","id":v["id"],"ok":true}));
                         }
                         send(0, json!({"type":"patch","path":"/menuShown","value":false}));
+                        send(0, empty_menu());
                     }
                     "gate.select" => {
                         gates += 1;
@@ -1435,7 +1501,7 @@ mod tests {
                                 }
                             }
                             (_, None) if s.model == Model::Silent || s.silent_at == Some(gates) => {}
-                            ([], _) => send(0, no("not_found", json!({}))),
+                            ([], _) => send(s.answers_after, no("not_found", json!({}))),
                             ([one], _) if one["uiGateName"] == own["uiGateName"] && one["index"] == own["index"] => {
                                 send(0, no("already_parked", json!({"gate":{"uiName":one["uiName"]}})))
                             }
@@ -1457,6 +1523,22 @@ mod tests {
             }
         });
         Gsx { port, fake }
+    }
+
+    fn menu(title: &str, entries: &[&str]) -> Value {
+        patch("menu", json!({"title":title,"subtitle":"","entries":entries}))
+    }
+
+    fn own_menu() -> Value {
+        menu("Activate Services at EHAM", &["Request Boarding", "Request Catering"])
+    }
+
+    fn question() -> Value {
+        menu("Request FollowMe?", &["Yes", "No"])
+    }
+
+    fn empty_menu() -> Value {
+        menu("", &[])
     }
 
     fn patch(k: &str, v: Value) -> Value {
@@ -1933,7 +2015,9 @@ mod tests {
         assert!(t.gap >= ms(300));
         assert!(t.tries < t.hard);
         // Closing the menu (gap, send, answer) and the socket come after it.
-        let after = t.gap + t.answer + t.answer + t.answer + t.gap;
+        let settle = t.menu_times.redraw * REDRAWS_MAX;
+        let after = t.gap + settle + t.answer + t.answer + t.answer + t.gap;
+        assert_eq!(t.menu_times.redraw, ms(300));
         assert!(t.hard + after < Duration::from_secs(90));
         assert_eq!(t.watch, Duration::from_secs(30 * 60));
     }
@@ -2258,12 +2342,18 @@ mod tests {
                 menu: ms(60),
                 ..fast()
             };
-            // The pilot closes the menu; another opens after it, or not, or
-            // it flickers in one go.
+            // The pilot closes the menu; another opens after it, or not; one
+            // takes its place without a false; or it is not known.
             for (messages, third) in [
-                (vec![(150, shown(false))], true),
-                (vec![(150, shown(false)), (180, shown(true))], false),
-                (vec![(150, shown(false)), (150, shown(true))], false),
+                (vec![(150, shown(false)), (150, empty_menu())], true),
+                (vec![(150, shown(false)), (180, shown(true)), (181, question())], false),
+                (
+                    vec![(150, shown(false)), (151, empty_menu()), (152, shown(true))],
+                    false,
+                ),
+                (vec![(150, shown(false)), (260, shown(true)), (261, own_menu())], false),
+                (vec![(150, question())], false),
+                (vec![(150, question()), (160, own_menu())], false),
                 (vec![(150, patch("menuShown", json!(null)))], false),
             ] {
                 let mut s = spec(Model::Nothing, hd.clone());
@@ -2282,7 +2372,7 @@ mod tests {
             }
             // The same with Ctrl+C, and with a change in the gap before the close.
             let mut s = spec(Model::Nothing, hd.clone());
-            s.after_menu = vec![(20, shown(false)), (25, shown(true))];
+            s.after_menu = vec![(50, shown(false)), (55, shown(true)), (56, question())];
             let g = start(s).await;
             let wait = Timing { menu: ms(60_000), ..t };
             let url = format!("ws://127.0.0.1:{}", g.port);
@@ -2292,7 +2382,11 @@ mod tests {
             run_until(&file("lostc"), &url, false, &wait, stop).await.unwrap();
             assert_eq!((times(&g, "menu.open"), times(&g, "menu.close")), (1, 0));
             let mut s = spec(Model::Nothing, hd.clone());
-            s.after = vec![(2 * n, 60, shown(false)), (2 * n, 80, shown(true))];
+            s.after = vec![
+                (2 * n, 60, shown(false)),
+                (2 * n, 80, shown(true)),
+                (2 * n, 81, question()),
+            ];
             let g = start(s).await;
             let slow = Timing {
                 gap: ms(120),
@@ -2301,6 +2395,154 @@ mod tests {
             };
             let text = run_on("lostgap", &g, &slow, false).await;
             assert_eq!((g.asked().len(), times(&g, "menu.close")), (2 * n, 0), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_gsx_draws_anew_is_still_the_tests() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing {
+                gap: ms(30),
+                menu: ms(60),
+                ..fast()
+            };
+            let redraw = |at: u64| {
+                let m = [(0, shown(false)), (8, empty_menu()), (9, shown(true)), (50, own_menu())];
+                m.map(|(d, v)| (at + d, v)).to_vec()
+            };
+            let quick = |at: u64| vec![(at, shown(false)), (at + 30, shown(true))];
+            // Again and again, with and without a word about the menu.
+            let kinds: [&dyn Fn(u64) -> Vec<(u64, Value)>; 2] = [&redraw, &quick];
+            for at in kinds {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after_menu = [100, 400, 700].into_iter().flat_map(at).collect();
+                let g = start(s).await;
+                let text = run_on("redraw", &g, &t, false).await;
+                assert_eq!(g.asked().len(), 3 * n, "{text}");
+                assert_eq!((times(&g, "menu.open"), times(&g, "menu.close")), (1, 1), "{text}");
+                assert!(!text.contains("the menu of the test is gone"), "{text}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_while_the_menu_is_away_or_just_back() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing {
+                gap: ms(10),
+                menu: ms(60),
+                menu_times: MenuTimes {
+                    redraw: ms(300),
+                    ..fast().menu_times
+                },
+                ..fast()
+            };
+            // Away from 600 to 800 ms after it opened, its text back at 850.
+            let away = |back: Value| {
+                vec![
+                    (600, shown(false)),
+                    (601, empty_menu()),
+                    (800, shown(true)),
+                    (850, back),
+                ]
+            };
+            for (back, ours) in [(own_menu(), true), (question(), false)] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after_menu = away(back);
+                // Slow answers, so that it is still asking then.
+                s.answers_after = 40;
+                let g = start(s).await;
+                let text = run_on("away", &g, &t, false).await;
+                let got = g.fake.lock().unwrap();
+                let opened = got.got.iter().find(|(_, v)| v["verb"] == "menu.open").unwrap().0;
+                let in_it: Vec<u128> = got
+                    .got
+                    .iter()
+                    .map(|(at, _)| at.saturating_duration_since(opened).as_millis())
+                    .filter(|at| (620..1_080).contains(at))
+                    .collect();
+                drop(got);
+                assert_eq!(in_it, [0u128; 0], "{text}");
+                assert_eq!(times(&g, "menu.close"), usize::from(ours), "{text}");
+                assert_eq!(g.asked().len() >= 2 * n, ours, "{text}");
+            }
+            // Ctrl+C in the middle: closed when it is back, left when not.
+            for (back, closed) in [(own_menu(), 1), (question(), 0)] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after_menu = away(back);
+                let g = start(s).await;
+                let wait = Timing { menu: ms(60_000), ..t };
+                let url = format!("ws://127.0.0.1:{}", g.port);
+                let stop = async {
+                    while times(&g, "menu.open") == 0 {
+                        tokio::time::sleep(ms(2)).await;
+                    }
+                    tokio::time::sleep(ms(700)).await;
+                };
+                run_until(&file("awayc"), &url, false, &wait, stop).await.unwrap();
+                assert_eq!(times(&g, "menu.close"), closed);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_late_ok_while_the_menu_is_away_ends_it_too() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let mut s = spec(Model::Nothing, hd);
+            s.silent_at = Some(n + 1);
+            let ok = json!({"type":"result","id":format!("gt.{}", n + 4),"ok":true});
+            s.after = vec![
+                (n + 1, 10, patch("menuShown", json!(false))),
+                (n + 1, 100, ok),
+                (n + 1, 120, patch("menuShown", json!(true))),
+            ];
+            let t = Timing {
+                answer: ms(30),
+                menu_times: MenuTimes {
+                    redraw: ms(200),
+                    ..fast().menu_times
+                },
+                ..fast()
+            };
+            let g = start(s).await;
+            let text = run_on("awayok", &g, &t, false).await;
+            assert_eq!((g.asked().len(), times(&g, "menu.close")), (n + 1, 1), "{text}");
+            assert!(text.trim_end().ends_with("BEFORE YOU GO ON."), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_never_shows_or_says_nothing_is_not_closed() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            for draws in [
+                vec![],
+                vec![patch("menuShown", json!(true))],
+                vec![own_menu()],
+                vec![patch("menuShown", json!(true)), patch("menu", json!({"title":"x"}))],
+            ] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.draws = draws.clone();
+                let g = start(s).await;
+                let text = run_on("never", &g, &fast(), false).await;
+                assert_eq!(times(&g, "menu.close"), 0, "{draws:?}\n{text}");
+                assert!(text.contains("the menu of the test is gone"), "{text}");
+                let third = !draws.contains(&patch("menuShown", json!(true)));
+                assert_eq!(g.asked().len(), if third { 2 * n } else { n }, "{draws:?}\n{text}");
+            }
         })
         .await;
     }

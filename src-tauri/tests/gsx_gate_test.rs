@@ -140,6 +140,10 @@ mod scenarios {
         json!({"type":"patch","path":format!("/{k}"),"value":v})
     }
 
+    fn menu(title: &str, entries: &[&str]) -> Value {
+        patch("menu", json!({"title":title,"subtitle":"","entries":entries}))
+    }
+
     type Got = Arc<Mutex<Vec<(Instant, Value)>>>;
 
     async fn serve(f: Fake) -> (u16, Got) {
@@ -186,6 +190,11 @@ mod scenarios {
                         open = v["verb"] == "menu.open";
                         let _ = tx.send(ok);
                         let _ = tx.send(patch("menuShown", json!(open)));
+                        let _ = tx.send(if open {
+                            menu("Activate Services", &["Boarding"])
+                        } else {
+                            menu("", &[])
+                        });
                         if open {
                             f.at_open.iter().for_each(|(d, m)| send(*d, m.clone()));
                         }
@@ -312,11 +321,29 @@ mod scenarios {
         let planned = run("planned", planned, false, None);
         let late = with(&|f| f.late_ok = Some(250));
         let late = run("late", late, true, Some(60));
-        let pilot = with(&|f| f.at_open = vec![(3_500, shown(false)), (3_600, shown(true))]);
+        let pilot = with(&|f| {
+            let question = menu("Request FollowMe?", &["Yes", "No"]);
+            f.at_open = vec![(3_500, shown(false)), (3_600, shown(true)), (3_601, question)]
+        });
         let pilot = run("pilot", pilot, false, None);
+        let silent = with(&|f| f.at_open = vec![(3_500, menu("Request FollowMe?", &["Yes", "No"]))]);
+        let silent = run("silent", silent, false, None);
+        let redraw = with(&|f| {
+            let one = |t: u64| {
+                let own = menu("Activate Services", &["Boarding"]);
+                [
+                    (t, shown(false)),
+                    (t + 9, menu("", &[])),
+                    (t + 10, shown(true)),
+                    (t + 63, own),
+                ]
+            };
+            f.at_open = [2_600, 3_300, 4_500].into_iter().flat_map(one).collect();
+        });
+        let redraw = run("redraw", redraw, false, None);
         let drop = run("drop", with(&|f| f.drop_in_menu = true), false, None);
-        let (parked, state6, state8, push, planned, late, pilot, drop) =
-            tokio::join!(parked, state6, state8, push, planned, late, pilot, drop);
+        let (parked, state6, state8, push, planned, late, pilot, drop, silent, redraw) =
+            tokio::join!(parked, state6, state8, push, planned, late, pilot, drop, silent, redraw);
 
         let n = parked.gates() / 3;
         assert!(n > 10 && parked.gates() == 3 * n, "{}", parked.text);
@@ -341,6 +368,15 @@ mod scenarios {
             "{}",
             pilot.text
         );
+        assert!(silent.gates() > n && silent.gates() < 2 * n, "{}", silent.text);
+        assert_eq!(silent.times("menu.close"), 0, "{}", silent.text);
+        assert_eq!(
+            (redraw.gates(), redraw.times("menu.close")),
+            (3 * n, 1),
+            "{}",
+            redraw.text
+        );
+        assert!(!redraw.text.contains("menu of the test is gone"), "{}", redraw.text);
         assert!(pilot.gates() > n && pilot.gates() < 2 * n, "{}", pilot.text);
         assert_eq!((drop.gates(), drop.times("menu.close")), (n + 1, 0), "{}", drop.text);
         assert!(drop.text.contains("THE GSX MENU MAY STILL BE OPEN"), "{}", drop.text);
@@ -353,6 +389,8 @@ mod scenarios {
             ("late", &late),
             ("pilot", &pilot),
             ("drop", &drop),
+            ("silent", &silent),
+            ("redraw", &redraw),
         ] {
             let last = r.text.trim_end().lines().last().unwrap_or("");
             println!(

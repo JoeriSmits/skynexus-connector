@@ -161,7 +161,7 @@ pub async fn run_until(
     ));
     let end = if watch { "watching" } else { "done" };
     report.line(&format!(
-        "run this parked at a gate, services off, GSX's menu closed. Do not press Ctrl+C before it says \"{end}\""
+        "run this parked at a gate, services off. Leave the GSX menu closed and alone, and do not press Ctrl+C, until it says \"{end}\""
     ));
     tokio::pin!(stop);
     let hard = report.started + t.hard;
@@ -183,6 +183,7 @@ pub async fn run_until(
         menu: Menu::NotOurs,
         needs_menu: false,
         prepared: false,
+        opened: false,
         open_ids: vec![],
         answers: vec![],
     };
@@ -201,6 +202,7 @@ pub async fn run_until(
     let end_of = |s: &Session, end: End| if s.prepared { End::Prepared } else { end };
     if watch && end_of(&s, end).watches() {
         s.summary();
+        s.say_if_open();
         s.report.line(end.text());
         s.report
             .line("watching: pick a gate in GSX by hand now. Ctrl+C stops it.");
@@ -214,6 +216,7 @@ pub async fn run_until(
         let more = if s.open_ids.is_empty() { t.gap } else { t.answer };
         let _ = s.hear(Instant::now() + more, None).await;
         s.summary();
+        s.say_if_open();
     }
     let end = end_of(&s, end);
     s.report.line(end.text());
@@ -233,7 +236,7 @@ enum End {
     Prepared,
     /// The gate, the list or GSX is not what it was.
     Changed,
-    /// A menu is open, or GSX does not say.
+    /// A menu is open before a round without one, or GSX does not say.
     MenuShown,
     /// The menu the test opened is gone: it was closed, or GSX restarted.
     MenuLost,
@@ -259,9 +262,9 @@ impl End {
                 "GSX ANSWERED OK: A GATE WAS PREPARED. THE TEST STOPPED. CHECK THE GATE IN GSX BEFORE YOU GO ON."
             }
             End::NotParked => "stopped: GSX does not say that the aircraft is parked",
-            End::Changed => "stopped: GSX, its gate or its gate list changed, or the aircraft is not parked any more",
+            End::Changed => "stopped: GSX, its gate or its gate list changed, a GSX menu was opened, or the aircraft is not parked any more",
             End::MenuShown => {
-                "stopped: a GSX menu is open already: close it and run the test again for the other rounds"
+                "stopped: a GSX menu is open already, or GSX does not say: close it and run the test again"
             }
             End::MenuLost => "the menu of the test is gone: no menu is closed any more",
             End::Silent => "stopped: GSX does not answer",
@@ -474,6 +477,10 @@ struct World {
     /// GSX said of every service that it does not run.
     idle: bool,
     menu_shown: Option<bool>,
+    /// Since when it says without a break that no menu is shown.
+    menu_off: Option<Instant>,
+    /// A menu was shown, or GSX did not say, since this was last reset.
+    menu_seen: bool,
     /// The airport the fields below are of.
     prints_of: Option<String>,
     /// The field names there were, and of every parking its name and what
@@ -577,7 +584,18 @@ impl World {
 
     /// GSX starts over: nothing it said of the aircraft or a menu counts.
     fn forget(&mut self) {
-        (self.state, self.parking, self.idle, self.menu_shown) = (None, None, false, None);
+        (self.state, self.parking, self.idle) = (None, None, false);
+        self.menu(None);
+    }
+
+    fn menu(&mut self, shown: Option<bool>) {
+        self.menu_shown = shown;
+        if shown == Some(false) {
+            self.menu_off.get_or_insert_with(Instant::now);
+        } else {
+            self.menu_off = None;
+            self.menu_seen = true;
+        }
     }
 
     /// Why the aircraft is not parked at `gate`, as far as GSX says: what it
@@ -599,7 +617,7 @@ impl World {
             "handlerData" => return self.handler_data(v, out),
             "parking" => self.parking = v.as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
             "state" => self.state = v.as_i64(),
-            "menuShown" => self.menu_shown = v.as_bool(),
+            "menuShown" => self.menu(v.as_bool()),
             "menu" => {
                 for (what, at) in [("subtitle", "/subtitle"), ("entries[0]", "/entries/0")] {
                     let text = redact(v.pointer(at).unwrap_or(&Value::Null), &self.names);
@@ -821,6 +839,8 @@ struct Session<'a> {
     needs_menu: bool,
     /// GSX answered ok to a gate.
     prepared: bool,
+    /// The test opened a menu, at any time.
+    opened: bool,
     /// The gates asked for that GSX has not answered.
     open_ids: Vec<String>,
     /// Round, form and code of every answer that was not `not_found`.
@@ -934,7 +954,7 @@ impl Session<'_> {
     }
 
     /// Whether this may go to GSX now, looked at right before it goes.
-    fn allowed(&mut self, ask: &Ask, found: &Found) -> Result<(), End> {
+    fn allowed(&mut self, found: &Found) -> Result<(), End> {
         let why = match () {
             _ if !self.world.running => Some("GSX does not run"),
             _ if self.world.found().as_ref() != Some(found) => Some("the gate or the gate list is another"),
@@ -944,8 +964,11 @@ impl Session<'_> {
             self.report.line(&format!("NOT SENT: {why}"));
             return Err(End::Changed);
         }
-        if *ask == Ask::MenuOpen && self.world.menu_shown != Some(false) {
-            return Err(End::MenuShown);
+        // Without the test's own menu none may be shown, nor have been since
+        // the round began: the pilot may have picked another gate in it.
+        if !self.needs_menu && (self.world.menu_seen || self.world.menu_shown != Some(false)) {
+            self.report.line("NOT SENT: a GSX menu was opened");
+            return Err(End::Changed);
         }
         Ok(())
     }
@@ -964,7 +987,7 @@ impl Session<'_> {
             return Err(End::Prepared);
         }
         if let Some(found) = found {
-            self.allowed(ask, found)?;
+            self.allowed(found)?;
         }
         self.put(ask).await
     }
@@ -975,7 +998,10 @@ impl Session<'_> {
         let text = ask.json(&id).to_string();
         match ask {
             Ask::Gate(_) => self.open_ids.push(id.clone()),
-            Ask::MenuOpen => self.menu = Menu::Ours(OwnMenu::opened(Instant::now(), self.t.menu_times)),
+            Ask::MenuOpen => {
+                self.opened = true;
+                self.menu = Menu::Ours(OwnMenu::opened(Instant::now(), self.t.menu_times));
+            }
             Ask::MenuClose => self.menu = Menu::NotOurs,
             Ask::Subscribe | Ask::StateGet => {}
         }
@@ -1020,8 +1046,32 @@ impl Session<'_> {
         r
     }
 
+    /// Waits until no menu is shown, without a break for `long`; a redraw is
+    /// no closed menu. A round without one starts with it.
+    async fn no_menu(&mut self, long: Duration) -> Result<(), End> {
+        let end = Instant::now() + long * 3;
+        while self.world.menu_off.is_none_or(|t| t.elapsed() < long) {
+            if Instant::now() >= end {
+                return Err(End::MenuShown);
+            }
+            self.hear(Instant::now() + LOOK_EVERY, None).await?;
+        }
+        self.world.menu_seen = false;
+        Ok(())
+    }
+
+    /// The test leaves a menu open that it opened or that came after it.
+    fn say_if_open(&mut self) {
+        if self.opened && self.world.menu_shown == Some(true) {
+            self.report
+                .line("A GSX MENU IS STILL OPEN, AND THE TEST LEAVES IT ALONE: CLOSE IT IN GSX.");
+        }
+    }
+
     async fn test(&mut self) -> Result<(), End> {
         let found = self.prepare().await?;
+        // No menu for this long, and none since, also holds for menu.open.
+        self.no_menu(self.t.menu_times.redraw).await?;
         self.round("menu not touched", &found).await?;
         let (id, text) = self.send(&Ask::MenuOpen, Some(&found)).await?;
         self.report.line(&format!("sent {text}"));
@@ -1035,18 +1085,17 @@ impl Session<'_> {
         }
         self.hear(Instant::now() + self.t.menu, None).await?;
         self.needs_menu = true;
-        match self.round("menu open", &found).await {
-            Ok(()) | Err(End::MenuLost) => {}
-            Err(e) => return Err(e),
-        }
+        let r = self.round("menu open", &found).await;
         self.needs_menu = false;
+        // Who closed it or opened another may have picked a gate in it.
+        r.map_err(|e| if e == End::MenuLost { End::Changed } else { e })?;
         self.close_menu().await?;
-        self.hear(Instant::now() + self.t.menu, None).await?;
+        if self.menu == Menu::Lost {
+            return Err(End::Changed);
+        }
+        self.no_menu(self.t.menu).await?;
         if self.prepared {
             return Err(End::Prepared);
-        }
-        if self.world.menu_shown != Some(false) {
-            return Err(End::MenuShown);
         }
         self.round("menu closed again", &found).await
     }
@@ -1342,10 +1391,14 @@ mod tests {
         state: Value,
         services: Value,
         menu: Value,
+        /// After the state was sent, and so many ms.
+        after_state: Vec<(u64, Value)>,
         /// After so many gates were asked for, and so many ms, this.
         after: Vec<(usize, u64, Value)>,
         /// The same after `menu.open`.
         after_menu: Vec<(u64, Value)>,
+        /// After `menu.close`.
+        after_close: Vec<(u64, Value)>,
         /// What GSX draws when it opened its menu.
         draws: Vec<Value>,
         /// The answer to `menu.open`.
@@ -1378,8 +1431,10 @@ mod tests {
             state: json!(5),
             services: idle(),
             menu: json!(false),
+            after_state: vec![],
             after: vec![],
             after_menu: vec![],
+            after_close: vec![],
             draws: vec![patch("menuShown", json!(true)), own_menu()],
             opens: json!({"ok":true}),
             late_ok_in_menu: None,
@@ -1452,6 +1507,7 @@ mod tests {
                             }
                         }
                         send(0, snap);
+                        s.after_state.iter().for_each(|(d, m)| send(*d, m.clone()));
                     }
                     "menu.open" => {
                         let mut r = s.opens.clone();
@@ -1475,6 +1531,7 @@ mod tests {
                         }
                         send(0, json!({"type":"patch","path":"/menuShown","value":false}));
                         send(0, empty_menu());
+                        s.after_close.iter().for_each(|(d, m)| send(*d, m.clone()));
                     }
                     "gate.select" => {
                         gates += 1;
@@ -1983,7 +2040,8 @@ mod tests {
             let open = json!({"type":"patch","path":"/menuShown","value":true});
             let g = gsx(Model::Nothing, at("Gate H1", plain()), json!(null), vec![(1, open)]).await;
             let text = run_on("open", &g, &fast(), false).await;
-            assert!(text.contains("a GSX menu is open already"), "{text}");
+            assert!(text.contains("a GSX menu was opened"), "{text}");
+            assert_eq!(g.asked().len(), 1, "{text}");
             assert!(!g.verbs().iter().any(|v| v.starts_with("menu.")), "{:?}", g.verbs());
         })
         .await;
@@ -2344,17 +2402,14 @@ mod tests {
             };
             // The pilot closes the menu; another opens after it, or not; one
             // takes its place without a false; or it is not known.
-            for (messages, third) in [
-                (vec![(150, shown(false)), (150, empty_menu())], true),
-                (vec![(150, shown(false)), (180, shown(true)), (181, question())], false),
-                (
-                    vec![(150, shown(false)), (151, empty_menu()), (152, shown(true))],
-                    false,
-                ),
-                (vec![(150, shown(false)), (260, shown(true)), (261, own_menu())], false),
-                (vec![(150, question())], false),
-                (vec![(150, question()), (160, own_menu())], false),
-                (vec![(150, patch("menuShown", json!(null)))], false),
+            for messages in [
+                vec![(150, shown(false)), (150, empty_menu())],
+                vec![(150, shown(false)), (180, shown(true)), (181, question())],
+                vec![(150, shown(false)), (151, empty_menu()), (152, shown(true))],
+                vec![(150, shown(false)), (260, shown(true)), (261, own_menu())],
+                vec![(150, question())],
+                vec![(150, question()), (160, own_menu())],
+                vec![(150, patch("menuShown", json!(null)))],
             ] {
                 let mut s = spec(Model::Nothing, hd.clone());
                 s.after_menu = messages.clone();
@@ -2363,11 +2418,11 @@ mod tests {
                 assert_eq!(times(&g, "menu.close"), 0, "{messages:?}\n{text}");
                 assert_eq!(times(&g, "menu.open"), 1);
                 let asked = g.asked().len();
-                let most = if third { 2 * n + 4 } else { n + 5 };
-                assert!(
-                    asked > n && asked <= most && (asked >= 2 * n) == third,
-                    "{asked} {n} {messages:?}\n{text}"
-                );
+                assert!(asked > n && asked <= n + 5, "{asked} {n} {messages:?}\n{text}");
+                let shown = text.lines().rfind(|l| l.contains("menuShown = ")).unwrap();
+                let open = shown.ends_with("true");
+                assert_eq!(text.contains("A GSX MENU IS STILL OPEN"), open, "{messages:?}\n{text}");
+                assert!(text.contains("stopped: GSX, its gate"), "{text}");
                 assert!(text.contains("the menu of the test is gone"), "{text}");
             }
             // The same with Ctrl+C, and with a change in the gap before the close.
@@ -2395,6 +2450,13 @@ mod tests {
             };
             let text = run_on("lostgap", &g, &slow, false).await;
             assert_eq!((g.asked().len(), times(&g, "menu.close")), (2 * n, 0), "{text}");
+            // Closed by the pilot in that gap, and it stays closed.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(2 * n, 60, shown(false)), (2 * n, 61, empty_menu())];
+            let g = start(s).await;
+            let text = run_on("lostgap2", &g, &slow, false).await;
+            assert_eq!((g.asked().len(), times(&g, "menu.close")), (2 * n, 0), "{text}");
+            assert!(text.contains("stopped: GSX, its gate"), "{text}");
         })
         .await;
     }
@@ -2540,8 +2602,9 @@ mod tests {
                 let text = run_on("never", &g, &fast(), false).await;
                 assert_eq!(times(&g, "menu.close"), 0, "{draws:?}\n{text}");
                 assert!(text.contains("the menu of the test is gone"), "{text}");
-                let third = !draws.contains(&patch("menuShown", json!(true)));
-                assert_eq!(g.asked().len(), if third { 2 * n } else { n }, "{draws:?}\n{text}");
+                assert_eq!(g.asked().len(), n, "{draws:?}\n{text}");
+                let open = draws.contains(&patch("menuShown", json!(true)));
+                assert_eq!(text.contains("A GSX MENU IS STILL OPEN"), open, "{draws:?}\n{text}");
             }
         })
         .await;
@@ -2563,12 +2626,20 @@ mod tests {
             open.menu = json!(true);
             let mut unknown = spec(Model::Nothing, hd.clone());
             unknown.menu = json!(null);
-            for s in [late, open, unknown] {
+            for (s, asked, why) in [
+                (late, n, "a GSX menu was opened"),
+                (open, 0, "a GSX menu is open already"),
+                (unknown, 0, "a GSX menu is open already"),
+            ] {
                 let g = start(s).await;
                 let text = run_on("over", &g, &t, false).await;
-                assert_eq!(g.asked().len(), n, "{text}");
+                assert_eq!(g.asked().len(), asked, "{text}");
                 assert!(!g.verbs().iter().any(|v| v.starts_with("menu.")), "{text}");
-                assert!(text.contains("a GSX menu is open already"), "{text}");
+                assert!(text.contains(why), "{text}");
+                assert!(
+                    !text.contains("A GSX MENU IS STILL OPEN"),
+                    "not after one of the test's: {text}"
+                );
             }
             // GSX refuses to open it: nothing of ours to close.
             let mut s = spec(Model::Nothing, hd);
@@ -2578,6 +2649,179 @@ mod tests {
             let text = run_on("refuses", &g, &fast(), false).await;
             assert_eq!(times(&g, "menu.close"), 0, "{text}");
             assert_eq!(g.asked().len(), n, "{text}");
+        })
+        .await;
+    }
+
+    /// The pilot opens GSX's menu while the test asks without one, and picks
+    /// a gate.
+    #[tokio::test]
+    async fn a_menu_the_pilot_opens_ends_the_rounds_without_one() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            // Stays open; closed at once, or long before the next gate; a
+            // menu that is there for a moment; and one that is not known.
+            let kinds = [
+                vec![(5, shown(true)), (6, question())],
+                vec![
+                    (5, shown(true)),
+                    (6, question()),
+                    (12, shown(false)),
+                    (13, empty_menu()),
+                ],
+                vec![(5, shown(true)), (200, shown(false))],
+                vec![(20, shown(true)), (20, shown(false))],
+                vec![(5, patch("menuShown", json!(null)))],
+                vec![(5, patch("menuShown", json!(null))), (10, shown(false))],
+            ];
+            for kind in &kinds {
+                for at in [1, 3, 2 * n + 3] {
+                    let mut s = spec(Model::Nothing, hd.clone());
+                    s.after = kind.iter().map(|(d, m)| (at, *d, m.clone())).collect();
+                    s.answers_after = 30;
+                    let g = start(s).await;
+                    let t = Timing {
+                        gap: ms(10),
+                        menu: ms(120),
+                        ..fast()
+                    };
+                    let text = run_on("pick", &g, &t, true).await;
+                    assert_eq!(g.asked().len(), at, "{kind:?}\n{text}");
+                    let opened = usize::from(at > n);
+                    assert_eq!((times(&g, "menu.open"), times(&g, "menu.close")), (opened, opened));
+                    assert!(text.contains("a GSX menu was opened"), "{text}");
+                    assert!(
+                        text.contains("stopped: GSX, its gate") && text.contains("watching: pick"),
+                        "{text}"
+                    );
+                }
+            }
+            // Long after it was closed again, the next gate still is not asked.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(3, 5, shown(true)), (3, 15, shown(false))];
+            s.answers_after = 350;
+            let g = start(s).await;
+            let text = run_on("picklong", &g, &fast(), false).await;
+            assert_eq!(g.asked().len(), 3, "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn between_the_close_and_the_last_round_the_menu_stays_closed() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing {
+                menu: ms(300),
+                ..fast()
+            };
+            let run = |back: Option<u64>| {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after_close = match back {
+                    Some(b) => vec![(150, shown(true)), (b, shown(false))],
+                    None => vec![(150, shown(true))],
+                };
+                s
+            };
+            // Open again and closed: it waits for the whole time once more.
+            let g = start(run(Some(160))).await;
+            let text = run_on("closed", &g, &t, false).await;
+            assert_eq!(g.asked().len(), 3 * n, "{text}");
+            {
+                let got = g.fake.lock().unwrap();
+                let close = got.got.iter().position(|(_, v)| v["verb"] == "menu.close").unwrap();
+                let waited = got.got[close + 1].0 - got.got[close].0;
+                assert!(waited >= ms(440), "{waited:?}");
+            }
+            let g = start(run(None)).await;
+            let text = run_on("closed2", &g, &t, false).await;
+            assert_eq!(g.asked().len(), 2 * n, "{text}");
+            assert!(text.contains("a GSX menu is open already"), "{text}");
+            assert!(text.contains("A GSX MENU IS STILL OPEN"), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_question_that_is_drawn_anew_is_not_opened_over() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing {
+                gap: ms(120),
+                menu: ms(20),
+                menu_times: MenuTimes {
+                    redraw: ms(300),
+                    ..fast().menu_times
+                },
+                ..fast()
+            };
+            let redraws = |from: u64| (0..40).flat_map(move |k| [(from + k * 150, false), (from + k * 150 + 60, true)]);
+            // There from the start, or it comes in the last gap of the first
+            // round; and every other form is skipped for want of time.
+            let mut first = spec(Model::Nothing, hd.clone());
+            first.menu = json!(true);
+            first.after_state = redraws(100).map(|(d, on)| (d, shown(on))).collect();
+            let mut last = spec(Model::Nothing, hd.clone());
+            last.after = redraws(60).map(|(d, on)| (n, d, shown(!on))).collect();
+            for (s, asked, tries) in [(first.clone(), 0, 20_000), (first, 0, 0), (last, n, 20_000)] {
+                let g = start(s).await;
+                let t = Timing { tries: ms(tries), ..t };
+                let text = run_on("overredraw", &g, &t, false).await;
+                assert_eq!(g.asked().len(), asked, "{text}");
+                assert!(!g.verbs().iter().any(|v| v.starts_with("menu.")), "{text}");
+            }
+            // False for less than 300 ms when it starts, and then for good:
+            // it waits for that.
+            let mut s = spec(Model::Nothing, hd);
+            s.menu = json!(true);
+            s.after_state = vec![(0, shown(false))];
+            let g = start(s).await;
+            let t = Timing { gap: ms(5), ..t };
+            let text = run_on("waits", &g, &t, false).await;
+            assert_eq!(g.asked().len(), 3 * n, "{text}");
+            let got = g.fake.lock().unwrap();
+            assert!(got.got[2].0 - got.got[1].0 >= ms(280), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_stays_open_is_said_also_at_ctrl_c() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing { gap: ms(40), ..fast() };
+            let still = "A GSX MENU IS STILL OPEN";
+            // A question takes the place of the test's menu, and Ctrl+C.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(n + 2, 1, question())];
+            let g = start(s).await;
+            let text = run_stopped("lostint", &g, &t, n + 2, 20).await;
+            assert_eq!(times(&g, "menu.close"), 0, "{text}");
+            assert!(text.contains(still) && text.contains("stopped by you"), "{text}");
+            // Closed by the pilot since: nothing to say.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(n + 2, 1, question()), (n + 2, 15, shown(false))];
+            let g = start(s).await;
+            let text = run_stopped("lostint2", &g, &t, n + 2, 25).await;
+            assert!(!text.contains(still), "{text}");
+            // With --watch before it watches, and the normal run never.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(n + 2, 1, question())];
+            let g = start(s).await;
+            let text = run_on("lostwatch", &g, &t, true).await;
+            let at = |w: &str| text.find(w).unwrap_or_else(|| panic!("{w}\n{text}"));
+            assert!(at(still) < at("watching: pick"), "{text}");
+            let g = start(spec(Model::Nothing, hd)).await;
+            let text = run_on("normal", &g, &t, true).await;
+            assert!(!text.contains(still), "{text}");
         })
         .await;
     }
@@ -2745,14 +2989,12 @@ mod tests {
     #[tokio::test]
     async fn what_to_do_is_said_first() {
         fixtures::limit(async {
-            for (watch, want) in [
-                (true, "before it says \"watching\""),
-                (false, "before it says \"done\""),
-            ] {
+            for (watch, want) in [(true, "until it says \"watching\""), (false, "until it says \"done\"")] {
                 let g = start(spec(Model::Nothing, at("Gate H1", plain()))).await;
                 let text = run_on("said", &g, &fast(), watch).await;
                 let line = text.lines().nth(1).unwrap();
                 assert!(line.contains("parked at a gate") && line.contains(want), "{line}");
+                assert!(line.contains("Leave the GSX menu closed and alone"), "{line}");
             }
         })
         .await;

@@ -137,6 +137,9 @@ mod scenarios {
     #[derive(Clone)]
     struct Fake {
         state: i64,
+        shown: bool,
+        /// After the state.
+        at_state: Vec<(u64, Value)>,
         parking: &'static str,
         /// When so many gates were asked for.
         at_gate: Vec<(usize, u64, Value)>,
@@ -149,6 +152,8 @@ mod scenarios {
     fn fake() -> Fake {
         Fake {
             state: 5,
+            shown: false,
+            at_state: vec![],
             parking: "H-Pier | Gate H1 ",
             at_gate: vec![],
             at_open: vec![],
@@ -202,10 +207,11 @@ mod scenarios {
                     "state.get" => {
                         let _ = tx.send(ok);
                         let _ = tx.send(
-                            json!({"type":"snapshot","state":f.state,"parking":f.parking,"menuShown":false,
+                            json!({"type":"snapshot","state":f.state,"parking":f.parking,"menuShown":f.shown,
                         "services":[{"id":"Boarding","stateRaw":1}],
                         "handlerData":{"airport":{"icao":"EHAM","parkings":list},"gate":list[0]}}),
                         );
+                        f.at_state.iter().for_each(|(d, m)| send(*d, m.clone()));
                     }
                     "menu.open" | "menu.close" => {
                         open = v["verb"] == "menu.open";
@@ -367,9 +373,50 @@ mod scenarios {
             f.at_open = [2_600, 3_300, 4_500].into_iter().flat_map(one).collect();
         });
         let redraw = run("redraw", redraw, false, None);
+        // The pilot picks a gate in a menu of his own.
+        let pick = |at: usize| {
+            with(&move |f| {
+                let question = menu("Select Position", &["A", "B"]);
+                f.at_gate = vec![
+                    (at, 20, patch("menuShown", json!(true))),
+                    (at, 25, question),
+                    (at, 160, patch("menuShown", json!(false))),
+                    (at, 165, menu("", &[])),
+                ];
+            })
+        };
+        let pick1 = run("pick1", pick(3), true, None);
+        let pick3 = run("pick3", pick(2 * 13 + 3), false, None);
+        // A question that is drawn anew all the time.
+        let redraws = with(&|f| {
+            f.shown = true;
+            f.at_state = (0..40)
+                .flat_map(|k| [(k * 200, shown(false)), (k * 200 + 60, shown(true))])
+                .collect();
+        });
+        let overredraw = run("overredraw", redraws, false, None);
+        // A question takes the place of the test's menu, then Ctrl+C.
+        let lostint = with(&|f| f.at_open = vec![(2_060, menu("Request FollowMe?", &["Yes", "No"]))]);
+        let lostint = run("lostint", lostint, true, Some(250));
         let drop = run("drop", with(&|f| f.drop_in_menu = true), false, None);
-        let (parked, state6, state8, push, planned, late, pilot, drop, silent, redraw) =
-            tokio::join!(parked, state6, state8, push, planned, late, pilot, drop, silent, redraw);
+        let (
+            parked,
+            state6,
+            state8,
+            push,
+            planned,
+            late,
+            pilot,
+            drop,
+            silent,
+            redraw,
+            pick1,
+            pick3,
+            overredraw,
+            lostint,
+        ) = tokio::join!(
+            parked, state6, state8, push, planned, late, pilot, drop, silent, redraw, pick1, pick3, overredraw, lostint
+        );
 
         let n = parked.gates() / 3;
         assert!(n > 10 && parked.gates() == 3 * n, "{}", parked.text);
@@ -394,6 +441,17 @@ mod scenarios {
             "{}",
             pilot.text
         );
+        assert_eq!(n, 13, "{}", parked.text);
+        assert_eq!((pick1.gates(), pick1.times("menu.open")), (3, 0), "{}", pick1.text);
+        assert!(pick1.text.contains("watching: pick"), "{}", pick1.text);
+        let of = |r: &Run| (r.gates(), r.times("menu.open"), r.times("menu.close"));
+        assert_eq!(of(&pick3), (2 * n + 3, 1, 1), "{}", pick3.text);
+        assert_eq!(of(&overredraw), (0, 0, 0), "{}", overredraw.text);
+        assert_eq!(of(&lostint), (n + 1, 1, 0), "{}", lostint.text);
+        for r in [&lostint, &pilot, &silent] {
+            assert!(r.text.contains("A GSX MENU IS STILL OPEN"), "{}", r.text);
+        }
+        assert!(lostint.text.contains("stopped by you"), "{}", lostint.text);
         assert!(silent.gates() > n && silent.gates() < 2 * n, "{}", silent.text);
         assert_eq!(silent.times("menu.close"), 0, "{}", silent.text);
         assert_eq!(
@@ -417,6 +475,10 @@ mod scenarios {
             ("drop", &drop),
             ("silent", &silent),
             ("redraw", &redraw),
+            ("pick1", &pick1),
+            ("pick3", &pick3),
+            ("overredraw", &overredraw),
+            ("lostint", &lostint),
         ] {
             let last = r.text.trim_end().lines().last().unwrap_or("");
             println!(

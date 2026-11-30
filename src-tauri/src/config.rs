@@ -120,8 +120,8 @@ pub struct Cli {
     pub gsx_gate_test: Option<PathBuf>,
 
     /// After --gsx-gate-test: write what changes in GSX's state for 30
-    /// minutes more, or until Ctrl+C. Do not press Ctrl+C before it says
-    /// "watching".
+    /// minutes more, or until Ctrl+C. Leave the GSX menu closed and alone,
+    /// and do not press Ctrl+C, until it says "watching".
     #[arg(long, requires = "gsx_gate_test")]
     pub watch: bool,
 

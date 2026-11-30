@@ -437,6 +437,8 @@ mod tests {
             json!({"uiName":"H-Pier | Gate H2 ","gate":"H2"}),
             json!({"uiName":"H-Pier | Gate H12 "}),
             json!({"uiName":"Gate H1 | Gate H2"}),
+            json!({"uiName":"H-Pier | Cargo Gate H1 "}),
+            json!({"uiName":"NorthGate H1"}),
             json!({"uiGateName":" Gate H2 "}),
             json!({"gate":"H2"}),
             json!({"gate":"Gate H2"}),

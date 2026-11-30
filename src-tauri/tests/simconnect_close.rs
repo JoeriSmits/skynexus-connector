@@ -7,12 +7,12 @@
 //! wait for them, so one may arrive after it returned. Each case below makes
 //! that happen in its own way; a crash in one is a failed test, so every case
 //! runs in child processes (this same executable, see [`child`]) and only
-//! their exit codes are judged here.
+//! their exit codes, and that they came to their end, are judged here.
 #![cfg(windows)]
 
 use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -47,6 +47,8 @@ fn closing_a_connection_never_crashes() {
         return;
     }
     let Some(probe) = FakeMsfs::new(4096, true) else {
+        // Never a silent pass where the result counts.
+        assert!(std::env::var_os("CI").is_none(), "SimConnect's pipe is taken");
         say("SimConnect's pipe is taken (is MSFS running?); skipped");
         return;
     };
@@ -68,13 +70,16 @@ fn closing_a_connection_never_crashes() {
             say(&format!("{case}: exit {code}, {last}"));
             results.push((code, last));
         }
-        let bad = results.iter().filter(|(code, _)| code != "0x00000000").count();
+        let done = format!("rounds {rounds} done");
+        let fine = |(code, last): &&(String, String)| code == "0x00000000" && last.starts_with(&done);
+        let bad = results.len() - results.iter().filter(fine).count();
         say(&format!(
             "{case}: {bad} of {children} processes failed ({:.1} s)",
             started.elapsed().as_secs_f32()
         ));
         if bad > 0 {
-            failed.push(format!("{case}: {bad} of {children}, {}", results[0].0));
+            let first = results.iter().find(|r| !fine(r)).unwrap();
+            failed.push(format!("{case}: {bad} of {children}, {first:?}"));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -141,6 +146,7 @@ fn child() {
             "exit-closed" => exit_now(true),
             "exit-answers" => {
                 answers(9);
+                println!("rounds 1 done, now exiting");
                 std::process::exit(0);
             }
             "absent" => assert!(MsfsSim::connect(1).is_err(), "no server, so no connection"),
@@ -172,7 +178,7 @@ fn child() {
 /// when the connection is closed; it ends when MSFS closes its side, or reads.
 fn write_ends_late(read: bool) {
     let mut msfs = FakeMsfs::new(0, false).expect("pipe");
-    let sim = MsfsSim::connect(1).expect("connected");
+    let sim = msfs.connect();
     drop(sim);
     if read {
         msfs.read_some();
@@ -187,7 +193,7 @@ fn write_ends_late(read: bool) {
 fn read_ends_late() {
     let msfs = FakeMsfs::new(1 << 16, false).expect("pipe");
     let pool = BusyPool::new();
-    let sim = MsfsSim::connect(1).expect("connected");
+    let sim = msfs.connect();
     drop(sim);
     drop(pool);
     std::thread::sleep(Duration::from_millis(300));
@@ -197,7 +203,7 @@ fn read_ends_late() {
 /// MSFS took the connection and never answers; nothing is forced.
 fn mute() {
     let msfs = FakeMsfs::new(1 << 16, false).expect("pipe");
-    let mut sim = MsfsSim::connect(1).expect("connected");
+    let mut sim = msfs.connect();
     let _ = sim.poll();
     drop(sim);
     std::thread::sleep(Duration::from_millis(5));
@@ -237,8 +243,9 @@ fn mute_busy_pc() {
 /// The process ends with a write still pending, the connection open or just
 /// closed (Quit while MSFS does not answer).
 fn exit_now(close: bool) {
-    let _msfs = FakeMsfs::new(0, false).expect("pipe");
-    let sim = MsfsSim::connect(1).expect("connected");
+    let msfs = FakeMsfs::new(0, false).expect("pipe");
+    let sim = msfs.connect();
+    println!("rounds 1 done, now exiting");
     if close {
         drop(sim);
         std::process::exit(0);
@@ -252,7 +259,7 @@ fn exit_now(close: bool) {
 fn answers(round: usize) {
     let delay = [0, 50, 90, 95, 98, 99, 100, 101, 102, 105, 110, 150][round % 12];
     let mut msfs = FakeMsfs::new(1 << 16, false).expect("pipe");
-    let mut sim = MsfsSim::connect(1).expect("connected");
+    let mut sim = msfs.connect();
     msfs.answer();
     let _ = sim.poll();
     let server = std::thread::spawn(move || {
@@ -285,6 +292,19 @@ impl FakeMsfs {
         let h = unsafe { CreateNamedPipeW(name.as_ptr(), mode, 0, 255, 1 << 16, quota, 0, std::ptr::null_mut()) };
         // SAFETY: a valid handle that this value owns from here on.
         (h as isize != -1).then(|| FakeMsfs(unsafe { std::fs::File::from_raw_handle(h) }))
+    }
+
+    /// The connector's own connect, and it must have come to this pipe.
+    fn connect(&self) -> MsfsSim {
+        let sim = MsfsSim::connect(1).expect("connected");
+        let mut pid = 0;
+        // SAFETY: our own pipe handle and a valid out-pointer.
+        let ok = unsafe { GetNamedPipeClientProcessId(self.0.as_raw_handle(), &mut pid) };
+        assert!(
+            ok != 0 && pid == std::process::id(),
+            "connected to another pipe (client {pid})"
+        );
+        sim
     }
 
     /// An (empty) exception message, enough for the client to take as MSFS
@@ -334,7 +354,9 @@ impl BusyPool {
             }
             // Any more than that would take a moment to show.
             std::thread::sleep(Duration::from_millis(200));
-            println!("round with {} pool threads held", HELD.load(Ordering::SeqCst));
+            let held = HELD.load(Ordering::SeqCst);
+            println!("round with {held} pool threads held");
+            assert!(held >= POOL, "the thread pool is not full");
             BusyPool(gate)
         }
     }
@@ -374,6 +396,7 @@ extern "system" {
         timeout: u32,
         security: *mut c_void,
     ) -> RawHandle;
+    fn GetNamedPipeClientProcessId(pipe: RawHandle, pid: *mut u32) -> i32;
     fn QueueUserWorkItem(f: extern "system" fn(*mut c_void) -> u32, context: *mut c_void, flags: u32) -> i32;
     fn CreateEventW(security: *mut c_void, manual_reset: i32, initial: i32, name: *const u16) -> RawHandle;
     fn SetEvent(event: RawHandle) -> i32;

@@ -97,8 +97,12 @@ pub enum Msg {
     /// Also sent again on an open connection, when GSX attaches to the sim.
     Hello(Hello),
     Update(Update),
-    /// `event {topic: "engine"}`: whether GSX runs.
-    Engine(bool),
+    /// `event {topic: "engine"}`: whether GSX runs, and whether it says it
+    /// restarts.
+    Engine {
+        on: bool,
+        restarting: bool,
+    },
     /// Nothing SkyNexus uses.
     Other,
 }
@@ -107,7 +111,7 @@ impl Msg {
     /// It says GSX does not run, or can no longer be read.
     pub fn stops(&self) -> bool {
         match self {
-            Msg::Engine(on) => !on,
+            Msg::Engine { on, .. } => !on,
             Msg::Hello(h) => h.open() != Some(true),
             _ => false,
         }
@@ -119,10 +123,11 @@ impl Msg {
             Some("hello") => parse_hello(v).map_or(Msg::Other, Msg::Hello),
             Some("snapshot") => snapshot(v),
             Some("patch") => patch(v),
-            Some("event") if of("topic") == Some("engine") => v
-                .get("gsxRunning")
-                .and_then(Value::as_bool)
-                .map_or(Msg::Other, Msg::Engine),
+            Some("event") if of("topic") == Some("engine") => {
+                let flag = |k: &str| v.get(k).and_then(Value::as_bool);
+                let restarting = flag("restarting").unwrap_or(false);
+                flag("gsxRunning").map_or(Msg::Other, |on| Msg::Engine { on, restarting })
+            }
             _ => Msg::Other,
         }
     }
@@ -466,8 +471,11 @@ mod tests {
     #[test]
     fn only_an_engine_event_with_a_bool_says_whether_gsx_runs() {
         let ev = |topic: &str, r: Value| Msg::parse(&json!({"type":"event","topic":topic,"gsxRunning":r}));
-        assert_eq!(ev("engine", json!(true)), Msg::Engine(true));
-        assert_eq!(ev("engine", json!(false)), Msg::Engine(false));
+        let engine = |on, restarting| Msg::Engine { on, restarting };
+        assert_eq!(ev("engine", json!(true)), engine(true, false));
+        assert_eq!(ev("engine", json!(false)), engine(false, false));
+        let m = json!({"type":"event","topic":"engine","gsxRunning":false,"restarting":true});
+        assert_eq!(Msg::parse(&m), engine(false, true));
         assert_eq!(ev("engine", json!("yes")), Msg::Other);
         assert_eq!(ev("menu", json!(true)), Msg::Other);
         assert_eq!(Msg::parse(&json!({"type":"event","topic":"engine"})), Msg::Other);

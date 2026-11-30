@@ -1345,6 +1345,125 @@ async fn no_answer_ends_the_tries() {
     assert!(log.contains(&want), "{log:#?}");
 }
 
+/// The log lines about a GSX that stops.
+fn stop_lines() -> Vec<String> {
+    let is = |l: &String| {
+        ["GSX stopped", "last sent", "socket is done"]
+            .iter()
+            .any(|w| l.contains(w))
+    };
+    fixtures::logged().into_iter().filter(is).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_says_why_gsx_stopped_and_what_was_last_sent() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let restarting = json!({"type":"event","topic":"engine","gsxRunning":false,"restarting":true});
+    let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: "bye".into(),
+    }));
+    let auth = json!({"type":"hello","protocol":1,"authRequired":true,"gsxRunning":true});
+    let text = |v: Value| Some(Message::text(v.to_string()));
+    for (what, why) in [
+        (text(engine(false)), "engine event"),
+        (text(restarting), "engine event, restarting"),
+        (text(hello(false)), "hello"),
+        (text(auth), "hello: it can no longer be read"),
+        (Some(close), "socket: closed by GSX, code 1001"),
+        (None, "socket: "),
+    ] {
+        let mut r = boarded(60_000).await;
+        r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.last_is("c1", true, None).await;
+        fixtures::capture_log();
+        r.pass(12).await;
+        match what {
+            Some(m) => r.raw(m),
+            None => r.conn = None,
+        }
+        r.until("no block", |r| r.feed().is_none()).await;
+        r.until("the log", |_| stop_lines().len() >= 2).await;
+        let lines = stop_lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].starts_with(&format!("gsx: GSX stopped ({why}")), "{lines:#?}");
+        assert_eq!(lines[1], "gsx: last sent to GSX: gate.select, 12.0 s before");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_goes_after_gsx_said_it_stops_is_not_a_second_stop() {
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.send(&engine(false)).await;
+    r.conn = None;
+    r.until("the log", |_| stop_lines().len() >= 3).await;
+    let lines = stop_lines();
+    assert_eq!(lines[0], "gsx: GSX stopped (engine event)");
+    assert!(lines[1].starts_with("gsx: last sent to GSX: state.get, "), "{lines:#?}");
+    assert!(lines[2].starts_with("gsx: the socket is done (socket: "), "{lines:#?}");
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_a_command_waits_is_in_the_log_too() {
+    let mut r = boarded(60_000).await;
+    r.brain.lock().unwrap().answers = VecDeque::from([Value::Null]);
+    fixtures::capture_log();
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    r.until("c1 at GSX", |r| r.commands().len() == 1).await;
+    r.raw(Message::text(engine(false).to_string()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    let lines = fixtures::logged();
+    let want = [
+        "gsx: RELOAD_SIMBRIEF: no result (GSX stopped)",
+        "gsx: GSX stopped (engine event)",
+        "gsx: last sent to GSX: command.run, 0.0 s before",
+    ];
+    assert_eq!(lines[..3], want, "{lines:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_has_the_outcome_of_a_simbrief_reload() {
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    r.last_is("c1", true, None).await;
+    let sb = |v: Value| json!({"type":"patch","path":"/simbrief","value":v});
+    for v in [
+        json!({"status":"loading","gen":0}),
+        json!({"status":"loading","gen":0}),
+        json!({"status":"loaded","error":"","gen":1}),
+        json!({"status":"loaded","error":"x","gen":1}),
+        json!({"status":"s".repeat(500)}),
+        json!(null),
+    ] {
+        r.send(&sb(v)).await;
+    }
+    let lines: Vec<String> = fixtures::logged();
+    let of = |w: &str| lines.iter().filter(|l| l.starts_with(w)).cloned().collect::<Vec<_>>();
+    assert_eq!(
+        of("gsx: RELOAD_SIMBRIEF"),
+        ["gsx: RELOAD_SIMBRIEF: ok, code null, gate null"]
+    );
+    let got = of("gsx: simbrief");
+    assert_eq!(got.len(), 4, "{got:#?}");
+    assert_eq!(got[0], "gsx: simbrief gen 0, status \"loading\"");
+    assert_eq!(got[1], "gsx: simbrief gen 1, status \"loaded\"");
+    assert!(
+        got[2].starts_with("gsx: simbrief gen -, status \"sss") && got[2].len() < 150,
+        "{}",
+        got[2]
+    );
+    assert_eq!(got[3], "gsx: simbrief gone");
+    // Refused and unanswered are there, too.
+    r.brain.lock().unwrap().answers = VecDeque::from([not_found()]);
+    r.cmd("c2", "gsx.simbrief", json!({})).await;
+    r.last_is("c2", false, Some("not_found")).await;
+    let last = fixtures::logged();
+    assert_eq!(last.last().unwrap(), "gsx: RELOAD_SIMBRIEF: not_found");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_airport_with_too_many_gates_sends_no_list_and_no_gate() {
     let mut r = boarded(60_000).await;

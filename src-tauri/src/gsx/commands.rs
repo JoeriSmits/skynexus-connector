@@ -53,7 +53,7 @@ const MAX_GATE: usize = 24;
 const ABSENT: &str = "absent";
 const NOT_UNIQUE: &str = "not unique";
 /// The most of a value, and of the gate in a result, that goes in the log.
-const LOG_VALUE: usize = 80;
+pub const LOG_VALUE: usize = 80;
 const LOG_GATE: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,7 +232,7 @@ fn may_have_number(p: &Parking, n: u32) -> bool {
 }
 
 /// The start of a value as JSON, which escapes what would break the line.
-fn brief(v: &Value, max: usize) -> String {
+pub fn brief(v: &Value, max: usize) -> String {
     v.to_string().chars().take(max).collect()
 }
 

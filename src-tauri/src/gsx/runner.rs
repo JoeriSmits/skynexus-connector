@@ -47,6 +47,7 @@
 //!   `ambiguous`; nothing runs while GSX is not read or not running.
 
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -60,11 +61,11 @@ use tokio::time::{sleep_until, Instant};
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
 use super::client::GsxClient;
 use super::commands::{
-    parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, BUSY, NOT_FOUND, NOT_READING,
+    brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, BUSY, LOG_VALUE, NOT_FOUND, NOT_READING,
 };
 use super::detect::{classify, GsxCode, Hello};
 use super::latch::Latch;
-use super::msg::Msg;
+use super::msg::{Msg, Simbrief};
 use super::state::GsxState;
 use super::timeline::Timeline;
 use crate::api::{ApiClient, ApiError};
@@ -301,6 +302,8 @@ struct Session {
     state: GsxState,
     last: Option<CmdResult>,
     timeline: Timeline,
+    /// What the log last said of GSX's SimBrief plan.
+    simbrief: Option<Simbrief>,
     /// Airports whose gate list is too big, already in the log.
     too_big: HashSet<String>,
     polls_left: u8,
@@ -315,6 +318,7 @@ impl Session {
             state: GsxState::default(),
             last: None,
             timeline: Timeline::default(),
+            simbrief: None,
             too_big: HashSet::new(),
             polls_left: 0,
             next_poll: None,
@@ -335,10 +339,11 @@ impl Session {
         self.next_poll = (!self.state.complete()).then(|| Instant::now() + POLL_EVERY);
     }
 
-    fn set_running(&mut self, on: bool) {
+    /// `why`: what said so.
+    fn set_running(&mut self, on: bool, why: &str) {
         let changed = self.running.send_if_modified(|r| std::mem::replace(r, on) != on);
         if changed {
-            log::info!("gsx: GSX {}", if on { "runs" } else { "stopped" });
+            log::info!("gsx: GSX {} ({why})", if on { "runs" } else { "stopped" });
         }
         if on {
             self.expect_data();
@@ -353,19 +358,24 @@ impl Session {
         match msg {
             Msg::Hello(h) => {
                 let Some(on) = h.open() else { return Ask::End };
-                self.set_running(on);
+                self.set_running(on, "hello");
                 if on {
                     return Ask::Subscribe;
                 }
             }
-            Msg::Engine(on) => {
-                self.set_running(on);
+            Msg::Engine { on, restarting } => {
+                let why = ["engine event", "engine event, restarting"][usize::from(restarting)];
+                self.set_running(on, why);
                 if on {
                     return Ask::StateGet;
                 }
             }
             Msg::Update(u) => {
+                let plan_sent = u.simbrief.is_some();
                 self.state.apply(u);
+                if plan_sent {
+                    self.log_simbrief();
+                }
                 if self.state.complete() {
                     self.next_poll = None;
                 }
@@ -373,6 +383,23 @@ impl Session {
             Msg::Other => {}
         }
         Ask::Nothing
+    }
+
+    /// GSX's SimBrief plan in the log, when it changed.
+    fn log_simbrief(&mut self) {
+        let now = self.state.simbrief();
+        if self.simbrief.as_ref() == now {
+            return;
+        }
+        match now {
+            Some(s) => {
+                let gen = s.gen.map_or("-".into(), |g| g.to_string());
+                let status = brief(&json!(s.status), LOG_VALUE);
+                log::info!("gsx: simbrief gen {gen}, status {status}");
+            }
+            None => log::info!("gsx: simbrief gone"),
+        }
+        self.simbrief = now.cloned();
     }
 
     /// There is a block to send.
@@ -458,13 +485,37 @@ async fn sleep_until_some(at: Option<Instant>) {
     }
 }
 
-async fn ask(client: &mut GsxClient, what: Ask) -> anyhow::Result<()> {
-    match what {
-        Ask::Nothing => Ok(()),
+/// Why a read loop ends.
+enum Over {
+    /// The runner let go of this session.
+    LetGo,
+    /// GSX ended it: how, for the log.
+    Ended(String),
+}
+
+fn socket_gone(client: &GsxClient) -> Over {
+    Over::Ended(format!("socket: {}", client.gone()))
+}
+
+async fn ask(client: &mut GsxClient, what: Ask) -> Result<(), Over> {
+    let sent = match what {
+        Ask::Nothing => return Ok(()),
         Ask::StateGet => client.state_get().await,
         Ask::Subscribe => client.subscribe().await,
-        Ask::End => anyhow::bail!("GSX no longer lets it be read"),
+        Ask::End => return Err(Over::Ended("hello: it can no longer be read".into())),
+    };
+    sent.map_err(|e| Over::Ended(format!("socket: cannot send ({e})")))
+}
+
+/// Takes a message; a GSX that stops with it is in the log with what was sent
+/// before that.
+fn take(client: &GsxClient, s: &mut Session, msg: Msg) -> Ask {
+    let ran = s.runs();
+    let what = s.on_msg(msg);
+    if ran && !s.runs() {
+        log::info!("gsx: last sent to GSX: {}", client.last_sent());
     }
+    what
 }
 
 /// Reads one GSX session into a fresh state and publishes the feed after
@@ -473,14 +524,29 @@ async fn ask(client: &mut GsxClient, what: Ask) -> anyhow::Result<()> {
 /// result rides on every block as `last`. Clears the feed when the socket
 /// closes.
 async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiver<ToReader>) {
+    let Err(over) = read_on(&mut client, &mut s, &mut cmds).await;
+    if let Over::Ended(why) = over {
+        if s.runs() {
+            log::info!("gsx: GSX stopped ({why})");
+            log::info!("gsx: last sent to GSX: {}", client.last_sent());
+        } else {
+            log::info!("gsx: the socket is done ({why})");
+        }
+    }
+    lock(&s.cfg.latch).pause();
+    publish(&s.cfg.out, None);
+}
+
+async fn read_on(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+) -> Result<Infallible, Over> {
     // Only a session that is read subscribes. A GSX that drops here ends
     // the loop like any dropped socket, so the runner redials it with backoff.
     let mut todo = Ask::Subscribe;
-    'session: loop {
-        if let Err(e) = ask(&mut client, todo).await {
-            log::info!("gsx: the socket is done ({e})");
-            break;
-        }
+    loop {
+        ask(client, todo).await?;
         todo = Ask::Nothing;
         let deadline = s.deadline();
         tokio::select! {
@@ -488,28 +554,21 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
             // that said it stopped.
             biased;
             msg = client.next() => {
-                let Some(msg) = msg else { break };
-                todo = s.on_msg(msg);
+                let Some(msg) = msg else { return Err(socket_gone(client)) };
+                todo = take(client, s, msg);
             }
-            r = s.cfg.extras.changed() => if r.is_err() { break },
+            r = s.cfg.extras.changed() => r.map_err(|_| Over::LetGo)?,
             _ = sleep_until_some(deadline) => todo = s.on_timer(),
             c = cmds.recv() => match c {
-                // The runner let go of this session.
-                None => break,
+                None => return Err(Over::LetGo),
                 Some(ToReader::Show(r)) => s.last = Some(r),
                 Some(ToReader::Run(id, cmd, at)) => {
                     if let Some((id, cmd)) = s.accept(id, cmd, at) {
-                        let Some(done) = run_cmd(&mut client, &mut s, &mut cmds, &id, cmd).await else {
-                            break 'session;
-                        };
-                        s.last = Some(done);
+                        s.last = Some(run_cmd(client, s, cmds, &id, cmd).await?);
                         // Before anything is published or run: GSX may have stopped.
                         while let Some(msg) = client.kept() {
-                            let what = s.on_msg(msg);
-                            if let Err(e) = ask(&mut client, what).await {
-                                log::info!("gsx: the socket is done ({e})");
-                                break 'session;
-                            }
+                            let what = take(client, s, msg);
+                            ask(client, what).await?;
                         }
                     }
                 }
@@ -517,24 +576,21 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
         }
         s.publish();
     }
-    lock(&s.cfg.latch).pause();
-    publish(&s.cfg.out, None);
 }
 
-/// Waits for `run`; a command that comes meanwhile is `busy`. None when the
-/// runner let go of this session.
+/// Waits for `run`; a command that comes meanwhile is `busy`.
 async fn wait(
     run: impl Future<Output = CmdResult>,
     s: &mut Session,
     cmds: &mut mpsc::Receiver<ToReader>,
-) -> Option<CmdResult> {
+) -> Result<CmdResult, Over> {
     tokio::pin!(run);
     loop {
         tokio::select! {
             biased;
-            r = &mut run => return Some(r),
+            r = &mut run => return Ok(r),
             c = cmds.recv() => {
-                match c? {
+                match c.ok_or(Over::LetGo)? {
                     ToReader::Run(id, ..) => s.last = Some(refused(id, BUSY)),
                     ToReader::Show(r) => s.last = Some(r),
                 }
@@ -544,19 +600,19 @@ async fn wait(
     }
 }
 
-/// Runs one command on GSX. None when the session is over.
+/// Runs one command on GSX.
 async fn run_cmd(
     client: &mut GsxClient,
     s: &mut Session,
     cmds: &mut mpsc::Receiver<ToReader>,
     id: &str,
     cmd: Cmd,
-) -> Option<CmdResult> {
+) -> Result<CmdResult, Over> {
     match cmd {
         Cmd::Gate(gate) => ask_gate(client, s, cmds, id, &gate).await,
         Cmd::Simbrief => wait(reload_simbrief(client, id), s, cmds).await,
         // The runner handled it; GSX never sees it.
-        Cmd::Read(_) => Some(CmdResult {
+        Cmd::Read(_) => Ok(CmdResult {
             id: id.to_string(),
             ok: true,
             code: None,
@@ -574,61 +630,55 @@ async fn ask_gate(
     cmds: &mut mpsc::Receiver<ToReader>,
     id: &str,
     gate: &str,
-) -> Option<CmdResult> {
+) -> Result<CmdResult, Over> {
+    let first = match s.plan(gate) {
+        Ok(p) => p,
+        Err(code) => {
+            log::info!("gsx: gsx.gate: GSX not asked ({code})");
+            return Ok(refused(id.to_string(), code));
+        }
+    };
+    let n = s.state.parkings().len();
+    log::info!("gsx: gsx.gate: {n} parkings{}", first.unused_text());
     let (started, airport) = (Instant::now(), s.state.airport().map(str::to_string));
+    let mut tries = first.tries;
     let mut tried: Vec<Try> = vec![];
-    let mut last: Option<CmdResult> = None;
-    loop {
-        let next = match s.plan(gate) {
-            Ok(p) => {
-                if last.is_none() {
-                    log::info!(
-                        "gsx: gsx.gate: {} parkings{}",
-                        s.state.parkings().len(),
-                        p.unused_text()
-                    );
-                }
-                p.tries.into_iter().find(|t| !tried.contains(t))
-            }
-            Err(code) if last.is_none() => {
-                log::info!("gsx: gsx.gate: GSX not asked ({code})");
-                return Some(refused(id.to_string(), code));
-            }
-            Err(_) => None,
-        };
-        let Some(t) = next else { return last };
-        let r = wait(select(client, id, gate, &t), s, cmds).await?;
+    let mut last = refused(id.to_string(), NOT_FOUND);
+    while let Some(t) = tries.into_iter().find(|t| !tried.contains(t)) {
+        last = wait(select(client, id, gate, &t), s, cmds).await?;
         tried.push(t);
-        if r.code.as_deref() != Some(NOT_FOUND) {
-            return Some(r);
+        if last.code.as_deref() != Some(NOT_FOUND) {
+            break;
         }
         hear(client, s).await?;
         if !s.runs() {
-            return Some(refused(id.to_string(), NOT_READING));
+            return Ok(refused(id.to_string(), NOT_READING));
         }
         if s.state.airport() != airport.as_deref() {
             log::info!("gsx: gsx.gate: not tried again, GSX is at another airport");
-            return Some(r);
+            break;
         }
         if started.elapsed() >= TRY_AGAIN_FOR {
             log::info!("gsx: gsx.gate: not tried again, GSX answers too slowly");
-            return Some(r);
+            break;
         }
-        last = Some(r);
+        tries = s.plan(gate).map_or_else(|_| vec![], |p| p.tries);
     }
+    Ok(last)
 }
 
-/// Handles what GSX has said until now. None when the session is over.
-async fn hear(client: &mut GsxClient, s: &mut Session) -> Option<()> {
+/// Handles what GSX has said until now.
+async fn hear(client: &mut GsxClient, s: &mut Session) -> Result<(), Over> {
     for _ in 0..HEAR_MAX {
-        let Some(msg) = client.ready().await.ok()? else { break };
-        let what = s.on_msg(msg);
-        if let Err(e) = ask(client, what).await {
-            log::info!("gsx: the socket is done ({e})");
-            return None;
-        }
+        let msg = match client.ready().await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => break,
+            Err(_) => return Err(socket_gone(client)),
+        };
+        let what = take(client, s, msg);
+        ask(client, what).await?;
     }
-    Some(())
+    Ok(())
 }
 
 /// Hands the `gsx.read` result to the read loop; kept until there is one.

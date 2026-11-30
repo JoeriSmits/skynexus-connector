@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::detect::Hello;
@@ -61,6 +62,10 @@ pub struct GsxClient {
     /// Messages that arrived while a command waited for its result.
     backlog: VecDeque<Msg>,
     result_timeout: Duration,
+    /// What was last sent, and when.
+    sent: Option<(String, Instant)>,
+    /// Why nothing can be read any more.
+    gone: Option<String>,
 }
 
 impl GsxClient {
@@ -82,6 +87,8 @@ impl GsxClient {
             gets: 0,
             backlog: VecDeque::new(),
             result_timeout: RESULT_TIMEOUT,
+            sent: None,
+            gone: None,
         };
         let first_hello = async {
             for _ in 0..HELLO_WITHIN {
@@ -121,7 +128,22 @@ impl GsxClient {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, drain).await;
     }
 
+    /// What was last sent to GSX and how long ago, for the log.
+    pub fn last_sent(&self) -> String {
+        match &self.sent {
+            Some((what, at)) => format!("{what}, {:.1} s before", at.elapsed().as_secs_f32()),
+            None => "nothing".into(),
+        }
+    }
+
+    /// Why the connection is gone, for the log; only after `next` said so.
+    pub fn gone(&self) -> &str {
+        self.gone.as_deref().unwrap_or("-")
+    }
+
     async fn send(&mut self, v: &Value) -> anyhow::Result<()> {
+        let what = v.get("verb").or(v.get("type")).and_then(Value::as_str);
+        self.sent = Some((what.unwrap_or("-").to_string(), Instant::now()));
         let sent = self.ws.send(Message::text(v.to_string()));
         tokio::time::timeout(SEND_TIMEOUT, sent)
             .await
@@ -133,18 +155,26 @@ impl GsxClient {
     /// None when the connection is gone.
     async fn read_json(&mut self) -> Option<Value> {
         loop {
-            match self.ws.next().await? {
-                Ok(Message::Text(t)) => {
+            let gone = match self.ws.next().await {
+                Some(Ok(Message::Text(t))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&t) {
                         return Some(v);
                     }
+                    continue;
                 }
-                Ok(Message::Ping(p)) => {
+                Some(Ok(Message::Ping(p))) => {
                     let _ = self.ws.send(Message::Pong(p)).await;
+                    continue;
                 }
-                Ok(Message::Close(_)) | Err(_) => return None,
-                Ok(_) => {}
-            }
+                Some(Ok(Message::Close(None))) => "closed by GSX".to_string(),
+                Some(Ok(Message::Close(Some(f)))) => format!("closed by GSX, code {}", u16::from(f.code)),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => e.to_string(),
+                None => "ended".to_string(),
+            };
+            // The first reason is the one: what comes after it follows from it.
+            self.gone.get_or_insert(gone);
+            return None;
         }
     }
 
@@ -163,10 +193,10 @@ impl GsxClient {
 
     /// The next message that is already here: `Ok(None)` when there is none,
     /// `Err` when the connection closed.
-    pub async fn ready(&mut self) -> Result<Option<Msg>, ()> {
+    pub async fn ready(&mut self) -> Result<Option<Msg>, CommandError> {
         tokio::select! {
             biased;
-            m = self.next() => m.map(Some).ok_or(()),
+            m = self.next() => m.map(Some).ok_or(CommandError::Closed),
             _ = std::future::ready(()) => Ok(None),
         }
     }
@@ -429,7 +459,13 @@ mod tests {
             assert!(!r.ok);
             assert_eq!(r.code.as_deref(), Some("not_found"));
             assert!(matches!(c.next().await, Some(Msg::Update(_))));
-            assert_eq!(c.next().await, Some(Msg::Engine(true)));
+            assert_eq!(
+                c.next().await,
+                Some(Msg::Engine {
+                    on: true,
+                    restarting: false
+                })
+            );
         })
         .await;
     }

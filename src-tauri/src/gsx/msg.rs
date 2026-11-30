@@ -263,11 +263,7 @@ fn handler(v: &Value) -> Change<Handler> {
     let parkings = at("/airport/parkings").and_then(Value::as_array);
     Some(Some(Handler {
         airport: text(at("/airport/icao")),
-        parkings: parkings
-            .into_iter()
-            .flatten()
-            .filter_map(parking)
-            .collect(),
+        parkings: parkings.into_iter().flatten().filter_map(parking).collect(),
         gate: text(at("/gate/uiGateName")),
         gate_type: text(at("/gate/uiType")),
         aircraft: text(at("/aircraft/icaoType")),

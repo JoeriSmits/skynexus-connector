@@ -9,20 +9,25 @@
 //! | `gsx.read`     | `{on}`          | nothing: the runner flips the read switch    |
 //!
 //! `gate.select` only prepares a gate. `force` is false so a gate the pilot
-//! picked in GSX is not overridden, and services are never revoked. It gets
-//! the name as GSX has it (padded), and on `not_found` once more trimmed.
-//! GSX's own codes are passed on: `not_found`, `ambiguous`,
+//! picked in GSX is not overridden, and services are never revoked. GSX is
+//! asked by one identifier of the gate after the other ([`plan`]), the next
+//! only when it did not find the one before (`not_found`): `uiGateName` as
+//! GSX has it (padded) and trimmed, `uiName` the same two ways, `bglName`,
+//! `number`. An identifier that GSX could take for another parking too is
+//! left out. GSX's own codes are passed on: `not_found`, `ambiguous`,
 //! `already_parked`, `already_selected`, `services_active`,
 //! `assigned_to_other`, `no_airport`, `bad_args`, `gsx_not_running`.
 //! An ok whose result names another gate than the one asked for is
-//! `wrong_gate`; the log then has the result's field names.
+//! `wrong_gate`, whatever it was asked by. Every try is in the local log,
+//! with its value and GSX's answer.
 //! `RELOAD_SIMBRIEF` follows Any2GSX's client (`CommandRun`). Anything else, `gsx.service` and `gsx.push`
 //! included, is ignored: SkyNexus does not call services or push back.
 
 use serde_json::{json, Value};
 
 use super::block::CmdResult;
-use super::client::{CommandError, GsxClient};
+use super::client::{CommandError, CommandResult, GsxClient};
+use super::msg::Parking;
 
 /// The command was not run: GSX is not being read (switched off, not
 /// running, or not `GSX_OK`).
@@ -38,11 +43,18 @@ pub const UNKNOWN_GATE: &str = "unknown_gate";
 pub const AMBIGUOUS: &str = "ambiguous";
 /// GSX said ok, but to another gate than the one asked for.
 pub const WRONG_GATE: &str = "wrong_gate";
+const RELOAD_SIMBRIEF: &str = "RELOAD_SIMBRIEF";
 /// GSX's code for a gate it does not know by that name.
-const NOT_FOUND: &str = "not_found";
+pub const NOT_FOUND: &str = "not_found";
 
 const MAX_ID: usize = 32;
 const MAX_GATE: usize = 24;
+/// Why a field of a parking is not used.
+const ABSENT: &str = "absent";
+const NOT_UNIQUE: &str = "not unique";
+/// The most of a value, and of the gate in a result, that goes in the log.
+const LOG_VALUE: usize = 80;
+const LOG_GATE: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
@@ -105,43 +117,182 @@ pub fn refused(id: String, code: &str) -> CmdResult {
     }
 }
 
-/// A `gsx.gate` must be exactly one of `shown` (the trimmed gate list the
-/// block carries, [`super::block::parkings`]), else `Err(unknown_gate)`; a
-/// name more than one of them has is `Err(ambiguous)`.
-/// The gate GSX is asked for is its own, untrimmed name from `raw`
-/// (GSX's parkings as it sent them). Other commands pass through.
-pub fn resolve_gate(id: &str, cmd: Cmd, shown: Option<&[String]>, raw: &[String]) -> Result<Cmd, CmdResult> {
-    let Cmd::Gate(gate) = cmd else { return Ok(cmd) };
-    match shown.map_or(0, |n| n.iter().filter(|n| **n == gate).count()) {
-        0 => return Err(refused(id.to_string(), UNKNOWN_GATE)),
-        1 => {}
-        _ => return Err(refused(id.to_string(), AMBIGUOUS)),
-    }
-    let original = raw.iter().find(|r| r.trim() == gate).cloned();
-    Ok(Cmd::Gate(original.unwrap_or(gate)))
+/// One way to ask GSX for a gate: a field of its parking, and the value as it
+/// is sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Try {
+    pub field: &'static str,
+    pub value: Value,
 }
 
-/// The GSX verb and args for a command; None for `Read`, which GSX never sees.
-fn gsx_call(cmd: &Cmd) -> Option<(&'static str, Value)> {
-    match cmd {
-        Cmd::Gate(gate) => Some(("gate.select", json!({ "gate": gate, "force": false }))),
-        Cmd::Simbrief => Some(("command.run", json!({ "command": "RELOAD_SIMBRIEF" }))),
-        Cmd::Read(_) => None,
-    }
+/// How GSX is asked for a gate: in this order, and which fields are not used
+/// and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub tries: Vec<Try>,
+    pub unused: Vec<(&'static str, &'static str)>,
 }
 
-/// Runs one command on GSX and waits for its result (3 s). A gate GSX does
-/// not find is asked for once more by its trimmed name. GSX's own error code
-/// is passed on; no answer in time is `timeout`, a GSX that stopped or a
-/// socket that failed meanwhile `not_reading`. `Read` sends nothing and is ok.
-pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult {
-    let r = call(client, &id, &cmd).await;
-    match &cmd {
-        Cmd::Gate(gate) if gate.trim() != gate && r.code.as_deref() == Some(NOT_FOUND) => {
-            call(client, &id, &Cmd::Gate(gate.trim().to_string())).await
+impl Plan {
+    fn add(&mut self, field: &'static str, value: Value) {
+        if !self.tries.iter().any(|t| t.value == value) {
+            self.tries.push(Try { field, value });
         }
-        _ => r,
     }
+
+    /// What is not used and why, for the log.
+    pub fn unused_text(&self) -> String {
+        let of = |(f, why): &(&str, &str)| format!("; {f} {why}");
+        self.unused.iter().map(of).collect()
+    }
+}
+
+/// The ways to ask GSX for `gate`, which must be exactly one of `shown` (the
+/// trimmed gate list the block carries, [`super::block::parkings`]): none of
+/// them is `Err(unknown_gate)`, more than one `Err(ambiguous)`. `all` are
+/// GSX's parkings as it sent them. A value that could also be another of them
+/// is not used, nor one GSX would read as a pattern; nothing left to ask by
+/// is `Err(ambiguous)` too.
+pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Plan, &'static str> {
+    match shown.map_or(0, |n| n.iter().filter(|n| *n == gate).count()) {
+        0 => return Err(UNKNOWN_GATE),
+        1 => {}
+        _ => return Err(AMBIGUOUS),
+    }
+    let named = |p: &Parking| p.gate_name.as_deref().is_some_and(|n| n.trim() == gate);
+    let Some(p) = all.iter().find(|p| named(p)) else {
+        return Err(UNKNOWN_GATE);
+    };
+    let others: Vec<&Parking> = all.iter().filter(|q| !std::ptr::eq(*q, p)).collect();
+    let mut out = Plan {
+        tries: vec![],
+        unused: vec![],
+    };
+    let texts = [
+        ("uiGateName", &p.gate_name, true),
+        ("uiName", &p.name, true),
+        ("bglName", &p.bgl, false),
+    ];
+    for (field, value, also_trimmed) in texts {
+        let Some(v) = value.as_deref() else {
+            out.unused.push((field, ABSENT));
+            continue;
+        };
+        if v.contains(['*', '?']) {
+            out.unused.push((field, "a pattern"));
+        } else if others.iter().any(|q| answers_to(q, v, field != "uiGateName")) {
+            out.unused.push((field, NOT_UNIQUE));
+        } else {
+            out.add(field, json!(v));
+            if also_trimmed {
+                out.add(field, json!(v.trim()));
+            }
+        }
+    }
+    match p.number {
+        None | Some(0) => out.unused.push(("number", ABSENT)),
+        Some(n) if others.iter().any(|q| may_have_number(q, n)) => out.unused.push(("number", NOT_UNIQUE)),
+        Some(n) => out.add("number", json!(n)),
+    }
+    if out.tries.is_empty() {
+        return Err(AMBIGUOUS);
+    }
+    Ok(out)
+}
+
+/// Whether GSX could take `p` when it is asked for the text `v`: by one of
+/// its names, by `bglName` and number together, or (`tail`, when GSX may not
+/// know `v` itself) because its gate name ends in it.
+fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
+    let fold = |s: &str| s.trim().to_lowercase();
+    let v = fold(v);
+    let names = [&p.gate_name, &p.name, &p.bgl].map(|n| n.as_deref().map(fold));
+    if names.iter().flatten().any(|n| *n == v) {
+        return true;
+    }
+    if let (Some(b), Some(n)) = (&names[2], p.number) {
+        if v == format!("{b}{n}") || v == format!("{b} {n}") {
+            return true;
+        }
+    }
+    tail && names[0].as_deref().is_some_and(|n| n.ends_with(&v))
+}
+
+/// Whether `p` has the number `n`, or does not say its number and has `n` in
+/// one of its names.
+fn may_have_number(p: &Parking, n: u32) -> bool {
+    let named = |t: &String| {
+        let mut runs = t.split(|c: char| !c.is_ascii_digit());
+        runs.any(|run| run.parse() == Ok(n))
+    };
+    match p.number {
+        Some(other) => other == n,
+        None => [&p.gate_name, &p.name, &p.bgl].into_iter().flatten().any(named),
+    }
+}
+
+/// The start of a value as JSON, which escapes what would break the line.
+fn brief(v: &Value, max: usize) -> String {
+    v.to_string().chars().take(max).collect()
+}
+
+/// GSX's answer to `what`, in the log: of an ok its code and its gate.
+fn log_answer(what: &str, r: &Result<CommandResult, CommandError>) {
+    match r {
+        Ok(r) if r.ok => {
+            let of = |k: &str| r.raw.get("payload").and_then(|p| p.get(k)).unwrap_or(&Value::Null);
+            let (code, gate) = (brief(of("code"), LOG_VALUE), brief(of("gate"), LOG_GATE));
+            log::info!("gsx: {what}: ok, code {code}, gate {gate}");
+        }
+        Ok(r) => log::info!("gsx: {what}: {}", r.code.as_deref().unwrap_or("refused without a code")),
+        Err(e) => log::info!("gsx: {what}: no result ({e})"),
+    }
+}
+
+/// The result for the EFB, before an ok is judged.
+fn answer(id: &str, r: &Result<CommandResult, CommandError>) -> CmdResult {
+    let code = match r {
+        Ok(r) if r.ok => None,
+        Ok(r) => r.code.clone(),
+        Err(CommandError::Timeout) => Some(TIMEOUT.into()),
+        Err(CommandError::Stopped | CommandError::Closed | CommandError::Send(_)) => Some(NOT_READING.into()),
+    };
+    CmdResult {
+        id: id.to_string(),
+        ok: r.as_ref().is_ok_and(|r| r.ok),
+        code,
+    }
+}
+
+/// Asks GSX once for `gate` and waits for its result (3 s). GSX's own error
+/// code is passed on; no answer in time is `timeout`, a GSX that stopped or a
+/// socket that failed meanwhile `not_reading`.
+pub async fn select(client: &mut GsxClient, id: &str, gate: &str, t: &Try) -> CmdResult {
+    let r = client
+        .command("gate.select", json!({ "gate": t.value, "force": false }))
+        .await;
+    log_answer(&format!("gate.select {} {}", t.field, brief(&t.value, LOG_VALUE)), &r);
+    if let Ok(r) = r.as_ref().map_err(|_| ()) {
+        match judge(&r.raw, gate) {
+            _ if !r.ok => {}
+            Judged::Same => {}
+            Judged::Unknown => log::info!("gsx: the gate.select result names no gate ({})", fields(&r.raw)),
+            Judged::Other => {
+                log::info!("gsx: GSX took another gate than asked ({})", fields(&r.raw));
+                return refused(id.to_string(), WRONG_GATE);
+            }
+        }
+    }
+    answer(id, &r)
+}
+
+/// Lets GSX load the latest SimBrief plan; the result as in [`select`].
+pub async fn reload_simbrief(client: &mut GsxClient, id: &str) -> CmdResult {
+    let r = client
+        .command("command.run", json!({ "command": RELOAD_SIMBRIEF }))
+        .await;
+    log_answer(RELOAD_SIMBRIEF, &r);
+    answer(id, &r)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,53 +343,6 @@ fn fields(result: &Value) -> String {
     out.sort();
     out.truncate(40);
     out.join(" ")
-}
-
-async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
-    let ok = CmdResult {
-        id: id.to_string(),
-        ok: true,
-        code: None,
-    };
-    let Some((verb, args)) = gsx_call(cmd) else {
-        return ok;
-    };
-    match client.command(verb, args).await {
-        Ok(r) if r.ok => {
-            let Cmd::Gate(asked) = cmd else { return ok };
-            match judge(&r.raw, asked) {
-                Judged::Same => ok,
-                Judged::Unknown => {
-                    log::info!("gsx: the gate.select result names no gate ({})", fields(&r.raw));
-                    ok
-                }
-                Judged::Other => {
-                    log::info!("gsx: GSX took another gate than asked ({})", fields(&r.raw));
-                    refused(id.to_string(), WRONG_GATE)
-                }
-            }
-        }
-        Ok(r) => {
-            log::info!(
-                "gsx: {} refused by GSX ({})",
-                cmd.verb(),
-                r.code.as_deref().unwrap_or("-")
-            );
-            CmdResult {
-                ok: false,
-                code: r.code,
-                ..ok
-            }
-        }
-        Err(e) => {
-            log::info!("gsx: {} got no result ({e})", cmd.verb());
-            let code = match e {
-                CommandError::Timeout => TIMEOUT,
-                CommandError::Stopped | CommandError::Closed | CommandError::Send(_) => NOT_READING,
-            };
-            refused(id.to_string(), code)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -296,37 +400,166 @@ mod tests {
         assert_eq!(parse_cmd(&json!({"type":"cmd","id":"c","verb":"gsx.read"})), None);
     }
 
-    #[test]
-    fn only_a_gate_on_the_list_is_selected() {
-        let names = ["D 7".to_string(), "D 8".to_string()];
-        let gate = |g: &str| Cmd::Gate(g.into());
-        let ok = resolve_gate("c1", gate("D 8"), Some(&names), &names);
-        assert_eq!(ok, Ok(gate("D 8")));
-        let unknown = Err(refused("c1".into(), UNKNOWN_GATE));
-        for g in ["d 8", "D8", "D 8 ", "Gate 14"] {
-            assert_eq!(resolve_gate("c1", gate(g), Some(&names), &names), unknown, "{g}");
+    /// GSX's parkings, each `{uiGateName, uiName, bglName, number}`.
+    fn gates(list: Value) -> Vec<Parking> {
+        let v = json!({"type":"patch","path":"/handlerData","value":{"airport":{"parkings":list}}});
+        match super::super::msg::Msg::parse(&v) {
+            super::super::msg::Msg::Update(u) => u.handler.unwrap().unwrap().parkings,
+            other => panic!("{other:?}"),
         }
-        assert_eq!(resolve_gate("c1", gate("D 8"), None, &[]), unknown, "no list yet");
-        assert_eq!(resolve_gate("c1", Cmd::Simbrief, None, &[]), Ok(Cmd::Simbrief));
+    }
+
+    fn shown(all: &[Parking]) -> Vec<String> {
+        let names = all.iter().filter_map(|p| p.gate_name.as_deref());
+        names.map(|n| n.trim().to_string()).collect()
+    }
+
+    /// What GSX is asked by for `gate`, or why it is not asked.
+    fn asks(gate: &str, list: Value) -> Result<Vec<(&'static str, Value)>, &'static str> {
+        let all = gates(list);
+        let p = plan(gate, Some(&shown(&all)), &all)?;
+        Ok(p.tries.into_iter().map(|t| (t.field, t.value)).collect())
     }
 
     #[test]
-    fn a_padded_gsx_name_is_matched_trimmed_and_sent_as_gsx_has_it() {
-        let shown = ["D 7".to_string(), "D 8".to_string()];
-        let raw = [" D 7 ".to_string(), "D 8".to_string()];
-        let got = resolve_gate("c1", Cmd::Gate("D 7".into()), Some(&shown), &raw);
-        assert_eq!(got, Ok(Cmd::Gate(" D 7 ".into())));
-        let got = resolve_gate("c1", Cmd::Gate("D 8".into()), Some(&shown), &raw);
-        assert_eq!(got, Ok(Cmd::Gate("D 8".into())));
+    fn only_a_gate_on_the_list_is_selected() {
+        let list = json!([{"uiGateName":"D 7"},{"uiGateName":"D 8"}]);
+        assert_eq!(asks("D 8", list.clone()), Ok(vec![("uiGateName", json!("D 8"))]));
+        for g in ["d 8", "D8", "D 8 ", "Gate 14"] {
+            assert_eq!(asks(g, list.clone()), Err(UNKNOWN_GATE), "{g}");
+        }
+        assert_eq!(plan("D 8", None, &gates(list)), Err(UNKNOWN_GATE), "no list yet");
     }
 
     #[test]
     fn a_name_two_gates_have_is_ambiguous() {
-        let raw = [" Gate 1 ", "Gate 1 ", " Parking 1 "].map(String::from);
-        let shown = ["Gate 1", "Gate 1", "Parking 1"].map(String::from);
-        let ask = |g: &str| resolve_gate("c1", Cmd::Gate(g.into()), Some(&shown), &raw);
-        assert_eq!(ask("Gate 1"), Err(refused("c1".into(), "ambiguous")));
-        assert_eq!(ask("Parking 1"), Ok(Cmd::Gate(" Parking 1 ".into())));
+        let list = json!([{"uiGateName":" Gate 1 "},{"uiGateName":"Gate 1 "},{"uiGateName":" Parking 1 "}]);
+        assert_eq!(asks("Gate 1", list.clone()), Err("ambiguous"));
+        assert!(asks("Parking 1", list).is_ok());
+    }
+
+    #[test]
+    fn every_identifier_is_tried_as_gsx_has_it_and_trimmed() {
+        let all = json!([
+            {"uiGateName":" Gate 16 ","uiName":"Gates N/A | Gate 16 ","bglName":"Stand X","number":16},
+            {"uiGateName":" Gate 17 ","uiName":"Gates N/A | Gate 17 ","bglName":"Stand Y","number":17},
+        ]);
+        let want = vec![
+            ("uiGateName", json!(" Gate 16 ")),
+            ("uiGateName", json!("Gate 16")),
+            ("uiName", json!("Gates N/A | Gate 16 ")),
+            ("uiName", json!("Gates N/A | Gate 16")),
+            ("bglName", json!("Stand X")),
+            ("number", json!(16)),
+        ];
+        assert_eq!(asks("Gate 16", all), Ok(want));
+        // What is the same is asked once, what is absent not at all.
+        let same = json!([{"uiGateName":"Gate 16","uiName":"Gate 16","bglName":"Gate 16"}]);
+        assert_eq!(asks("Gate 16", same), Ok(vec![("uiGateName", json!("Gate 16"))]));
+        let eham = json!([{"uiGateName":" Gate 16 ","uiName":null}]);
+        assert_eq!(asks("Gate 16", eham).unwrap().len(), 2);
+        // GSX may take a number of 0 for none.
+        let zero = json!([{"uiGateName":"Gate 16","number":0}]);
+        assert_eq!(asks("Gate 16", zero).unwrap().len(), 1);
+    }
+
+    /// The fields GSX is asked by for "Gate 16" next to this other parking.
+    fn next_to(other: Value) -> Vec<&'static str> {
+        let own = json!({"uiGateName":"Gate 16","uiName":"North | Gate 16","bglName":"Stand X","number":16});
+        let mut got: Vec<_> = asks("Gate 16", json!([other, own])).unwrap_or_default();
+        got.dedup_by_key(|(f, _)| *f);
+        got.into_iter().map(|(f, _)| f).collect()
+    }
+
+    #[test]
+    fn what_another_parking_also_answers_to_is_never_asked() {
+        let all = ["uiGateName", "uiName", "bglName", "number"];
+        assert_eq!(
+            next_to(json!({"uiGateName":"Gate 17","uiName":"North | Gate 17","number":17})),
+            all
+        );
+        let without = |f: &str| all.iter().copied().filter(|a| *a != f).collect::<Vec<_>>();
+        for (other, f) in [
+            // Not unique in its own field.
+            (json!({"uiName":"North | Gate 16","number":1}), "uiName"),
+            (json!({"uiName":" north | gate 16 ","number":1}), "uiName"),
+            (json!({"bglName":"Stand X ","number":1}), "bglName"),
+            (json!({"number":16}), "number"),
+            // Another field of another parking.
+            (json!({"bglName":"Gate 16","number":1}), "uiGateName"),
+            (json!({"bglName":"Gate","number":16}), "uiGateName"),
+            (json!({"bglName":"Gate 1","number":6}), "uiGateName"),
+            (json!({"bglName":"North | Gate 16","number":1}), "uiName"),
+            (json!({"uiGateName":"Stand X","number":1}), "bglName"),
+            // GSX also matches the end of a gate name.
+            (json!({"uiGateName":"North Stand X","number":1}), "bglName"),
+            // A parking that does not say its number may have this one.
+            (json!({"uiGateName":"Ramp 16"}), "number"),
+            (json!({"uiName":"16 West"}), "number"),
+        ] {
+            let mut want = without(f);
+            if other == json!({"bglName":"Gate","number":16}) {
+                want.retain(|w| *w != "number");
+            }
+            assert_eq!(next_to(other.clone()), want, "{other}");
+        }
+        assert_eq!(
+            next_to(json!({"uiGateName":"Cargo Gate 16","number":1})),
+            all,
+            "GSX has the exact name"
+        );
+        assert_eq!(next_to(json!({"uiGateName":"Ramp 161"})), all, "another number");
+    }
+
+    #[test]
+    fn a_name_only_another_field_shares_leaves_nothing_to_ask_by() {
+        let list = json!([{"uiGateName":" Gate 16 "},{"uiName":"Gate 16"}]);
+        assert_eq!(asks("Gate 16", list), Err(AMBIGUOUS));
+    }
+
+    #[test]
+    fn a_wildcard_is_never_sent() {
+        for name in ["Gate *", "Gate 1?", "*"] {
+            assert_eq!(asks(name, json!([{"uiGateName":name}])), Err(AMBIGUOUS), "{name}");
+        }
+        let list = json!([{"uiGateName":"Gate ?","uiName":"North | Gate 9"}]);
+        assert_eq!(asks("Gate ?", list), Ok(vec![("uiName", json!("North | Gate 9"))]));
+    }
+
+    #[test]
+    fn the_plan_says_why_a_field_is_not_used() {
+        let all = gates(json!([
+            {"uiGateName":"Gate 16","number":16},
+            {"uiGateName":"Gate 17","uiName":"x","bglName":"y","number":16},
+        ]));
+        let p = plan("Gate 16", Some(&shown(&all)), &all).unwrap();
+        assert_eq!(
+            p.unused,
+            [("uiName", "absent"), ("bglName", "absent"), ("number", "not unique")]
+        );
+    }
+
+    #[test]
+    fn every_recorded_gate_is_asked_for_by_values_no_other_parking_has() {
+        let all = gates(fixtures::board().handler_data()["value"]["airport"]["parkings"].take());
+        let shown = shown(&all);
+        let mut asked = 0;
+        for (i, p) in all.iter().enumerate() {
+            let Ok(plan) = plan(&shown[i], Some(&shown), &all) else {
+                continue;
+            };
+            asked += 1;
+            for t in plan.tries {
+                let v = t.value.as_str().unwrap().trim().to_string();
+                let has = |q: &&Parking| {
+                    [&q.gate_name, &q.name]
+                        .iter()
+                        .any(|n| n.as_deref().is_some_and(|n| n.trim() == v))
+                };
+                assert_eq!(all.iter().filter(has).collect::<Vec<_>>(), [p], "{t:?}");
+            }
+        }
+        assert!(asked > 250, "{asked}");
     }
 
     /// A GSX that answers each command with the next of `answers` (then the
@@ -370,10 +603,18 @@ mod tests {
         json!({"type":"result","ok":true})
     }
 
-    async fn run(answers: Vec<Value>, cmd: Cmd) -> (CmdResult, Arc<Mutex<Vec<Value>>>) {
+    fn by_name(v: &str) -> Try {
+        Try {
+            field: "uiGateName",
+            value: json!(v),
+        }
+    }
+
+    /// Asks this GSX for Gate H1 by its padded name.
+    async fn run(answers: Vec<Value>) -> (CmdResult, Arc<Mutex<Vec<Value>>>) {
         let (port, got) = gsx(answers).await;
         let mut c = client(port).await;
-        (execute(&mut c, "c1".into(), cmd).await, got)
+        (select(&mut c, "c1", "Gate H1", &by_name(" Gate H1 ")).await, got)
     }
 
     fn done() -> CmdResult {
@@ -387,7 +628,7 @@ mod tests {
     #[tokio::test]
     async fn a_gate_selects_that_gate_as_gsx_has_it() {
         fixtures::limit(async {
-            let (r, got) = run(vec![ok()], Cmd::Gate(" Gate H1 ".into())).await;
+            let (r, got) = run(vec![ok()]).await;
             assert_eq!(r, done());
             assert_eq!(got.lock().unwrap()[0]["verb"], "gate.select");
             // Exactly these: never a revokeServices.
@@ -397,20 +638,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gate_not_found_is_asked_for_once_more_trimmed() {
+    async fn a_number_goes_out_as_a_number() {
         fixtures::limit(async {
-            let (r, got) = run(vec![no("not_found"), ok()], Cmd::Gate(" Gate H1 ".into())).await;
+            let (port, got) = gsx(vec![ok()]).await;
+            let t = Try {
+                field: "number",
+                value: json!(16),
+            };
+            let r = select(&mut client(port).await, "c1", "Gate 16", &t).await;
             assert_eq!(r, done());
-            let want = [" Gate H1 ", "Gate H1"].map(|g| json!({"gate":g,"force":false}));
-            assert_eq!(args(&got), want);
-            let (r, got) = run(vec![no("not_found")], Cmd::Gate(" Gate H1 ".into())).await;
-            assert_eq!(r, refused("c1".into(), "not_found"));
-            assert_eq!(args(&got).len(), 2, "once more, not for ever");
-            let (r, got) = run(vec![no("not_found"), no("ambiguous")], Cmd::Gate(" Gate 16 ".into())).await;
-            assert_eq!(r, refused("c1".into(), "ambiguous"));
-            assert_eq!(args(&got).len(), 2);
-            let (_, got) = run(vec![no("not_found")], Cmd::Gate("Gate H1".into())).await;
-            assert_eq!(args(&got).len(), 1, "trimmed already");
+            assert_eq!(args(&got), [json!({"gate":16,"force":false})]);
         })
         .await;
     }
@@ -503,27 +740,32 @@ mod tests {
     async fn a_gate_that_is_not_the_one_asked_for_is_wrong_gate() {
         fixtures::limit(async {
             let h = |n: u8| took(json!({"uiName":format!("H-Pier | Gate H{n} "),"gate":format!("H{n}")}));
-            let ask = || Cmd::Gate(" Gate H1 ".into());
-            let (r, _) = run(vec![h(1)], ask()).await;
+            let (r, _) = run(vec![h(1)]).await;
             assert_eq!(r, done());
-            let (r, got) = run(vec![h(2)], ask()).await;
+            let (r, got) = run(vec![h(2)]).await;
             assert_eq!(r, refused("c1".into(), "wrong_gate"));
             assert_eq!(args(&got).len(), 1, "and it is not asked for again");
-            let (r, _) = run(vec![ok()], ask()).await;
+            let (r, _) = run(vec![ok()]).await;
             assert_eq!(r, done(), "without a name there is nothing to judge");
-            let (r, _) = run(vec![took(json!({"uiName":"H-Pier   Gate H1 "}))], ask()).await;
+            let (r, _) = run(vec![took(json!({"uiName":"H-Pier   Gate H1 "}))]).await;
             assert_eq!(r, done(), "the three-space form names the same gate");
-            // The trimmed retry is judged the same way.
-            let (r, got) = run(vec![no("not_found"), h(1)], ask()).await;
-            assert_eq!((r, args(&got).len()), (done(), 2));
-            let (r, got) = run(vec![no("not_found"), h(2)], ask()).await;
-            assert_eq!((r, args(&got).len()), (refused("c1".into(), "wrong_gate"), 2));
+            let (r, _) = run(vec![no("not_found")]).await;
+            assert_eq!(r, refused("c1".into(), "not_found"));
+            // Whatever it was asked by, it is compared with the gate's name.
+            for (n, want) in [(1, done()), (2, refused("c1".into(), "wrong_gate"))] {
+                for value in [json!("H-Pier | Gate H1"), json!("Stand X"), json!(1)] {
+                    let (port, _got) = gsx(vec![h(n)]).await;
+                    let t = Try { field: "x", value };
+                    let r = select(&mut client(port).await, "c1", "Gate H1", &t).await;
+                    assert_eq!(r, want, "{t:?}");
+                }
+            }
         })
         .await;
     }
 
     #[tokio::test]
-    async fn the_other_gate_codes_are_passed_on_without_a_retry() {
+    async fn the_other_gate_codes_are_passed_on() {
         fixtures::limit(async {
             for code in [
                 "ambiguous",
@@ -535,7 +777,7 @@ mod tests {
                 "bad_args",
                 "gsx_not_running",
             ] {
-                let (r, got) = run(vec![no(code)], Cmd::Gate(" Gate H1 ".into())).await;
+                let (r, got) = run(vec![no(code)]).await;
                 assert_eq!(r, refused("c1".into(), code));
                 assert_eq!(args(&got).len(), 1, "{code}");
             }
@@ -546,13 +788,13 @@ mod tests {
     #[tokio::test]
     async fn simbrief_runs_reload_simbrief() {
         fixtures::limit(async {
-            let (r, got) = run(vec![ok()], Cmd::Simbrief).await;
-            assert_eq!(r, done());
-            assert_eq!(got.lock().unwrap()[0]["verb"], "command.run");
-            assert_eq!(args(&got), [json!({"command":"RELOAD_SIMBRIEF"})]);
-            let (r, got) = run(vec![no("not_found")], Cmd::Simbrief).await;
-            assert_eq!(r, refused("c1".into(), "not_found"));
-            assert_eq!(args(&got).len(), 1);
+            for (answer, want) in [(ok(), done()), (no("not_found"), refused("c1".into(), "not_found"))] {
+                let (port, got) = gsx(vec![answer]).await;
+                let r = reload_simbrief(&mut client(port).await, "c1").await;
+                assert_eq!(r, want);
+                assert_eq!(got.lock().unwrap()[0]["verb"], "command.run");
+                assert_eq!(args(&got), [json!({"command":"RELOAD_SIMBRIEF"})]);
+            }
         })
         .await;
     }
@@ -563,19 +805,8 @@ mod tests {
             let (port, _got) = gsx(vec![]).await;
             let mut c = client(port).await;
             c.set_result_timeout(Duration::from_millis(100));
-            let r = execute(&mut c, "c4".into(), Cmd::Simbrief).await;
+            let r = reload_simbrief(&mut c, "c4").await;
             assert_eq!(r, refused("c4".into(), TIMEOUT));
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn read_sends_nothing_to_gsx() {
-        fixtures::limit(async {
-            let (r, got) = run(vec![ok()], Cmd::Read(true)).await;
-            assert!(r.ok);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(got.lock().unwrap().is_empty());
         })
         .await;
     }

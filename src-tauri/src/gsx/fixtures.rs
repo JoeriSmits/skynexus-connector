@@ -141,6 +141,41 @@ pub fn garbage() -> Vec<Value> {
     ]
 }
 
+thread_local! {
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) && r.target().contains("::gsx") {
+            let _ = LOGGED.try_with(|l| l.borrow_mut().push(r.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// From here on [`logged`] has what this thread's GSX code logs.
+pub fn capture_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = log::set_logger(&Capture);
+        log::set_max_level(log::LevelFilter::Info);
+    });
+    LOGGED.with(|l| l.borrow_mut().clear());
+}
+
+/// The log lines since [`capture_log`], as they are in the file.
+pub fn logged() -> Vec<String> {
+    LOGGED.with(|l| l.borrow().clone())
+}
+
 /// A test that hangs fails.
 pub async fn limit<T>(test: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), test)

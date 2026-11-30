@@ -47,6 +47,7 @@
 //!   `ambiguous`; nothing runs while GSX is not read or not running.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -58,7 +59,9 @@ use tokio::time::{sleep_until, Instant};
 
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
 use super::client::GsxClient;
-use super::commands::{execute, parse_cmd, refused, resolve_gate, Cmd, BUSY, NOT_READING};
+use super::commands::{
+    parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, BUSY, NOT_FOUND, NOT_READING,
+};
 use super::detect::{classify, GsxCode, Hello};
 use super::latch::Latch;
 use super::msg::Msg;
@@ -78,6 +81,13 @@ const READER_QUEUE: usize = 4;
 /// A gate or SimBrief command that waited longer than this since the relay
 /// delivered it is dropped, not run late.
 const MAX_CMD_AGE: Duration = Duration::from_secs(10);
+
+/// How long after its first try a gate may be asked for another way. With the
+/// last try's own timeouts (3 s to send, 3 s to answer) a gate takes 12 s at
+/// most, 22 s with the wait before it; SkyNexus waits 30 s.
+const TRY_AGAIN_FOR: Duration = Duration::from_secs(6);
+/// Messages read between two tries of a gate, at most.
+const HEAR_MAX: usize = 1_000;
 
 /// While GSX runs but has not sent everything, a snapshot is asked for again
 /// this often, at most [`MAX_POLLS`] times.
@@ -419,8 +429,6 @@ impl Session {
     }
 
     /// The command to run on GSX; None when it was refused (`last` says so).
-    /// Only a gate on GSX's own list for its airport is selected, by the
-    /// name as GSX has it.
     fn accept(&mut self, id: String, cmd: Cmd, at: Instant) -> Option<(String, Cmd)> {
         let verb = cmd.verb();
         if at.elapsed() > MAX_CMD_AGE {
@@ -432,15 +440,14 @@ impl Session {
             self.last = Some(refused(id, NOT_READING));
             return None;
         }
-        let gates = parkings(&self.state).map(|p| p.names);
-        let names: Vec<String> = self.state.parkings().iter().filter_map(|p| p.gate_name.clone()).collect();
-        match resolve_gate(&id, cmd, gates.as_deref(), &names) {
-            Ok(cmd) => Some((id, cmd)),
-            Err(r) => {
-                self.last = Some(r);
-                None
-            }
-        }
+        Some((id, cmd))
+    }
+
+    /// How GSX is asked for `gate` now. Only a gate on GSX's own list for its
+    /// airport is.
+    fn plan(&self, gate: &str) -> Result<Plan, &'static str> {
+        let shown = parkings(&self.state).map(|p| p.names);
+        plan(gate, shown.as_deref(), self.state.parkings())
     }
 }
 
@@ -492,23 +499,8 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
                 Some(ToReader::Show(r)) => s.last = Some(r),
                 Some(ToReader::Run(id, cmd, at)) => {
                     if let Some((id, cmd)) = s.accept(id, cmd, at) {
-                        let done = {
-                            let run = execute(&mut client, id, cmd);
-                            tokio::pin!(run);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    r = &mut run => break r,
-                                    c = cmds.recv() => {
-                                        match c {
-                                            None => break 'session,
-                                            Some(ToReader::Run(id, ..)) => s.last = Some(refused(id, BUSY)),
-                                            Some(ToReader::Show(r)) => s.last = Some(r),
-                                        }
-                                        s.publish();
-                                    }
-                                }
-                            }
+                        let Some(done) = run_cmd(&mut client, &mut s, &mut cmds, &id, cmd).await else {
+                            break 'session;
                         };
                         s.last = Some(done);
                         // Before anything is published or run: GSX may have stopped.
@@ -527,6 +519,116 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
     }
     lock(&s.cfg.latch).pause();
     publish(&s.cfg.out, None);
+}
+
+/// Waits for `run`; a command that comes meanwhile is `busy`. None when the
+/// runner let go of this session.
+async fn wait(
+    run: impl Future<Output = CmdResult>,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+) -> Option<CmdResult> {
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut run => return Some(r),
+            c = cmds.recv() => {
+                match c? {
+                    ToReader::Run(id, ..) => s.last = Some(refused(id, BUSY)),
+                    ToReader::Show(r) => s.last = Some(r),
+                }
+                s.publish();
+            }
+        }
+    }
+}
+
+/// Runs one command on GSX. None when the session is over.
+async fn run_cmd(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+    id: &str,
+    cmd: Cmd,
+) -> Option<CmdResult> {
+    match cmd {
+        Cmd::Gate(gate) => ask_gate(client, s, cmds, id, &gate).await,
+        Cmd::Simbrief => wait(reload_simbrief(client, id), s, cmds).await,
+        // The runner handled it; GSX never sees it.
+        Cmd::Read(_) => Some(CmdResult {
+            id: id.to_string(),
+            ok: true,
+            code: None,
+        }),
+    }
+}
+
+/// Asks GSX for `gate` by one identifier after the other, the next only when
+/// GSX did not find the one before. What GSX said meanwhile goes first: no
+/// try on a GSX that stopped or is at another airport, and none by a value
+/// that is not unique any more.
+async fn ask_gate(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+    id: &str,
+    gate: &str,
+) -> Option<CmdResult> {
+    let (started, airport) = (Instant::now(), s.state.airport().map(str::to_string));
+    let mut tried: Vec<Try> = vec![];
+    let mut last: Option<CmdResult> = None;
+    loop {
+        let next = match s.plan(gate) {
+            Ok(p) => {
+                if last.is_none() {
+                    log::info!(
+                        "gsx: gsx.gate: {} parkings{}",
+                        s.state.parkings().len(),
+                        p.unused_text()
+                    );
+                }
+                p.tries.into_iter().find(|t| !tried.contains(t))
+            }
+            Err(code) if last.is_none() => {
+                log::info!("gsx: gsx.gate: GSX not asked ({code})");
+                return Some(refused(id.to_string(), code));
+            }
+            Err(_) => None,
+        };
+        let Some(t) = next else { return last };
+        let r = wait(select(client, id, gate, &t), s, cmds).await?;
+        tried.push(t);
+        if r.code.as_deref() != Some(NOT_FOUND) {
+            return Some(r);
+        }
+        hear(client, s).await?;
+        if !s.runs() {
+            return Some(refused(id.to_string(), NOT_READING));
+        }
+        if s.state.airport() != airport.as_deref() {
+            log::info!("gsx: gsx.gate: not tried again, GSX is at another airport");
+            return Some(r);
+        }
+        if started.elapsed() >= TRY_AGAIN_FOR {
+            log::info!("gsx: gsx.gate: not tried again, GSX answers too slowly");
+            return Some(r);
+        }
+        last = Some(r);
+    }
+}
+
+/// Handles what GSX has said until now. None when the session is over.
+async fn hear(client: &mut GsxClient, s: &mut Session) -> Option<()> {
+    for _ in 0..HEAR_MAX {
+        let Some(msg) = client.ready().await.ok()? else { break };
+        let what = s.on_msg(msg);
+        if let Err(e) = ask(client, what).await {
+            log::info!("gsx: the socket is done ({e})");
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Hands the `gsx.read` result to the read loop; kept until there is one.

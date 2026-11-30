@@ -618,7 +618,11 @@ mod tests {
         put(&mut st, &fixtures::board().handler_data());
         assert_eq!(st.parkings().len(), 284);
         let p = parkings(&st).unwrap();
-        let want: Vec<&str> = st.parkings().iter().map(|p| p.gate_name.as_deref().unwrap().trim()).collect();
+        let want: Vec<&str> = st
+            .parkings()
+            .iter()
+            .map(|p| p.gate_name.as_deref().unwrap().trim())
+            .collect();
         assert_eq!(p.names, want, "in GSX's order");
         let times = |n: &str| p.names.iter().filter(|x| *x == n).count();
         assert_eq!((times("Gate H1"), times("Gate 16")), (1, 2));

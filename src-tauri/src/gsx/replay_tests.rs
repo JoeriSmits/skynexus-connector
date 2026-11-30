@@ -61,6 +61,8 @@ struct Brain {
     answers: VecDeque<Value>,
     /// Sent right before the next answer to a command.
     before_answer: Option<Value>,
+    /// Sent with the next answer to a command, right after it.
+    after_answer: Option<Value>,
     /// Everything it got.
     got: Vec<Value>,
 }
@@ -118,9 +120,11 @@ async fn serve(
                         r["id"] = id;
                     }
                     let first = brain.lock().unwrap().before_answer.take_if(|_| v["verb"] != "state.get");
-                    for r in first.into_iter().chain(replies) {
-                        if ws.send(Message::text(r.to_string())).await.is_err() { return }
+                    let last = brain.lock().unwrap().after_answer.take_if(|_| v["verb"] != "state.get");
+                    for r in first.into_iter().chain(replies).chain(last) {
+                        if ws.feed(Message::text(r.to_string())).await.is_err() { return }
                     }
+                    if ws.flush().await.is_err() { return }
                 }
                 Some(Ok(_)) => {}
                 _ => return,
@@ -1118,14 +1122,227 @@ async fn a_gate_goes_to_gsx_as_gsx_has_it_and_its_answer_comes_back() {
     let sent = r.commands();
     let gates: Vec<&Value> = sent[9..].iter().map(|c| &c["args"]["gate"]).collect();
     assert_eq!(gates, ["\u{20}Gate H2 ", "Gate H2"], "once more, trimmed");
-    r.brain.lock().unwrap().answers = VecDeque::from([no("not_found"), no("not_found")]);
-    r.cmd("t2", "gsx.gate", json!({"gate":"Gate H2"})).await;
-    r.last_is("t2", false, Some("not_found")).await;
-    assert_eq!(r.commands().len(), 13);
     // Two gates have this name: GSX is not asked.
     r.cmd("t3", "gsx.gate", json!({"gate":"Gate 16"})).await;
     r.last_is("t3", false, Some("ambiguous")).await;
-    assert_eq!(r.commands().len(), 13);
+    assert_eq!(r.commands().len(), 11);
+}
+
+fn not_found() -> Value {
+    json!({"v":1,"type":"result","ok":false,"error":{"code":"not_found","message":"m"}})
+}
+
+/// GSX's ok with the gate it took.
+fn took(gate: Value) -> Value {
+    json!({"v":1,"type":"result","ok":true,
+        "payload":{"code":"ok","status":"prepared","gate":gate,"warnings":[]}})
+}
+
+/// handlerData at H1 in which H2 has every identifier, H3 the same `bglName`
+/// and the number is as given.
+fn full_parkings(number: Value) -> Value {
+    let mut hd = fixtures::board().handler_data();
+    for p in hd["value"]["airport"]["parkings"].as_array_mut().unwrap() {
+        match p["uiGateName"].as_str().unwrap().trim() {
+            "Gate H2" => (p["bglName"], p["number"]) = (json!("Stand X"), number.clone()),
+            _ => p["number"] = json!(901),
+        }
+    }
+    hd
+}
+
+const ALL_TRIES: [&str; 6] = [
+    "uiGateName \" Gate H2 \"",
+    "uiGateName \"Gate H2\"",
+    "uiName \"H-Pier | Gate H2 \"",
+    "uiName \"H-Pier | Gate H2\"",
+    "bglName \"Stand X\"",
+    "number 902",
+];
+
+/// A rig at H1 with [`full_parkings`] and these answers, asked for H2.
+async fn asked(answers: Vec<Value>) -> Rig {
+    let mut r = boarded(60_000).await;
+    r.send(&full_parkings(json!(902))).await;
+    r.brain.lock().unwrap().answers = VecDeque::from(answers);
+    fixtures::capture_log();
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r
+}
+
+impl Rig {
+    fn gates(&self) -> Vec<Value> {
+        self.commands().iter().map(|c| c["args"]["gate"].clone()).collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_is_asked_for_by_every_identifier_until_gsx_finds_it() {
+    let values = [
+        json!(" Gate H2 "),
+        json!("Gate H2"),
+        json!("H-Pier | Gate H2 "),
+        json!("H-Pier | Gate H2"),
+        json!("Stand X"),
+        json!(902),
+    ];
+    let h2 = json!({"uiName":"H-Pier | Gate H2 ","gate":"H2","number":902,"bglName":"Stand X"});
+    for n in 0..=6 {
+        let mut answers = vec![not_found(); n];
+        answers.push(took(h2.clone()));
+        let mut r = asked(answers).await;
+        let code = (n == 6).then_some("not_found");
+        r.last_is("c1", n < 6, code).await;
+        assert_eq!(r.gates(), values[..(n + 1).min(6)]);
+        for c in r.commands() {
+            assert_eq!(c["verb"], "gate.select");
+            assert_eq!(c["args"]["force"], false);
+            assert_eq!(c["args"].as_object().unwrap().len(), 2, "never a revokeServices");
+        }
+        // The log says what was tried and what GSX said to each.
+        let log = fixtures::logged();
+        let of: Vec<&String> = log.iter().filter(|l| l.starts_with("gsx: gate.select ")).collect();
+        for (i, l) in of.iter().enumerate() {
+            let want = if i < n { "not_found" } else { "ok, code \"ok\", gate {" };
+            assert!(
+                l.starts_with(&format!("gsx: gate.select {}: {want}", ALL_TRIES[i])),
+                "{l}"
+            );
+        }
+        assert_eq!(of.len(), r.gates().len(), "{log:#?}");
+        if n < 6 {
+            assert!(
+                of[n].contains("H-Pier | Gate H2 ") && of[n].contains("902"),
+                "{}",
+                of[n]
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_other_answer_ends_the_tries() {
+    for code in [
+        "ambiguous",
+        "services_active",
+        "no_airport",
+        "assigned_to_other",
+        "already_selected",
+    ] {
+        let no = json!({"v":1,"type":"result","ok":false,"error":{"code":code}});
+        let mut r = asked(vec![not_found(), not_found(), no]).await;
+        r.last_is("c1", false, Some(code)).await;
+        assert_eq!(r.gates().len(), 3, "{code}");
+        let log = fixtures::logged();
+        let want = format!("gsx: gate.select {}: {code}", ALL_TRIES[2]);
+        assert!(log.contains(&want), "{log:#?}");
+    }
+    // An ok to another gate, whatever it was asked by.
+    for n in 0..6 {
+        let mut answers = vec![not_found(); n];
+        answers.push(took(json!({"uiName":"H-Pier | Gate H3 ","gate":"H3"})));
+        let mut r = asked(answers).await;
+        r.last_is("c1", false, Some("wrong_gate")).await;
+        assert_eq!(r.gates().len(), n + 1);
+        let log = fixtures::logged();
+        assert!(
+            log.iter().any(|l| l.contains("ok, code") && l.contains("Gate H3")),
+            "{log:#?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_says_which_identifiers_there_were_and_why_gsx_was_not_asked() {
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c1", true, None).await;
+    let want = "gsx: gsx.gate: 284 parkings; bglName absent; number absent".to_string();
+    assert_eq!(fixtures::logged()[0], want);
+    for (gate, code) in [("Gate 16", "ambiguous"), ("Gate XX", "unknown_gate")] {
+        r.cmd("c2", "gsx.gate", json!({ "gate": gate })).await;
+        r.last_is("c2", false, Some(code)).await;
+        let want = format!("gsx: gsx.gate: GSX not asked ({code})");
+        assert_eq!(fixtures::logged().last(), Some(&want));
+    }
+    assert_eq!(r.commands().len(), 1);
+    // Reading is switched without a word to GSX.
+    r.cmd("c3", "gsx.read", json!({"on":true})).await;
+    r.last_is("c3", true, None).await;
+    assert_eq!(r.commands().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn between_two_tries_gsx_is_heard_first() {
+    // It stops, right after it did not find the gate.
+    for stop in [engine(false), hello(false)] {
+        let mut r = asked(vec![Value::Null]).await;
+        r.until("the first try", |r| r.gates().len() == 1).await;
+        r.pass(4).await;
+        {
+            let mut b = r.brain.lock().unwrap();
+            b.answers = VecDeque::from([not_found()]);
+            b.after_answer = Some(stop);
+        }
+        r.cmd("c2", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.until("no block", |r| r.feed().is_none()).await;
+        r.settle().await;
+        r.send(&engine(true)).await;
+        r.send(&fixtures::board().handler_data()).await;
+        r.last_is("c2", false, Some("not_reading")).await;
+        assert_eq!(r.gates().len(), 2, "not tried again");
+    }
+    // It is at another airport, with a gate of that name.
+    let mut elsewhere = full_parkings(json!(902));
+    elsewhere["value"]["airport"]["icao"] = json!("EDDF");
+    let mut r = asked(vec![not_found()]).await;
+    r.brain.lock().unwrap().before_answer = Some(elsewhere);
+    r.last_is("c1", false, Some("not_found")).await;
+    assert_eq!(r.gates().len(), 1);
+    // An identifier is not unique any more: it is skipped.
+    let twice = full_parkings(json!(901));
+    let mut r = asked(vec![not_found(); 6]).await;
+    r.brain.lock().unwrap().before_answer = Some(twice);
+    r.last_is("c1", false, Some("not_found")).await;
+    assert_eq!(r.gates().len(), 5);
+    assert!(!r.gates().contains(&json!(901)) && !r.gates().contains(&json!(902)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_gsx_gets_no_new_try_after_six_seconds() {
+    let mut r = asked(vec![Value::Null; 6]).await;
+    let t0 = r.now();
+    for n in 1..=3 {
+        r.until("a try", |r| r.gates().len() == n).await;
+        advance(Duration::from_millis(2_900)).await;
+        let mut no = not_found();
+        no["id"] = r.commands().last().unwrap()["id"].clone();
+        r.send(&no).await;
+        // Meanwhile another command is told so at once.
+        if n < 3 {
+            let id = format!("b{n}");
+            r.cmd(&id, "gsx.simbrief", json!({})).await;
+            r.last_is(&id, false, Some("busy")).await;
+        }
+    }
+    r.last_is("c1", false, Some("not_found")).await;
+    assert_eq!(r.gates().len(), 3);
+    assert!(r.now() - t0 < 12_000, "{}", r.now() - t0);
+    let log = fixtures::logged();
+    assert!(log.iter().any(|l| l.contains("GSX answers too slowly")), "{log:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_answer_ends_the_tries() {
+    let mut r = asked(vec![not_found(), Value::Null]).await;
+    r.until("the second try", |r| r.gates().len() == 2).await;
+    r.pass(4).await;
+    r.last_is("c1", false, Some("timeout")).await;
+    assert_eq!(r.gates().len(), 2);
+    let want = format!("gsx: gate.select {}: no result (timeout)", ALL_TRIES[1]);
+    let log = fixtures::logged();
+    assert!(log.contains(&want), "{log:#?}");
 }
 
 #[tokio::test(start_paused = true)]

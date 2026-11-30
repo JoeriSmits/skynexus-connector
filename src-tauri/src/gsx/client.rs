@@ -161,6 +161,16 @@ impl GsxClient {
         self.backlog.pop_front()
     }
 
+    /// The next message that is already here: `Ok(None)` when there is none,
+    /// `Err` when the connection closed.
+    pub async fn ready(&mut self) -> Result<Option<Msg>, ()> {
+        tokio::select! {
+            biased;
+            m = self.next() => m.map(Some).ok_or(()),
+            _ = std::future::ready(()) => Ok(None),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_result_timeout(&mut self, d: Duration) {
         self.result_timeout = d;

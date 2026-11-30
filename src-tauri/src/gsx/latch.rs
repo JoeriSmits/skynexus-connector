@@ -110,11 +110,9 @@ impl Latch {
                     self.pax_full = s.pax.map(|p| p.full()).or(self.pax_full);
                     self.cargo_full = s.cargo.map(|c| c.full).or(self.cargo_full);
                 }
-                if matches!(s.state, 4 | 5) {
-                    self.done.remove(id);
-                }
             }
-            if matches!(id, REFUELING | CATERING) && s.state == 5 {
+            // Not on requested: GSX flickers between that and available.
+            if matches!(id, BOARDING | REFUELING | CATERING) && s.state == 5 {
                 self.done.remove(id);
             }
             let completed = s.state == 6 && before != 6;
@@ -257,10 +255,13 @@ mod tests {
 
     #[test]
     fn boarding_again_clears_boarding_only() {
-        for state in [4, 5] {
-            let mut t = T::full();
-            assert_eq!(t.boarding(state, 0, 0), ["Catering", "Refueling"]);
+        let mut t = T::full();
+        for _ in 0..30 {
+            assert_eq!(t.boarding(4, 0, 0).len(), 3, "a flicker loses nothing");
+            assert_eq!(t.at("Boarding", 1).len(), 3);
         }
+        t.boarding(4, 0, 0);
+        assert_eq!(t.boarding(5, 0, 0), ["Catering", "Refueling"]);
     }
 
     #[test]

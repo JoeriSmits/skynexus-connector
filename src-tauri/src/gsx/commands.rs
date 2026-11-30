@@ -14,6 +14,8 @@
 //! GSX's own codes are passed on: `not_found`, `ambiguous`,
 //! `already_parked`, `already_selected`, `services_active`,
 //! `assigned_to_other`, `no_airport`, `bad_args`, `gsx_not_running`.
+//! An ok whose result names another gate than the one asked for is
+//! `wrong_gate`; the log then has the result's field names.
 //! `RELOAD_SIMBRIEF` follows Any2GSX's client (`CommandRun`). Anything else, `gsx.service` and `gsx.push`
 //! included, is ignored: SkyNexus does not call services or push back.
 
@@ -32,6 +34,8 @@ pub const TIMEOUT: &str = "timeout";
 /// The gate is not one of GSX's parkings for its airport; GSX was not asked.
 pub const UNKNOWN_GATE: &str = "unknown_gate";
 
+/// GSX said ok, but to another gate than the one asked for.
+pub const WRONG_GATE: &str = "wrong_gate";
 /// GSX's code for a gate it does not know by that name.
 const NOT_FOUND: &str = "not_found";
 
@@ -135,6 +139,54 @@ pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    Same,
+    Other,
+    /// The result names no gate.
+    Unknown,
+}
+
+/// Whether the gate GSX's result names is the one asked for. GSX matches
+/// what it gets as its own gate search does, so it may take another gate.
+/// `uiName` may carry the area before the name ("Pier | Gate"). The short
+/// `gate` ("H1" of "Gate H1") only counts when there is no fuller name.
+fn judge(result: &Value, asked: &str) -> Judged {
+    let asked = asked.trim();
+    let payload = result.get("payload");
+    let name = |k: &str| {
+        let inner = payload.and_then(|p| p.get("gate")).and_then(|g| g.get(k));
+        let v = inner.or(payload.and_then(|p| p.get(k)));
+        v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    };
+    let (ui_gate, ui, short) = (name("uiGateName"), name("uiName"), name("gate"));
+    let tail = |n: &str, t: &str, sep: &str| n.strip_suffix(t).is_some_and(|rest| rest.ends_with(sep));
+    let full = [ui_gate, ui, short].contains(&Some(asked)) || ui.is_some_and(|n| tail(n, asked, " | "));
+    let by_short = ui_gate.is_none() && ui.is_none() && short.is_some_and(|n| tail(asked, n, " "));
+    match (ui_gate, ui, short) {
+        (None, None, None) => Judged::Unknown,
+        _ if full || by_short => Judged::Same,
+        _ => Judged::Other,
+    }
+}
+
+/// The field names of a result, for the log: no values.
+fn fields(result: &Value) -> String {
+    fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
+        let Some(m) = v.as_object() else { return };
+        for (k, v) in m {
+            let name = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+            walk(v, &name, out);
+            out.push(name);
+        }
+    }
+    let mut out = vec![];
+    walk(result, "", &mut out);
+    out.sort();
+    out.truncate(40);
+    out.join(" ")
+}
+
 async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
     let ok = CmdResult {
         id: id.to_string(),
@@ -145,7 +197,20 @@ async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
         return ok;
     };
     match client.command(verb, args).await {
-        Ok(r) if r.ok => ok,
+        Ok(r) if r.ok => {
+            let Cmd::Gate(asked) = cmd else { return ok };
+            match judge(&r.raw, asked) {
+                Judged::Same => ok,
+                Judged::Unknown => {
+                    log::info!("gsx: the gate.select result names no gate ({})", fields(&r.raw));
+                    ok
+                }
+                Judged::Other => {
+                    log::info!("gsx: GSX took another gate than asked ({})", fields(&r.raw));
+                    refused(id.to_string(), WRONG_GATE)
+                }
+            }
+        }
         Ok(r) => {
             log::info!(
                 "gsx: {} refused by GSX ({})",
@@ -330,6 +395,109 @@ mod tests {
             assert_eq!(args(&got).len(), 2);
             let (_, got) = run(vec![no("not_found")], Cmd::Gate("Gate H1".into())).await;
             assert_eq!(args(&got).len(), 1, "trimmed already");
+        })
+        .await;
+    }
+
+    /// GSX's ok with the gate it took, as its result carries it.
+    fn took(gate: Value) -> Value {
+        json!({"v":1,"type":"result","ok":true,
+            "payload":{"code":"ok","status":"prepared","gate":gate,"warnings":[]}})
+    }
+
+    #[test]
+    fn the_gate_gsx_took_is_compared_by_whichever_name_is_there() {
+        let same = [
+            json!({"uiName":"H-Pier | Gate H1 ","gate":"H1","number":1,"bglName":"x"}),
+            json!({"uiName":"Gate H1","gate":"H1"}),
+            json!({"uiName":" Gate H1 "}),
+            json!({"uiGateName":" Gate H1 "}),
+            json!({"uiGateName":"Gate H1","uiName":"something else"}),
+            json!({"gate":"Gate H1"}),
+            json!({"gate":"H1"}),
+        ];
+        for g in same {
+            assert_eq!(judge(&took(g.clone()), " Gate H1 "), Judged::Same, "{g}");
+        }
+        let other = [
+            json!({"uiName":"H-Pier | Gate H2 ","gate":"H2"}),
+            json!({"uiName":"H-Pier | Gate H12 "}),
+            json!({"uiName":"Gate H1 | Gate H2"}),
+            json!({"uiGateName":" Gate H2 "}),
+            json!({"gate":"H2"}),
+            json!({"gate":"Gate H2"}),
+            // The short name alone is the same, the full one is not.
+            json!({"uiName":"Parking H1","gate":"H1"}),
+            json!({"uiName":"North | Parking H1 ","gate":"H1"}),
+            json!({"uiName":"H1"}),
+        ];
+        for g in other {
+            assert_eq!(judge(&took(g.clone()), "Gate H1"), Judged::Other, "{g}");
+        }
+        let silent = [
+            took(json!({"number":1,"bglName":"x"})),
+            took(json!({"uiName":"","gate":" ","uiGateName":7})),
+            took(json!(null)),
+            json!({"type":"result","ok":true,"payload":{"code":"ok"}}),
+            json!({"type":"result","ok":true}),
+            json!({"type":"result","ok":true,"payload":"ok"}),
+        ];
+        for v in silent {
+            assert_eq!(judge(&v, "Gate H1"), Judged::Unknown, "{v}");
+        }
+        // The names one level up, in case.
+        let flat = |g: Value| json!({"type":"result","ok":true,"payload":g});
+        assert_eq!(judge(&flat(json!({"gate":" Gate H1 "})), "Gate H1"), Judged::Same);
+        assert_eq!(judge(&flat(json!({"uiGateName":"Gate H2"})), "Gate H1"), Judged::Other);
+    }
+
+    #[test]
+    fn every_recorded_gate_is_told_from_the_others_by_its_ui_name() {
+        let hd = fixtures::board().handler_data();
+        let list = hd["value"]["airport"]["parkings"].as_array().unwrap().clone();
+        let name = |p: &Value, k: &str| p[k].as_str().unwrap().to_string();
+        let named: Vec<&Value> = list.iter().filter(|p| p["uiName"].is_string()).collect();
+        assert!(named.len() > 200, "{}", named.len());
+        for p in named {
+            let result = took(json!({"uiName": p["uiName"]}));
+            for q in list.iter().step_by(7).chain([p]) {
+                let same = name(p, "uiGateName").trim() == name(q, "uiGateName").trim();
+                let want = if same { Judged::Same } else { Judged::Other };
+                assert_eq!(judge(&result, &name(q, "uiGateName")), want, "{p} {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_has_field_names_of_the_result_only() {
+        let v = took(json!({"uiName":"H-Pier | Gate H2 ","gate":"H2","number":2}));
+        let f = fields(&v);
+        for want in ["payload.gate.uiName", "payload.gate.number", "payload.status"] {
+            assert!(f.split(' ').any(|x| x == want), "{f}");
+        }
+        assert!(
+            !f.contains("H2") && !f.contains("Pier") && !f.contains("prepared"),
+            "{f}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_is_not_the_one_asked_for_is_wrong_gate() {
+        fixtures::limit(async {
+            let h = |n: u8| took(json!({"uiName":format!("H-Pier | Gate H{n} "),"gate":format!("H{n}")}));
+            let ask = || Cmd::Gate(" Gate H1 ".into());
+            let (r, _) = run(vec![h(1)], ask()).await;
+            assert_eq!(r, done());
+            let (r, got) = run(vec![h(2)], ask()).await;
+            assert_eq!(r, refused("c1".into(), "wrong_gate"));
+            assert_eq!(args(&got).len(), 1, "and it is not asked for again");
+            let (r, _) = run(vec![ok()], ask()).await;
+            assert_eq!(r, done(), "without a name there is nothing to judge");
+            // The trimmed retry is judged the same way.
+            let (r, got) = run(vec![no("not_found"), h(1)], ask()).await;
+            assert_eq!((r, args(&got).len()), (done(), 2));
+            let (r, got) = run(vec![no("not_found"), h(2)], ask()).await;
+            assert_eq!((r, args(&got).len()), (refused("c1".into(), "wrong_gate"), 2));
         })
         .await;
     }

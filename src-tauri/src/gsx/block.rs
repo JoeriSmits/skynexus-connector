@@ -103,7 +103,8 @@ pub struct GsxBlock {
     pub pax: Option<GsxPax>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo: Option<GsxCount>,
-    /// How far GSX's cargo loading is, 0..100, from the sim.
+    /// How far GSX's cargo loading is, 1..100, from the sim. An L:var that
+    /// nobody set reads 0, so 0 is left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_pct: Option<u8>,
     /// Service id to the epoch ms it was completed.
@@ -218,7 +219,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, done
             done: c.done,
             total: c.total,
         }),
-        cargo_pct: extras.cargo_pct.filter(|_| boards).map(|p| p.min(100)),
+        cargo_pct: extras.cargo_pct.filter(|p| boards && *p > 0).map(|p| p.min(100)),
         done: done.iter().map(|(id, at)| (id.to_string(), *at)).collect(),
         last,
     };
@@ -480,6 +481,8 @@ mod tests {
             let want = matches!(state, 4 | 5 | 7).then_some(35);
             assert_eq!(plain(&st, &ex(Some(35))).cargo_pct, want, "{state}");
             assert_eq!(plain(&st, &ex(None)).cargo_pct, None);
+            assert_eq!(plain(&st, &ex(Some(0))).cargo_pct, None, "an L:var nobody set reads 0");
+            assert_eq!(plain(&st, &ex(Some(1))).cargo_pct, want.map(|_| 1));
             assert_eq!(plain(&st, &ex(Some(255))).cargo_pct, want.map(|_| 100));
         }
         let st = state_with(json!([]), vec![]);

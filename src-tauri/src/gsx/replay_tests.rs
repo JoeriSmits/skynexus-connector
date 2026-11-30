@@ -1,0 +1,1123 @@
+//! The recordings over a local WebSocket, through everything that ships: the
+//! real client, the runner and its read loop, the latch, the block and the
+//! frame emitter. Time is virtual and only moves when a test moves it; what
+//! was sent is known to be handled when GSX's pings came back.
+//!
+//! Two tests write what the relay frames carried, per recording, to
+//! `tests/fixtures/gsx/turnaround-*.blocks.jsonl` (`{"at": ms, "gsx"?,
+//! "gsxParkings"?}`, only frames that carried one) and compare with it.
+//! SkyNexus's own tests read those files. `GSX_UPDATE_GOLDEN=1 cargo test
+//! golden` writes them again.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{spawn_blocking, yield_now, JoinHandle};
+use tokio::time::{advance, Instant};
+use tokio_tungstenite::tungstenite::Message;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::block::Emitter;
+use super::fixtures::{self, fold, Fixture, EPOCH_MS};
+use super::runner::{frame_json, run, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming};
+use crate::api::ApiClient;
+use crate::frame::{Frame, Own, SimKind};
+use crate::sim::SimExtras;
+
+/// Real milliseconds; the virtual clock stands still.
+async fn real_ms(ms: u64) {
+    let _ = spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms))).await;
+}
+
+/// Holds the virtual clock: without a blocking task in flight tokio would
+/// move it on its own whenever everything waits for the sockets. A virtual
+/// timeout cannot end a test that hangs, so this ends it after a while.
+struct Frozen(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+fn freeze() -> Frozen {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    drop(spawn_blocking(move || {
+        let end = std::sync::mpsc::RecvTimeoutError::Timeout;
+        if rx.recv_timeout(Duration::from_secs(300)) == Err(end) {
+            eprintln!("a GSX replay test hangs");
+            std::process::abort();
+        }
+    }));
+    Frozen(tx)
+}
+
+/// What the fake GSX does with what it is asked, shared by its connections.
+#[derive(Default)]
+struct Brain {
+    /// The answer to `subscribe` and `state.get`; None: no answer.
+    snapshot: Option<Value>,
+    /// Answers to commands, in order; none left: ok.
+    answers: VecDeque<Value>,
+    /// Everything it got.
+    got: Vec<Value>,
+}
+
+/// One connection to the fake GSX, from its side.
+struct Conn {
+    out: mpsc::UnboundedSender<Message>,
+    pongs: watch::Receiver<u64>,
+    pings: u64,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve(
+    s: tokio::net::TcpStream,
+    brain: Arc<Mutex<Brain>>,
+    mut out: mpsc::UnboundedReceiver<Message>,
+    pong: watch::Sender<u64>,
+) {
+    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+    loop {
+        tokio::select! {
+            m = out.recv() => match m {
+                Some(m) => if ws.send(m).await.is_err() { return },
+                None => return,
+            },
+            m = ws.next() => match m {
+                Some(Ok(Message::Pong(p))) => {
+                    let n = String::from_utf8_lossy(&p).parse().unwrap();
+                    pong.send_if_modified(|v| { let new = n > *v; if new { *v = n }; new });
+                }
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let (id, ok) = (v["id"].clone(), json!({"v":1,"type":"result","ok":true}));
+                    let mut replies = vec![];
+                    {
+                        let mut b = brain.lock().unwrap();
+                        b.got.push(v.clone());
+                        let state = v["type"] == "subscribe" || v["verb"] == "state.get";
+                        if state {
+                            if let Some(snap) = &b.snapshot {
+                                replies.extend([ok, snap.clone()]);
+                            }
+                        } else {
+                            replies.push(b.answers.pop_front().unwrap_or(ok));
+                        }
+                    }
+                    if let Some(r) = replies.first_mut() {
+                        r["id"] = id;
+                    }
+                    for r in replies {
+                        if ws.send(Message::text(r.to_string())).await.is_err() { return }
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+struct Rig {
+    brain: Arc<Mutex<Brain>>,
+    conns: mpsc::UnboundedReceiver<Conn>,
+    conn: Option<Conn>,
+    out: watch::Receiver<Option<GsxFeed>>,
+    features: watch::Sender<Option<(bool, bool)>>,
+    sim: watch::Sender<Option<SimKind>>,
+    extras: watch::Sender<SimExtras>,
+    cmds: mpsc::Sender<(Instant, Value)>,
+    app: MockServer,
+    t0: Instant,
+    _credential: watch::Sender<Option<String>>,
+    _tray: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+    _frozen: Frozen,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(|t| t.abort());
+    }
+}
+
+/// `refuse`: after this many connections the port is closed.
+async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig {
+    let frozen = freeze();
+    let app = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/connector/gsx"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&app)
+        .await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let brain = Arc::new(Mutex::new(Brain::default()));
+    let (conn_tx, conns) = mpsc::unbounded_channel();
+    let b = brain.clone();
+    let accept = tokio::spawn(async move {
+        for _ in 0..refuse {
+            let (s, _) = l.accept().await.unwrap();
+            let (out, out_rx) = mpsc::unbounded_channel();
+            let (pong, pongs) = watch::channel(0);
+            let task = tokio::spawn(serve(s, b.clone(), out_rx, pong));
+            let _ = conn_tx.send(Conn {
+                out,
+                pongs,
+                pings: 0,
+                task,
+            });
+        }
+        drop(l);
+        std::future::pending::<()>().await;
+    });
+    let (out_tx, out) = watch::channel(None);
+    let (credential, credential_rx) = watch::channel(Some("snc_1".to_string()));
+    let (features, features_rx) = watch::channel(Some((true, true)));
+    let (tray, tray_rx) = watch::channel(true);
+    let (sim, sim_rx) = watch::channel(Some(SimKind::Msfs));
+    let (extras, extras_rx) = watch::channel(SimExtras {
+        couatl_started: couatl,
+        ..SimExtras::default()
+    });
+    let (cmds, cmds_rx) = mpsc::channel(16);
+    let t0 = Instant::now();
+    let cfg = GsxRunnerCfg {
+        credential: credential_rx,
+        features: features_rx,
+        tray: tray_rx,
+        sim: sim_rx,
+        extras: extras_rx,
+        probe: GsxProbe {
+            installed: Arc::new(|| true),
+            port: Arc::new(move || port),
+        },
+        posted_file: None,
+        timing,
+        cmds: cmds_rx,
+        clock: Arc::new(move || EPOCH_MS + t0.elapsed().as_millis() as u64),
+    };
+    let task = tokio::spawn(run(cfg, ApiClient::new(&app.uri()), out_tx));
+    Rig {
+        brain,
+        conns,
+        conn: None,
+        out,
+        features,
+        sim,
+        extras,
+        cmds,
+        app,
+        t0,
+        _credential: credential,
+        _tray: tray,
+        tasks: vec![task, accept],
+        _frozen: frozen,
+    }
+}
+
+/// The shipping timing, but a GSX that does not run is posted at once.
+fn no_settle() -> GsxTiming {
+    GsxTiming {
+        settle: Duration::ZERO,
+        ..GsxTiming::default()
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(no_settle(), None, usize::MAX).await
+}
+
+fn hello(gsx_running: bool) -> Value {
+    let mut h = fixtures::board().lines[0].msg.clone();
+    h["gsxRunning"] = json!(gsx_running);
+    h
+}
+
+fn engine(gsx_running: bool) -> Value {
+    json!({"v":1,"type":"event","topic":"engine","gsxRunning":gsx_running})
+}
+
+impl Rig {
+    fn now(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    async fn advance_to(&self, at: u64) {
+        if at > self.now() {
+            advance(Duration::from_millis(at - self.now())).await;
+        }
+    }
+
+    /// Moves the clock by `secs` in steps of half a second, everything that
+    /// comes due in between handled.
+    async fn pass(&mut self, secs: u64) {
+        for _ in 0..secs * 2 {
+            advance(Duration::from_millis(500)).await;
+            self.settle().await;
+        }
+    }
+
+    /// The next connection the Connector opens.
+    async fn accept(&mut self) {
+        self.conn = None;
+        self.accept_within(0).await;
+    }
+
+    /// The next connection; the clock moves on by up to `secs` when it does
+    /// not come at once (a redial wait, a probe).
+    async fn accept_within(&mut self, secs: u64) {
+        for n in 0..5_000u64 {
+            if let Ok(c) = self.conns.try_recv() {
+                self.conn = Some(c);
+                return;
+            }
+            if n % 50 == 49 && n / 50 < secs {
+                advance(Duration::from_secs(1)).await;
+            }
+            real_ms(2).await;
+        }
+        panic!("the Connector did not dial");
+    }
+
+    fn raw(&self, m: Message) {
+        self.conn.as_ref().unwrap().out.send(m).unwrap();
+    }
+
+    async fn send(&mut self, m: &Value) {
+        self.raw(Message::text(m.to_string()));
+        self.settle().await;
+    }
+
+    /// Everything GSX sent, and what the Connector does about it, is done: a
+    /// ping that comes back was read after all that. Three, because the
+    /// answer to a `state.get` is sent after the first.
+    async fn settle(&mut self) {
+        for _ in 0..3 {
+            yield_now().await;
+            let Some(c) = &mut self.conn else { continue };
+            c.pings += 1;
+            let n = c.pings;
+            if c.out.send(Message::Ping(n.to_string().into_bytes().into())).is_err() {
+                return;
+            }
+            if c.pongs.wait_for(|p| *p >= n).await.is_err() {
+                return; // the connection is gone
+            }
+        }
+    }
+
+    /// A connection that answers with the fixture's hello; `gsx_running` as
+    /// given, `snapshot` is what it answers.
+    async fn connect(&mut self, gsx_running: bool, snapshot: Option<Value>) {
+        self.brain.lock().unwrap().snapshot = snapshot;
+        self.accept().await;
+        self.raw(Message::text(hello(gsx_running).to_string()));
+        self.until("the subscription", |r| r.count("subscribe") > 0).await;
+        self.settle().await;
+    }
+
+    /// GSX drops the socket.
+    async fn close(&mut self) {
+        self.conn = None;
+        self.until("no block", |r| r.feed().is_none()).await;
+    }
+
+    async fn until(&mut self, what: &str, f: impl Fn(&Rig) -> bool) {
+        for _ in 0..5_000 {
+            if f(self) {
+                return;
+            }
+            real_ms(2).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn got(&self) -> Vec<Value> {
+        self.brain.lock().unwrap().got.clone()
+    }
+
+    /// How many messages of this type or verb GSX got.
+    fn count(&self, what: &str) -> usize {
+        let is = |v: &&Value| v["type"] == what || v["verb"] == what;
+        self.got().iter().filter(is).count()
+    }
+
+    /// The commands GSX got, without `state.get`.
+    fn commands(&self) -> Vec<Value> {
+        let is = |v: &Value| v["type"] == "command" && v["verb"] != "state.get";
+        self.got().into_iter().filter(is).collect()
+    }
+
+    fn feed(&self) -> Option<GsxFeed> {
+        self.out.borrow().clone()
+    }
+
+    fn block(&self) -> Value {
+        serde_json::to_value(self.feed().expect("no block").block).unwrap()
+    }
+
+    fn svc(&self, id: &str) -> Value {
+        let b = self.block();
+        let list = b["svc"].as_array().unwrap();
+        list.iter().find(|s| s["id"] == id).cloned().unwrap_or_default()
+    }
+
+    async fn posts(&self) -> Vec<(String, bool)> {
+        let reqs = self.app.received_requests().await.unwrap();
+        let health = |r: &wiremock::Request| {
+            let v: Value = serde_json::from_slice(&r.body).unwrap();
+            let h = v["health"].clone();
+            assert!(h.get("gsxVersion").is_none(), "{h}");
+            assert_eq!(h["connectorVersion"], env!("CARGO_PKG_VERSION"));
+            (h["code"].as_str().unwrap().to_string(), h["reading"].as_bool().unwrap())
+        };
+        reqs.iter().map(health).collect()
+    }
+
+    /// Waits until exactly these healths were posted.
+    async fn posted(&mut self, want: &[(&str, bool)]) {
+        for _ in 0..5_000 {
+            if self.posts().await.len() >= want.len() {
+                break;
+            }
+            real_ms(2).await;
+        }
+        let got = self.posts().await;
+        let got: Vec<(&str, bool)> = got.iter().map(|(c, r)| (c.as_str(), *r)).collect();
+        assert_eq!(got, want);
+        // The answer reached the runner, too.
+        real_ms(20).await;
+    }
+
+    async fn cmd(&mut self, id: &str, verb: &str, args: Value) {
+        let v = json!({"type":"cmd","id":id,"verb":verb,"args":args});
+        self.cmds.send((Instant::now(), v)).await.unwrap();
+    }
+
+    async fn last_is(&mut self, id: &str, ok: bool, code: Option<&str>) {
+        let want = json!({"id":id,"ok":ok,"code":code});
+        self.until(&format!("last {want}"), |r| {
+            r.feed().is_some() && r.block()["last"] == want
+        })
+        .await;
+    }
+
+    /// Sends the fixture's patches up to `at` at once, without moving time.
+    async fn patches(&mut self, f: &Fixture, from: u64, to: u64) {
+        for l in f.lines.iter().filter(|l| l.at > from && l.at <= to) {
+            if l.msg["type"] == "patch" {
+                self.send(&l.msg).await;
+            }
+        }
+    }
+}
+
+const OK: (&str, bool) = ("GSX_OK", true);
+const NOT_RUNNING: (&str, bool) = ("GSX_NOT_RUNNING", false);
+
+fn own() -> Frame {
+    let own = Own {
+        lat: 52.3,
+        lon: 4.7,
+        alt_ft: 0.0,
+        gs_kt: 0.0,
+        hdg: 0.0,
+        trk: 0.0,
+        vs_fpm: 0.0,
+        on_ground: true,
+        fuel_kg: None,
+        callsign: None,
+        tl: None,
+    };
+    Frame::new(SimKind::Msfs, 1, own)
+}
+
+/// Plays the whole recording in virtual time with a relay frame every half
+/// second; the frames that carried something of GSX, and the posts.
+async fn play(f: &Fixture) -> (Vec<Value>, Vec<(String, bool)>) {
+    let mut r = rig().await;
+    let (mut em, std0) = (Emitter::default(), std::time::Instant::now());
+    let mut frames = vec![];
+    let mut tick = 0;
+    let end = f.lines.last().unwrap().at + 10_000;
+    let mut i = 0;
+    let mut running = None;
+    let mut posted = 0;
+    while tick <= end {
+        while i < f.lines.len() && f.lines[i].at <= tick {
+            let l = &f.lines[i];
+            r.advance_to(l.at).await;
+            r.brain.lock().unwrap().snapshot = Some(fold(f.lines[..=i].iter().map(|l| &l.msg)));
+            if f.connects(i) {
+                r.accept().await;
+                r.raw(Message::text(l.msg.to_string()));
+                let n = f.lines[..i].iter().filter(|l| l.msg["type"] == "hello").count();
+                let subscriptions = usize::from(n > 0) + 1;
+                r.until("the subscription", |r| r.count("subscribe") >= subscriptions)
+                    .await;
+                r.settle().await;
+            } else {
+                r.send(&l.msg).await;
+            }
+            // A GSX that starts or stops is posted before time moves on.
+            if let Some(on) = l.msg["gsxRunning"].as_bool() {
+                if running != Some(on) {
+                    running = Some(on);
+                    posted += 1;
+                    for _ in 0..5_000 {
+                        if r.posts().await.len() >= posted {
+                            break;
+                        }
+                        real_ms(2).await;
+                    }
+                    real_ms(20).await;
+                }
+            }
+            i += 1;
+        }
+        r.advance_to(tick).await;
+        // The old socket goes 3 s before the recorder's new one was made, so
+        // the Connector has dialled (after 2 s) when the new hello comes.
+        if f.lines.get(i).is_some_and(|l| f.connects(i) && l.at <= tick + 3_000) && r.conn.is_some() {
+            r.close().await;
+            real_ms(300).await;
+        }
+        if r.conn.is_none() {
+            real_ms(20).await;
+        }
+        r.settle().await;
+        let now = std0 + Duration::from_millis(tick);
+        let frame = frame_json(&own(), None, &mut em, r.feed().as_ref(), now);
+        let v: Value = serde_json::from_str(&frame).unwrap();
+        let mut line = serde_json::Map::from_iter([("at".to_string(), json!(tick))]);
+        for k in ["gsx", "gsxParkings"] {
+            if let Some(x) = v.get(k) {
+                line.insert(k.into(), x.clone());
+            }
+        }
+        if line.len() > 1 {
+            frames.push(Value::Object(line));
+        }
+        tick += 500;
+    }
+    assert!(r.commands().is_empty(), "reading never writes to GSX");
+    let posts = r.posts().await;
+    (frames, posts)
+}
+
+fn golden(f: &Fixture, frames: &[Value]) {
+    let path = fixtures::dir().join(format!("{}.blocks.jsonl", f.name));
+    if std::env::var_os("GSX_UPDATE_GOLDEN").is_some() {
+        let text: String = frames.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let want: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    for (got, want) in frames.iter().zip(&want) {
+        assert_eq!(got, want, "regenerate with GSX_UPDATE_GOLDEN=1 if this is meant");
+    }
+    assert_eq!(frames.len(), want.len());
+}
+
+/// The block the relay frames last carried at `at`.
+fn block_at(frames: &[Value], at: u64) -> &Value {
+    let upto = |v: &&Value| v["at"].as_u64().unwrap() <= at && v.get("gsx").is_some();
+    &frames.iter().rfind(upto).unwrap()["gsx"]
+}
+
+fn state(block: &Value, id: &str) -> u64 {
+    let list = block["svc"].as_array().unwrap();
+    list.iter().find(|s| s["id"] == id).unwrap()["s"].as_u64().unwrap()
+}
+
+fn own_posts(posts: &[(String, bool)]) -> Vec<(&str, bool)> {
+    posts.iter().map(|(c, r)| (c.as_str(), *r)).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn golden_board() {
+    let f = fixtures::board();
+    let (frames, posts) = play(&f).await;
+    golden(&f, &frames);
+    assert_eq!(own_posts(&posts), [NOT_RUNNING, OK]);
+    let at = |ms| block_at(&frames, ms);
+
+    let first = frames[0]["at"].as_u64().unwrap();
+    assert_eq!(first, 43_500, "nothing before the engine event at 43.4 s");
+    assert_eq!(at(50_000)["apt"], "EHAM");
+    assert_eq!(at(60_000)["gate"], "Gate H1");
+    assert_eq!(at(130_000).get("gate"), None, "the gate went for a moment");
+    assert_eq!(at(160_000)["gate"], "Gate H1");
+
+    // Boarding: passengers and cargo from the detail, never "2/2" or "3/3".
+    assert_eq!(state(at(230_000), "Boarding"), 4);
+    assert_eq!(at(230_000)["pax"], json!({"board":0,"total":11}));
+    assert_eq!(at(626_000)["pax"], json!({"board":2,"total":11}));
+    assert_eq!(at(650_000)["pax"], json!({"board":11,"total":11}));
+    assert_eq!(at(650_000)["cargo"], json!({"done":0,"total":2}));
+    assert_eq!(at(1_320_000)["cargo"], json!({"done":1,"total":2}));
+    assert_eq!(at(1_370_000)["cargo"], json!({"done":2,"total":2}));
+    assert_eq!(state(at(1_390_000), "Boarding"), 6);
+
+    // Completed falls back to available after 10 s; what got done stays.
+    assert_eq!(state(at(1_400_000), "Boarding"), 1);
+    assert_eq!(at(1_400_000).get("pax"), None);
+    let done = json!({
+        "Boarding": EPOCH_MS + 1_383_389,
+        "Catering": EPOCH_MS + 444_305,
+        "Refueling": EPOCH_MS + 680_320,
+    });
+    assert_eq!(at(1_400_000)["done"], done);
+    assert_eq!(
+        at(1_380_000)["done"].get("Boarding"),
+        None,
+        "cargo full is not completed"
+    );
+    assert_eq!(at(440_000).get("done"), None);
+
+    // Pushback: the others bypassed, what got done kept.
+    let end = at(1_530_000);
+    assert_eq!((state(end, "Departure"), state(end, "Boarding")), (5, 3));
+    assert_eq!(end["done"], done);
+
+    for v in frames.iter().filter_map(|v| v.get("gsx")) {
+        assert!(v.get("ver").is_none() && v.get("cargoPct").is_none());
+        assert!(v["svc"].as_array().unwrap().iter().all(|s| s.get("p").is_none()));
+        assert!(v.to_string().len() <= 1500);
+    }
+    let lists: Vec<&Value> = frames.iter().filter_map(|v| v.get("gsxParkings")).collect();
+    assert!(lists.len() > 20, "once a minute");
+    assert!(lists.iter().all(|p| p["names"].as_array().unwrap().len() == 260));
+}
+
+#[tokio::test(start_paused = true)]
+async fn golden_deboard() {
+    let f = fixtures::deboard();
+    let (frames, posts) = play(&f).await;
+    golden(&f, &frames);
+    assert_eq!(own_posts(&posts), [NOT_RUNNING, OK, NOT_RUNNING, OK]);
+    let at = |ms| block_at(&frames, ms);
+
+    assert_eq!(frames[0]["at"], 94_000, "data from 93.3 s, the engine event at 93.7 s");
+    assert_eq!(at(150_000)["gate"], "Gate H2");
+    // In flight the airport is cleared; GSX still runs.
+    assert_eq!((at(360_000).get("apt"), at(360_000).get("gate")), (None, None));
+    assert_eq!(at(360_000)["svc"].as_array().unwrap().len(), 12);
+    // The restart: null, and nothing until GSX runs again.
+    assert_eq!(*at(380_000), Value::Null);
+    let between = |v: &&Value| (400_000..445_500).contains(&v["at"].as_u64().unwrap());
+    assert_eq!(frames.iter().filter(between).count(), 0, "no block, nulls over");
+    assert_eq!(at(446_000)["apt"], "EHAM");
+    assert_eq!(at(470_000)["gate"], "Gate H1");
+
+    // Refuelling flickers between available and requested; nothing is done.
+    let flicker: Vec<u64> = frames
+        .iter()
+        .filter(|v| (477_000..513_000).contains(&v["at"].as_u64().unwrap()))
+        .filter_map(|v| v.get("gsx").map(|b| state(b, "Refueling")))
+        .collect();
+    assert!(flicker.contains(&1) && flicker.contains(&4), "{flicker:?}");
+    assert!(flicker.len() <= 37, "at most one change per second: {}", flicker.len());
+    assert_eq!(at(520_000).get("done"), None);
+
+    // Deboarding's counts are not Boarding's.
+    assert_eq!(state(at(700_000), "Deboarding"), 5);
+    assert_eq!((at(700_000).get("pax"), at(700_000).get("cargo")), (None, None));
+    // Completed while deboarding runs, without fuel: kept (SkyNexus looks at
+    // the fuel itself).
+    let done = json!({ "Refueling": EPOCH_MS + 770_385 });
+    assert_eq!(at(775_000)["done"], done);
+    assert_eq!(state(at(785_000), "Refueling"), 1);
+    assert_eq!(at(785_000)["done"], done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_to_a_gsx_that_runs_gets_everything_from_the_snapshot() {
+    let f = fixtures::board();
+    for at in [60_000, 300_000, 650_000, 1_320_000] {
+        // By patches, as recorded.
+        let mut a = rig().await;
+        a.connect(false, None).await;
+        a.patches(&f, 0, at).await;
+        a.send(&engine(true)).await;
+        // By one snapshot.
+        let mut b = rig().await;
+        b.connect(true, Some(f.snapshot_at(at))).await;
+        let feed = b.feed().expect("no block from a snapshot");
+        assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
+        assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
+        assert_eq!(feed.parkings.as_ref().unwrap().names.len(), 260);
+        let mut patched = a.feed().unwrap();
+        // Only the patches saw Catering and Refueling get done.
+        patched.block.done.clear();
+        assert_eq!(feed, patched, "{at}");
+        b.posted(&[OK]).await;
+        assert_eq!((b.count("subscribe"), b.count("state.get")), (1, 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_gsx_runs_nothing_is_published_and_the_socket_is_kept() {
+    let mut r = rig().await;
+    r.connect(false, Some(fold([].iter()))).await;
+    r.posted(&[NOT_RUNNING]).await;
+    r.pass(120).await;
+    assert_eq!(r.feed(), None);
+    assert!(r.conns.try_recv().is_err(), "one socket, however long GSX takes");
+    assert_eq!(r.count("state.get"), 1, "no polling while GSX does not run");
+    // The second hello still says it does not run; the socket stays.
+    let mut again = fixtures::board().lines[5].msg.clone();
+    assert_eq!((&again["type"], &again["gsxRunning"]), (&json!("hello"), &json!(false)));
+    r.send(&again).await;
+    assert_eq!(r.feed(), None);
+    r.posted(&[NOT_RUNNING]).await;
+    // One that says it runs: subscribe again, and ask for everything.
+    r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
+    again["gsxRunning"] = json!(true);
+    r.send(&again).await;
+    assert_eq!((r.count("subscribe"), r.count("state.get")), (2, 2));
+    assert_eq!(r.block()["gate"], "Gate H1");
+    r.posted(&[NOT_RUNNING, OK]).await;
+    assert!(r.conns.try_recv().is_err(), "still the same socket");
+}
+
+#[tokio::test(start_paused = true)]
+async fn while_gsx_runs_without_data_a_snapshot_is_asked_for_six_more_times() {
+    let mut r = rig().await;
+    r.connect(true, Some(fold([].iter()))).await;
+    for n in 0..=6 {
+        assert_eq!(r.count("state.get"), 1 + n, "after {n} waits");
+        assert_eq!(r.feed(), None);
+        r.pass(10).await;
+    }
+    r.pass(120).await;
+    assert_eq!(r.count("state.get"), 7, "then no more");
+    assert_eq!(r.count("subscribe"), 1);
+    r.posted(&[OK]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_polling_stops_when_everything_is_there() {
+    let f = fixtures::deboard();
+    let mut r = rig().await;
+    r.connect(true, None).await;
+    // After its restart GSX sent handlerData, and services only much later.
+    let hd = f.lines.iter().find(|l| l.at == 445_817).unwrap().msg.clone();
+    r.send(&hd).await;
+    assert_eq!(r.block()["apt"], "EHAM");
+    assert_eq!(r.block()["svc"], json!([]));
+    r.pass(10).await;
+    assert_eq!(r.count("state.get"), 2, "the services are missing");
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(354_000));
+    r.pass(10).await;
+    assert_eq!(r.count("state.get"), 3);
+    assert_eq!(r.block()["svc"].as_array().unwrap().len(), 12);
+    r.pass(60).await;
+    assert_eq!(r.count("state.get"), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn data_without_the_engine_event_counts_as_running_after_5_s() {
+    let f = fixtures::board();
+    let mut r = rig().await;
+    r.connect(false, None).await;
+    r.patches(&f, 0, 43_264).await;
+    assert_eq!(r.feed(), None);
+    r.pass(4).await;
+    assert_eq!(r.feed(), None);
+    r.pass(1).await;
+    assert_eq!(r.block()["svc"].as_array().unwrap().len(), 12);
+    r.posted(&[NOT_RUNNING, OK]).await;
+    // Numbers and empty snapshots are not data.
+    let mut r = rig().await;
+    r.connect(false, Some(fold([].iter()))).await;
+    r.send(&json!({"type":"patch","path":"/state","value":3})).await;
+    r.send(&json!({"type":"patch","path":"/services","value":[]})).await;
+    r.pass(30).await;
+    assert_eq!(r.feed(), None);
+}
+
+/// A rig on the board recording, all of it up to `at`, connected while GSX
+/// ran: what got done is in the latch.
+async fn boarded(at: u64) -> Rig {
+    let f = fixtures::board();
+    let mut r = rig().await;
+    r.connect(true, Some(f.snapshot_at(60_000))).await;
+    r.patches(&f, 60_000, at).await;
+    r.posted(&[OK]).await;
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gsx_restart_on_the_same_socket_clears_the_block_and_keeps_what_got_done() {
+    let f = fixtures::board();
+    let mut r = boarded(1_400_000).await;
+    let done = r.block()["done"].clone();
+    assert_eq!(done.as_object().unwrap().len(), 3);
+    r.send(&json!({"v":1,"type":"event","topic":"engine","gsxRunning":false,"restarting":true}))
+        .await;
+    assert_eq!(r.feed(), None);
+    r.posted(&[OK, NOT_RUNNING]).await;
+    r.pass(70).await;
+    assert_eq!(r.feed(), None);
+    // It comes back as it first came up: services, handlerData, the event.
+    r.brain.lock().unwrap().snapshot = None;
+    r.patches(&f, 0, 43_383).await;
+    assert_eq!(r.feed(), None, "not before it says it runs");
+    r.send(&engine(true)).await;
+    r.posted(&[OK, NOT_RUNNING, OK]).await;
+    r.patches(&f, 43_383, 60_000).await;
+    assert_eq!(r.block()["gate"], "Gate H1");
+    assert_eq!(r.svc("Boarding")["s"], 1);
+    assert_eq!(r.block()["done"], done);
+    // At another gate it is another turnaround.
+    let mut hd = f.handler_data();
+    hd["value"]["gate"]["uiGateName"] = json!(" Gate H2 ");
+    r.send(&hd).await;
+    assert_eq!(r.block().get("done"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gsx_that_comes_back_shows_nothing_of_before() {
+    for stop in [engine(false), hello(false)] {
+        let mut r = boarded(650_000).await;
+        r.brain.lock().unwrap().snapshot = None;
+        r.send(&stop).await;
+        assert_eq!(r.feed(), None);
+        r.send(&engine(true)).await;
+        assert_eq!(r.feed(), None, "it runs, but has not said anything yet");
+        r.send(&fixtures::board().handler_data()).await;
+        let b = r.block();
+        assert_eq!((&b["gate"], &b["svc"]), (&json!("Gate H1"), &json!([])));
+        assert_eq!(b.get("pax"), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_socket_is_redialled_and_keeps_what_got_done() {
+    let f = fixtures::board();
+    let mut r = boarded(1_000_000).await;
+    r.pass(1).await;
+    let done = r.block()["done"].clone();
+    assert_eq!(done.as_object().unwrap().len(), 2, "Catering and Refueling");
+    r.close().await;
+    r.accept_within(4).await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_000_000));
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["done"], done, "with the time it was done");
+    // Boarding still runs; the detail before the drop and after it count.
+    r.patches(&f, 1_000_000, 1_384_000).await;
+    assert_eq!(r.svc("Boarding")["s"], 6);
+    r.pass(1).await;
+    let done = r.block()["done"].clone();
+    assert_eq!(done.as_object().unwrap().len(), 3);
+    // A socket that drops while GSX says completed: the same completion.
+    r.close().await;
+    r.accept_within(6).await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_384_000));
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.svc("Boarding")["s"], 6);
+    assert_eq!(r.block()["done"], done);
+    r.patches(&f, 1_384_000, 1_400_000).await;
+    assert_eq!(r.svc("Boarding")["s"], 1);
+    assert_eq!(r.block()["done"], done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn boarding_cut_short_is_not_done() {
+    let f = fixtures::board();
+    let mut r = boarded(1_320_000).await;
+    // GSX says completed with a hold that never got full.
+    let mut cut = f.lines.iter().find(|l| l.at == 1_312_311).unwrap().msg.clone();
+    for s in cut["value"].as_array_mut().unwrap() {
+        if s["id"] == "Boarding" {
+            s["stateRaw"] = json!(6);
+        }
+    }
+    r.send(&cut).await;
+    assert_eq!(r.svc("Boarding")["s"], 6);
+    assert_eq!(r.block()["done"].get("Boarding"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn msfs_gone_forgets_what_got_done() {
+    let f = fixtures::board();
+    let mut r = boarded(1_400_000).await;
+    r.sim.send_replace(None);
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.sim.send_replace(Some(SimKind::Msfs));
+    r.accept().await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_400_000));
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    assert_eq!(r.block()["gate"], "Gate H1");
+    assert_eq!(r.block().get("done"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_minute_in_flight_forgets_what_got_done() {
+    let mut r = boarded(1_400_000).await;
+    // What GSX sends once the aircraft left: the airport and the gate null.
+    let gone = fixtures::deboard();
+    let gone = gone.lines.iter().find(|l| l.at == 354_961).unwrap();
+    r.send(&gone.msg).await;
+    let b = r.block();
+    assert_eq!((b.get("apt"), b.get("gate")), (None, None));
+    assert_eq!(r.feed().unwrap().parkings, None);
+    assert_eq!(b["done"].as_object().unwrap().len(), 3);
+    r.pass(59).await;
+    assert_eq!(r.block()["done"].as_object().unwrap().len(), 3);
+    r.pass(1).await;
+    assert_eq!(r.block().get("done"), None, "with no message at all");
+}
+
+#[tokio::test(start_paused = true)]
+async fn garbage_and_unknown_messages_change_nothing() {
+    let f = fixtures::board();
+    let mut r = boarded(650_000).await;
+    let before = r.feed();
+    for m in fixtures::garbage() {
+        r.send(&m).await;
+        assert_eq!(r.feed(), before, "{m}");
+    }
+    for raw in [
+        "",
+        "not json",
+        "{",
+        "[[[[",
+        "\u{1F6EB}",
+        "{\"type\":\"patch\",\"path\":",
+    ] {
+        r.raw(Message::text(raw));
+        r.settle().await;
+        assert_eq!(r.feed(), before, "{raw}");
+    }
+    r.raw(Message::binary(vec![0u8, 255, 1]));
+    r.settle().await;
+    assert_eq!(r.feed(), before);
+    // Every message of the recording, with each value broken in turn.
+    for l in f.lines.iter().filter(|l| l.at > 1_300_000) {
+        for (k, _) in l.msg.as_object().unwrap() {
+            let mut m = l.msg.clone();
+            m[k] = json!({"x": [1, {"y": null}]});
+            r.send(&m).await;
+        }
+    }
+    r.patches(&f, 1_300_000, 1_320_000).await;
+    assert_eq!(r.block()["cargo"], json!({"done":1,"total":2}), "still reading");
+    r.posted(&[OK]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_patch_takes_away_what_it_names() {
+    let mut r = boarded(650_000).await;
+    r.send(&json!({"v":1,"type":"patch","path":"/handlerData","value":null}))
+        .await;
+    let b = r.block();
+    assert_eq!((b.get("apt"), b.get("gate")), (None, None));
+    assert_eq!(b["svc"].as_array().unwrap().len(), 12);
+    assert_eq!(r.feed().unwrap().parkings, None);
+    r.send(&json!({"v":1,"type":"patch","path":"/services","value":null}))
+        .await;
+    assert_eq!(r.feed(), None, "nothing left to show");
+    r.send(&fixtures::board().handler_data()).await;
+    assert_eq!(r.block()["gate"], "Gate H1");
+    r.posted(&[OK]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_1_7_mb_handler_data_goes_through_the_socket() {
+    let mut r = rig().await;
+    r.connect(true, None).await;
+    let big = fixtures::handler_data_of_real_size();
+    assert!(big.to_string().len() > 1_700_000);
+    r.send(&big).await;
+    assert_eq!(r.block()["gate"], "Gate H1");
+    assert_eq!(r.feed().unwrap().parkings.unwrap().names.len(), 260);
+    // Also while a command waits for its answer.
+    for _ in 0..3 {
+        r.raw(Message::text(big.to_string()));
+    }
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c1", true, None).await;
+    assert_eq!(r.block()["gate"], "Gate H1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_goes_to_gsx_as_gsx_has_it_and_its_answer_comes_back() {
+    let no = |code: &str| json!({"v":1,"type":"result","ok":false,"error":{"code":code,"message":"m"}});
+    let mut r = boarded(60_000).await;
+    r.cmd("c0", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c0", true, None).await;
+    assert_eq!(r.commands()[0]["verb"], "gate.select");
+    assert_eq!(r.commands()[0]["args"], json!({"gate":" Gate H2 ","force":false}));
+    let codes = [
+        "ambiguous",
+        "already_parked",
+        "already_selected",
+        "services_active",
+        "assigned_to_other",
+        "no_airport",
+        "bad_args",
+        "gsx_not_running",
+    ];
+    for (n, code) in codes.iter().enumerate() {
+        r.brain.lock().unwrap().answers = VecDeque::from([no(code)]);
+        let id = format!("c{}", n + 1);
+        r.cmd(&id, "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.last_is(&id, false, Some(code)).await;
+    }
+    assert_eq!(r.commands().len(), 1 + codes.len(), "no retries");
+    r.brain.lock().unwrap().answers = VecDeque::from([no("not_found")]);
+    r.cmd("t1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("t1", true, None).await;
+    let sent = r.commands();
+    let gates: Vec<&Value> = sent[9..].iter().map(|c| &c["args"]["gate"]).collect();
+    assert_eq!(gates, ["\u{20}Gate H2 ", "Gate H2"], "once more, trimmed");
+    r.brain.lock().unwrap().answers = VecDeque::from([no("not_found"), no("not_found")]);
+    r.cmd("t2", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("t2", false, Some("not_found")).await;
+    assert_eq!(r.commands().len(), 13);
+    // A name two gates have is not on the list, so GSX is not asked.
+    r.cmd("t3", "gsx.gate", json!({"gate":"Gate 16"})).await;
+    r.last_is("t3", false, Some("unknown_gate")).await;
+    assert_eq!(r.commands().len(), 13);
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_while_gsx_does_not_run_are_not_reading_and_never_sent() {
+    let f = fixtures::board();
+    let mut r = rig().await;
+    r.connect(false, None).await;
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    r.settle().await;
+    assert_eq!(r.feed(), None);
+    r.patches(&f, 0, 60_000).await;
+    r.cmd("c2", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.settle().await;
+    r.send(&engine(true)).await;
+    // The refusal is on the first block.
+    r.last_is("c2", false, Some("not_reading")).await;
+    r.cmd("c3", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c3", true, None).await;
+    r.send(&engine(false)).await;
+    r.cmd("c4", "gsx.simbrief", json!({})).await;
+    r.settle().await;
+    assert_eq!(r.commands().len(), 1, "only c3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_health_follows_gsx_after_the_settle_time() {
+    let mut r = rig_with(GsxTiming::default(), None, usize::MAX).await;
+    r.connect(false, None).await;
+    r.pass(89).await;
+    real_ms(50).await;
+    assert!(r.posts().await.is_empty(), "GSX may still be starting");
+    r.pass(1).await;
+    r.posted(&[NOT_RUNNING]).await;
+    r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
+    r.send(&engine(true)).await;
+    r.posted(&[NOT_RUNNING, OK]).await;
+    r.send(&engine(true)).await;
+    r.send(&engine(false)).await;
+    r.posted(&[NOT_RUNNING, OK, NOT_RUNNING]).await;
+    r.send(&engine(false)).await;
+    r.pass(60).await;
+    r.posted(&[NOT_RUNNING, OK, NOT_RUNNING]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gsx_that_starts_within_the_settle_time_posts_ok_only() {
+    let mut r = rig_with(GsxTiming::default(), None, usize::MAX).await;
+    r.connect(false, None).await;
+    r.pass(40).await;
+    r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
+    r.send(&engine(true)).await;
+    r.posted(&[OK]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_port_that_is_closed_for_a_restart_is_not_a_missing_api() {
+    // Couatl's L:var still reads 1 while GSX restarts; the port refuses.
+    let mut r = rig_with(GsxTiming::default(), Some(true), 1).await;
+    r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;
+    r.posted(&[OK]).await;
+    r.pass(120).await;
+    r.close().await;
+    // It keeps refusing, longer than a restart takes: no API after all.
+    for _ in 0..180 {
+        real_ms(25).await;
+        if r.posts().await.len() > 2 {
+            break;
+        }
+        advance(Duration::from_secs(1)).await;
+    }
+    let posts = r.posts().await;
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[1], ("GSX_NOT_RUNNING".to_string(), false));
+    assert_eq!(posts[2], ("GSX_NO_API".to_string(), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hello_that_asks_for_a_code_ends_the_session() {
+    let mut r = boarded(60_000).await;
+    let mut h = hello(true);
+    h["authRequired"] = json!(true);
+    r.raw(Message::text(h.to_string()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.conn = None;
+    r.accept_within(4).await;
+    r.raw(Message::text(h.to_string()));
+    r.posted(&[OK, ("GSX_AUTH", false)]).await;
+    assert_eq!(r.count("subscribe"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cargo_percent_of_the_sim_rides_on_a_running_boarding() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    r.extras.send_replace(SimExtras {
+        cargo_pct: Some(35),
+        ..SimExtras::default()
+    });
+    r.settle().await;
+    assert_eq!(r.block().get("cargoPct"), None, "boarding does not run");
+    r.patches(&f, 60_000, 700_000).await;
+    assert_eq!(r.block()["cargoPct"], 35);
+    r.extras.send_replace(SimExtras {
+        cargo_pct: Some(36),
+        ..SimExtras::default()
+    });
+    r.settle().await;
+    assert_eq!(r.block()["cargoPct"], 36, "without a message of GSX");
+    r.patches(&f, 700_000, 1_384_000).await;
+    assert_eq!(r.svc("Boarding")["s"], 6);
+    assert_eq!(r.block().get("cargoPct"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_reading_off_a_gsx_that_does_not_run_is_only_detected() {
+    let mut r = rig().await;
+    r.features.send_replace(Some((true, false)));
+    r.accept().await;
+    r.raw(Message::text(hello(false).to_string()));
+    r.posted(&[NOT_RUNNING]).await;
+    r.conn = None;
+    r.accept_within(32).await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.posted(&[NOT_RUNNING, ("GSX_OK", false)]).await;
+    assert!(r.got().is_empty(), "nothing is sent");
+    assert_eq!(r.feed(), None);
+}

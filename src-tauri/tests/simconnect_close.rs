@@ -15,7 +15,8 @@ use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use skynexus_connector::sim::msfs::MsfsSim;
@@ -25,13 +26,14 @@ use skynexus_connector::sim::Sim;
 const CASE_ENV: &str = "SNX_SIMCONNECT_CASE";
 const ROUNDS_ENV: &str = "SNX_SIMCONNECT_ROUNDS";
 /// A child that takes longer than this hangs.
-const CHILD_LIMIT: Duration = Duration::from_secs(40);
+const CHILD_LIMIT: Duration = Duration::from_secs(20);
 
 /// (case, child processes, rounds in each)
 const CASES: &[(&str, usize, usize)] = &[
     ("write-ends-late", 5, 3),
     ("read-ends-late", 5, 1),
-    ("mute", 5, 10),
+    ("mute", 4, 12),
+    ("mute-busy-pc", 4, 5),
     ("answers", 4, 12),
     ("absent", 1, 6),
 ];
@@ -57,11 +59,13 @@ fn closing_a_connection_never_crashes() {
     let mut failed = Vec::new();
     for &(case, children, rounds) in CASES {
         let started = Instant::now();
-        let results: Vec<(String, String)> = (0..children).map(|_| run_child(&exe, case, rounds)).collect();
-        let bad = results.iter().filter(|(code, _)| code != "0x00000000").count();
-        for (code, last) in &results {
+        let mut results = Vec::new();
+        for _ in 0..children {
+            let (code, last) = run_child(&exe, case, rounds);
             say(&format!("{case}: exit {code}, {last}"));
+            results.push((code, last));
         }
+        let bad = results.iter().filter(|(code, _)| code != "0x00000000").count();
         say(&format!(
             "{case}: {bad} of {children} processes failed ({:.1} s)",
             started.elapsed().as_secs_f32()
@@ -128,6 +132,7 @@ fn child() {
             "write-ends-late" => write_ends_late(round.is_multiple_of(2)),
             "read-ends-late" => read_ends_late(),
             "mute" => mute(),
+            "mute-busy-pc" => mute_busy_pc(),
             "answers" => answers(round),
             "absent" => assert!(MsfsSim::connect(1).is_err(), "no server, so no connection"),
             other => panic!("unknown case {other}"),
@@ -177,6 +182,36 @@ fn mute() {
     drop(sim);
     std::thread::sleep(Duration::from_millis(5));
     drop(msfs);
+}
+
+/// The same on a PC that is busy enough to delay the thread pool, as while
+/// MSFS loads: every core spins at a raised priority, and only the thread
+/// that closes the connection gets through.
+fn mute_busy_pc() {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let stop = Arc::new(AtomicBool::new(false));
+    let spinners: Vec<_> = (0..cores * 2)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                // SAFETY: plain call on the current thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                let end = Instant::now() + Duration::from_secs(3);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < end {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    // SAFETY: plain call on the current thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    mute();
+    // SAFETY: as above.
+    unsafe { SetThreadPriority(GetCurrentThread(), 0) };
+    stop.store(true, Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
 }
 
 /// MSFS answers, sends more, or goes away around the moment of the close
@@ -235,16 +270,18 @@ impl FakeMsfs {
     }
 }
 
-/// Every thread of the process's default thread pool held, until dropped.
+/// The process's default thread pool, made small and all of it held until
+/// dropped.
 struct BusyPool(isize);
 
+const POOL: u32 = 4;
 static HELD: AtomicU32 = AtomicU32::new(0);
 static GATE: AtomicIsize = AtomicIsize::new(0);
 
 extern "system" fn hold(_: *mut c_void) -> u32 {
     HELD.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the gate event lives until the process ends.
-    unsafe { WaitForSingleObject(GATE.load(Ordering::SeqCst) as RawHandle, 30_000) };
+    unsafe { WaitForSingleObject(GATE.load(Ordering::SeqCst) as RawHandle, 10_000) };
     0
 }
 
@@ -254,18 +291,17 @@ impl BusyPool {
         unsafe {
             let gate = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) as isize;
             GATE.store(gate, Ordering::SeqCst);
-            for _ in 0..600 {
-                QueueUserWorkItem(hold, std::ptr::null_mut(), 0);
+            for _ in 0..POOL * 4 {
+                // The flags' high word sets the pool's maximum.
+                QueueUserWorkItem(hold, std::ptr::null_mut(), POOL << 16);
             }
-            // The pool grows to its maximum (about 500); wait for that.
-            let (mut last, mut quiet) = (0, 0);
-            while quiet < 10 {
-                std::thread::sleep(Duration::from_millis(30));
-                let now = HELD.load(Ordering::SeqCst);
-                quiet = if now == last { quiet + 1 } else { 0 };
-                last = now;
+            let end = Instant::now() + Duration::from_secs(5);
+            while HELD.load(Ordering::SeqCst) < POOL && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            println!("round with {last} pool threads held");
+            // Any more than that would take a moment to show.
+            std::thread::sleep(Duration::from_millis(200));
+            println!("round with {} pool threads held", HELD.load(Ordering::SeqCst));
             BusyPool(gate)
         }
     }
@@ -288,6 +324,8 @@ fn handles() -> u32 {
 const SEM_FAILCRITICALERRORS: u32 = 1;
 const SEM_NOGPFAULTERRORBOX: u32 = 2;
 const PIPE_ACCESS_DUPLEX: u32 = 3;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 
 #[link(name = "kernel32")]
@@ -309,4 +347,6 @@ extern "system" {
     fn WaitForSingleObject(handle: RawHandle, ms: u32) -> u32;
     fn GetProcessHandleCount(process: RawHandle, count: *mut u32) -> i32;
     fn GetCurrentProcess() -> RawHandle;
+    fn GetCurrentThread() -> RawHandle;
+    fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
 }

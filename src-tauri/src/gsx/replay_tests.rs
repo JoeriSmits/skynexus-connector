@@ -893,6 +893,19 @@ async fn a_minute_in_flight_forgets_what_got_done() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_completion_goes_after_three_hours_with_no_message_at_all() {
+    let mut r = boarded(1_400_000).await;
+    assert_eq!(r.block()["done"].as_object().unwrap().len(), 3);
+    for _ in 0..3 * 60 - 1 {
+        advance(Duration::from_secs(60)).await;
+        r.settle().await;
+    }
+    assert_eq!(r.block()["done"].as_object().unwrap().len(), 3);
+    r.pass(60).await;
+    assert_eq!(r.block().get("done"), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn garbage_and_unknown_messages_change_nothing() {
     let f = fixtures::board();
     let mut r = boarded(650_000).await;

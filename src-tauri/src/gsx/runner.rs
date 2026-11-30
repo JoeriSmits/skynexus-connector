@@ -399,7 +399,7 @@ impl Session {
         let done = {
             let mut latch = lock(&self.cfg.latch);
             latch.observe(&self.state, now, (self.cfg.clock)());
-            latch.done().clone()
+            latch.done()
         };
         let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &done);
         if let Some(line) = self.timeline.line(&block, now) {

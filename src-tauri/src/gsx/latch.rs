@@ -13,6 +13,8 @@ use super::state::GsxState;
 
 /// Without an airport for this long while GSX runs the flight has left.
 const NO_AIRPORT_FOR: Duration = Duration::from_secs(60);
+/// A completion this old says nothing about the turnaround now.
+const KEEP_FOR: Duration = Duration::from_secs(3 * 3_600);
 
 /// Service id to the epoch ms it was completed.
 pub type Done = BTreeMap<&'static str, u64>;
@@ -25,7 +27,7 @@ const DEPARTURE: &str = "Departure";
 
 #[derive(Debug, Default)]
 pub struct Latch {
-    done: Done,
+    done: BTreeMap<&'static str, (u64, Instant)>,
     /// The last state seen of each service it looks at.
     seen: HashMap<&'static str, u8>,
     /// Whether the last passenger and cargo detail of this boarding was
@@ -49,8 +51,8 @@ fn moved(kept: &mut Option<String>, now: Option<&str>) -> bool {
 }
 
 impl Latch {
-    pub fn done(&self) -> &Done {
-        &self.done
+    pub fn done(&self) -> Done {
+        self.done.iter().map(|(id, (at, _))| (*id, *at)).collect()
     }
 
     /// Forgets everything: MSFS is gone.
@@ -64,11 +66,12 @@ impl Latch {
         self.no_airport_since = None;
     }
 
-    /// When the latch clears if no airport comes back.
+    /// When something goes if nothing happens: all of it if no airport
+    /// comes back, or a completion that gets too old.
     pub fn deadline(&self) -> Option<Instant> {
-        self.no_airport_since
-            .filter(|_| !self.done.is_empty())
-            .map(|t| t + NO_AIRPORT_FOR)
+        let oldest = self.done.values().map(|(_, t)| *t).min()? + KEEP_FOR;
+        let away = self.no_airport_since.map(|t| t + NO_AIRPORT_FOR);
+        Some(away.map_or(oldest, |a| a.min(oldest)))
     }
 
     /// Takes the state of a GSX that runs, after every message and at
@@ -91,6 +94,8 @@ impl Latch {
                 self.done.clear();
             }
         }
+        self.done
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < KEEP_FOR);
         // Deboarding first: it ends the turnaround before. Departure last: it
         // ends this one.
         for id in [DEBOARDING, BOARDING, REFUELING, CATERING, DEPARTURE] {
@@ -118,7 +123,7 @@ impl Latch {
             let completed = s.state == 6 && before != 6;
             let full = id != BOARDING || (self.pax_full != Some(false) && self.cargo_full != Some(false));
             if completed && full && !matches!(id, DEBOARDING | DEPARTURE) {
-                self.done.insert(id, epoch_ms);
+                self.done.insert(id, (epoch_ms, now));
             }
         }
     }
@@ -344,6 +349,30 @@ mod tests {
         t.now += 50;
         t.look();
         assert_eq!(t.keys().len(), 3);
+    }
+
+    #[test]
+    fn a_completion_is_dropped_after_three_hours() {
+        let mut t = T::full();
+        t.at("Catering", 5);
+        t.now = 3_600;
+        t.at("Catering", 6);
+        let refueled = t.latch.done()["Refueling"] / 1000;
+        let boarded = t.latch.done()["Boarding"] / 1000;
+        let due = |s: u64| t.t0 + Duration::from_secs(s + 3 * 3_600);
+        assert_eq!(t.latch.deadline(), Some(due(refueled)));
+        t.now = refueled + 3 * 3_600 - 1;
+        t.look();
+        assert_eq!(t.keys().len(), 3);
+        t.now = boarded + 3 * 3_600;
+        t.look();
+        assert_eq!(t.keys(), ["Catering"]);
+        // A GSX that still says completed does not bring it back.
+        t.at("Catering", 6);
+        t.now = 5 * 3_600;
+        t.look();
+        assert!(t.keys().is_empty());
+        assert_eq!(t.latch.deadline(), None);
     }
 
     #[test]

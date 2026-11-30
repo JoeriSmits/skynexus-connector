@@ -154,7 +154,8 @@ enum Judged {
 
 /// Whether the gate GSX's result names is the one asked for. GSX matches
 /// what it gets as its own gate search does, so it may take another gate.
-/// `uiName` may carry the area before the name ("Pier | Gate"). The short
+/// `uiName` may carry the area before the name ("Pier | Gate", or three
+/// spaces as in GSX's `uiNameWithParkingSystem`). The short
 /// `gate` ("H1" of "Gate H1") only counts when there is no fuller name.
 fn judge(result: &Value, asked: &str) -> Judged {
     let asked = asked.trim();
@@ -166,7 +167,7 @@ fn judge(result: &Value, asked: &str) -> Judged {
     };
     let (ui_gate, ui, short) = (name("uiGateName"), name("uiName"), name("gate"));
     let tail = |n: &str, t: &str, sep: &str| n.strip_suffix(t).is_some_and(|rest| rest.ends_with(sep));
-    let full = [ui_gate, ui, short].contains(&Some(asked)) || ui.is_some_and(|n| tail(n, asked, " | "));
+    let full = [ui_gate, ui, short].contains(&Some(asked)) || ui.is_some_and(|n| tail(n, asked, " | ") || tail(n, asked, "   "));
     let by_short = ui_gate.is_none() && ui.is_none() && short.is_some_and(|n| tail(asked, n, " "));
     match (ui_gate, ui, short) {
         (None, None, None) => Judged::Unknown,
@@ -509,6 +510,8 @@ mod tests {
             assert_eq!(args(&got).len(), 1, "and it is not asked for again");
             let (r, _) = run(vec![ok()], ask()).await;
             assert_eq!(r, done(), "without a name there is nothing to judge");
+            let (r, _) = run(vec![took(json!({"uiName":"H-Pier   Gate H1 "}))], ask()).await;
+            assert_eq!(r, done(), "the three-space form names the same gate");
             // The trimmed retry is judged the same way.
             let (r, got) = run(vec![no("not_found"), h(1)], ask()).await;
             assert_eq!((r, args(&got).len()), (done(), 2));

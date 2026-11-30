@@ -1,10 +1,10 @@
 //! The compact `gsx` block and `gsxParkings` list on the relay frames, and
 //! the emitter that decides when each one goes out. The wire shape and its
 //! caps follow the EFB parser (`src/lib/gsx/wire.ts`): a block over 1500
-//! bytes would be dropped there, a parkings list over 8 KB rejected, so
-//! both are trimmed here before they are sent.
+//! bytes would be dropped there, a gate list over 8 KB rejected, so a block
+//! is trimmed here, and a list that is too big is not sent.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -258,34 +258,48 @@ fn gate_name(s: &str) -> Option<String> {
     ok.then(|| t.to_string())
 }
 
-/// The gate names of GSX's airport, trimmed and capped to what the EFB
-/// accepts. A name over 24 UTF-16 units after trimming is left out, not
-/// cut, and so is a name more than one gate has: GSX could not tell which
-/// one is meant. None when there is no valid airport or no gate.
+/// What there is to send of GSX's gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateList {
+    /// No valid airport, or no gate.
+    Nothing,
+    List(GsxParkings),
+    /// More than the EFB accepts. Nothing is sent then: from a part of the
+    /// list the EFB could take the wrong gate for the only match.
+    TooBig {
+        apt: String,
+        names: usize,
+    },
+}
+
+/// The gate names of GSX's airport, trimmed, each as often as GSX has it, so
+/// the EFB sees a name that is ambiguous. A name over 24 UTF-16 units after
+/// trimming is left out, not cut.
+pub fn gate_list(state: &GsxState) -> GateList {
+    let Some(apt) = state.airport().and_then(icao) else {
+        return GateList::Nothing;
+    };
+    let names: Vec<String> = state.parkings().iter().filter_map(|n| gate_name(n)).collect();
+    if names.is_empty() {
+        return GateList::Nothing;
+    }
+    let p = GsxParkings { apt, names };
+    let bytes = serde_json::to_string(&p).map(|s| s.len()).unwrap_or(usize::MAX);
+    if p.names.len() > PARKINGS_MAX_NAMES || bytes > PARKINGS_MAX_BYTES {
+        return GateList::TooBig {
+            names: p.names.len(),
+            apt: p.apt,
+        };
+    }
+    GateList::List(p)
+}
+
+/// The gate list, when there is one to send.
 pub fn parkings(state: &GsxState) -> Option<GsxParkings> {
-    let apt = state.airport().and_then(icao)?;
-    let mut times: HashMap<&str, usize> = HashMap::new();
-    for n in state.parkings() {
-        *times.entry(n.trim()).or_default() += 1;
+    match gate_list(state) {
+        GateList::List(p) => Some(p),
+        GateList::Nothing | GateList::TooBig { .. } => None,
     }
-    let mut names: Vec<String> = state
-        .parkings()
-        .iter()
-        .filter(|n| times[n.trim()] == 1)
-        .filter_map(|n| gate_name(n))
-        .take(PARKINGS_MAX_NAMES)
-        .collect();
-    let mut p = GsxParkings { apt, names: vec![] };
-    loop {
-        p.names = names.clone();
-        let bytes = serde_json::to_string(&p).map(|s| s.len()).unwrap_or(usize::MAX);
-        if bytes <= PARKINGS_MAX_BYTES || names.is_empty() {
-            break;
-        }
-        let keep = names.len() - (names.len() / 10).max(1);
-        names.truncate(keep);
-    }
-    (!p.names.is_empty()).then_some(p)
 }
 
 /// Decides when the block and the gate list go on a frame.
@@ -596,24 +610,24 @@ mod tests {
     }
 
     #[test]
-    fn the_recordings_gate_list_has_no_name_twice() {
+    fn the_recordings_gate_list_has_every_name_as_often_as_gsx() {
         let mut st = GsxState::default();
         put(&mut st, &fixtures::board().handler_data());
         assert_eq!(st.parkings().len(), 284);
         let p = parkings(&st).unwrap();
-        // 12 names occur twice: 272 names, 260 of them once.
-        assert_eq!(p.names.len(), 260);
-        assert!(p.names.contains(&"Gate H1".to_string()));
-        assert!(!p.names.contains(&"Gate 16".to_string()), "two gates have it");
+        let want: Vec<&str> = st.parkings().iter().map(|n| n.trim()).collect();
+        assert_eq!(p.names, want, "in GSX's order");
+        let times = |n: &str| p.names.iter().filter(|x| *x == n).count();
+        assert_eq!((times("Gate H1"), times("Gate 16")), (1, 2));
         assert!(p.names.iter().all(|n| n == n.trim()));
         assert!(serde_json::to_string(&p).unwrap().len() <= PARKINGS_MAX_BYTES);
     }
 
     #[test]
-    fn a_name_twice_is_left_out_however_it_is_padded() {
+    fn a_name_twice_is_listed_twice_however_it_is_padded() {
         let names = [" D 7 ", "D 7", "D 8", "d 8"].map(String::from).to_vec();
         let p = parkings(&state_with(json!([]), names)).unwrap();
-        assert_eq!(p.names, ["D 8", "d 8"]);
+        assert_eq!(p.names, ["D 7", "D 7", "D 8", "d 8"]);
     }
 
     #[test]
@@ -728,16 +742,25 @@ mod tests {
     }
 
     #[test]
-    fn parkings_are_capped_by_count_and_bytes() {
-        let names: Vec<String> = (0..600).map(|i| format!("Stand {i}")).collect();
-        let p = parkings(&state_with(json!([]), names)).unwrap();
-        assert_eq!(p.names.len(), PARKINGS_MAX_NAMES);
-        // 400 names of 24 units are over 8 KB: some are dropped, none cut.
-        let long: Vec<String> = (0..400).map(|i| format!("{i:03}{}", "y".repeat(21))).collect();
-        let p = parkings(&state_with(json!([]), long)).unwrap();
-        assert!(p.names.len() < 400);
-        assert!(p.names.iter().all(|n| n.chars().count() == 24));
-        assert!(serde_json::to_string(&p).unwrap().len() <= PARKINGS_MAX_BYTES);
+    fn a_list_too_big_for_the_efb_is_no_list() {
+        let list = |n: usize, len: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("{i:03}{}", "y".repeat(len - 3))).collect();
+            let p = parkings(&state_with(json!([]), names));
+            if let Some(p) = &p {
+                assert_eq!(p.names.len(), n, "never a part of it");
+                assert!(serde_json::to_string(p).unwrap().len() <= PARKINGS_MAX_BYTES);
+            }
+            p.is_some()
+        };
+        assert!(list(400, 10));
+        assert!(!list(401, 10), "over 400 names");
+        // `{"apt":"EHAM","names":[]}` is 25 bytes, each name 24 + 3, one comma less.
+        assert!(list(302, 24));
+        assert!(!list(303, 24), "over 8 KB");
+        // Names that are left out do not count.
+        let mut names: Vec<String> = (0..400).map(|i| format!("D {i}")).collect();
+        names.extend((0..50).map(|_| "x".repeat(25)));
+        assert_eq!(parkings(&state_with(json!([]), names)).unwrap().names.len(), 400);
     }
 
     #[test]

@@ -79,8 +79,8 @@ While MSFS is connected, the connector looks for GSX Pro and reads its local Rem
 
 - **Health:** `POST /api/connector/gsx` with `{health: {code, connectorVersion, schema: 1, reading}}`, only when it changed. GSX's port answers before GSX runs and says so; that is `GSX_NOT_RUNNING`, and the socket is kept until GSX runs. There is no GSX version to report.
 - **Block:** `gsx: {v: 1, apt?, gate?, gateType?, svc: [{id, s, c}], pax?: {board, total}, cargo?: {done, total}, cargoPct?, done?, last?}`, at most 1500 bytes. `s` is GSX's raw state 1 to 7. `pax` and `cargo` come from Boarding's detail (passengers also from the sim's L:vars), `cargoPct` only exists as an L:var; GSX's progress text switches unit and is not used. GSX shows a service as completed for 10 s only, so `done` keeps when Boarding, Refueling and Catering were completed, until that turnaround is over.
-- **Gate names:** `gsxParkings: {apt, names}`, when the airport changes and every 60 s. A name two gates share, and one over 24 characters, is left out.
-- **Commands** from the account's own EFB, over the relay: `gsx.gate` (`gate.select` with `force: false`, which only prepares the gate), `gsx.simbrief` and `gsx.read`. Nothing else reaches GSX: no services, no pushback.
+- **Gate names:** `gsxParkings: {apt, names}`, when the airport changes and every 60 s. Each name as often as GSX has it, so the EFB sees which are ambiguous; one over 24 characters is left out. A list of more than 400 names or 8 KB is not sent at all.
+- **Commands** from the account's own EFB, over the relay: `gsx.gate` (`gate.select` with `force: false`, which only prepares the gate; an answer that names another gate is `wrong_gate`), `gsx.simbrief` and `gsx.read`. Nothing else reaches GSX: no services, no pushback.
 - **Messages are cut down on arrival** to the fields above (one can be 1.7 MB), and a malformed one changes nothing.
 - **Log:** one line per change, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, at most one a second. It stays on this computer.
 

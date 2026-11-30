@@ -34,6 +34,8 @@ pub const TIMEOUT: &str = "timeout";
 /// The gate is not one of GSX's parkings for its airport; GSX was not asked.
 pub const UNKNOWN_GATE: &str = "unknown_gate";
 
+/// More than one gate has this name; GSX was not asked. GSX's own code too.
+pub const AMBIGUOUS: &str = "ambiguous";
 /// GSX said ok, but to another gate than the one asked for.
 pub const WRONG_GATE: &str = "wrong_gate";
 /// GSX's code for a gate it does not know by that name.
@@ -104,13 +106,16 @@ pub fn refused(id: String, code: &str) -> CmdResult {
 }
 
 /// A `gsx.gate` must be exactly one of `shown` (the trimmed gate list the
-/// block carries, [`super::block::parkings`]), else `Err(unknown_gate)`.
+/// block carries, [`super::block::parkings`]), else `Err(unknown_gate)`; a
+/// name more than one of them has is `Err(ambiguous)`.
 /// The gate GSX is asked for is its own, untrimmed name from `raw`
 /// (GSX's parkings as it sent them). Other commands pass through.
 pub fn resolve_gate(id: &str, cmd: Cmd, shown: Option<&[String]>, raw: &[String]) -> Result<Cmd, CmdResult> {
     let Cmd::Gate(gate) = cmd else { return Ok(cmd) };
-    if !shown.is_some_and(|n| n.contains(&gate)) {
-        return Err(refused(id.to_string(), UNKNOWN_GATE));
+    match shown.map_or(0, |n| n.iter().filter(|n| **n == gate).count()) {
+        0 => return Err(refused(id.to_string(), UNKNOWN_GATE)),
+        1 => {}
+        _ => return Err(refused(id.to_string(), AMBIGUOUS)),
     }
     let original = raw.iter().find(|r| r.trim() == gate).cloned();
     Ok(Cmd::Gate(original.unwrap_or(gate)))
@@ -311,6 +316,15 @@ mod tests {
         assert_eq!(got, Ok(Cmd::Gate(" D 7 ".into())));
         let got = resolve_gate("c1", Cmd::Gate("D 8".into()), Some(&shown), &raw);
         assert_eq!(got, Ok(Cmd::Gate("D 8".into())));
+    }
+
+    #[test]
+    fn a_name_two_gates_have_is_ambiguous() {
+        let raw = [" Gate 1 ", "Gate 1 ", " Parking 1 "].map(String::from);
+        let shown = ["Gate 1", "Gate 1", "Parking 1"].map(String::from);
+        let ask = |g: &str| resolve_gate("c1", Cmd::Gate(g.into()), Some(&shown), &raw);
+        assert_eq!(ask("Gate 1"), Err(refused("c1".into(), "ambiguous")));
+        assert_eq!(ask("Parking 1"), Ok(Cmd::Gate(" Parking 1 ".into())));
     }
 
     /// A GSX that answers each command with the next of `answers` (then the

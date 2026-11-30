@@ -603,7 +603,7 @@ async fn golden_board() {
     }
     let lists: Vec<&Value> = frames.iter().filter_map(|v| v.get("gsxParkings")).collect();
     assert!(lists.len() > 20, "once a minute");
-    assert!(lists.iter().all(|p| p["names"].as_array().unwrap().len() == 260));
+    assert!(lists.iter().all(|p| p["names"].as_array().unwrap().len() == 284));
 }
 
 #[tokio::test(start_paused = true)]
@@ -667,7 +667,7 @@ async fn a_connection_to_a_gsx_that_runs_gets_everything_from_the_snapshot() {
         let feed = b.feed().expect("no block from a snapshot");
         assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
         assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
-        assert_eq!(feed.parkings.as_ref().unwrap().names.len(), 260);
+        assert_eq!(feed.parkings.as_ref().unwrap().names.len(), 284);
         let mut patched = a.feed().unwrap();
         // Only the patches saw Catering and Refueling get done.
         patched.block.done.clear();
@@ -1047,7 +1047,7 @@ async fn a_1_7_mb_handler_data_goes_through_the_socket() {
     assert!(big.to_string().len() > 1_700_000);
     r.send(&big).await;
     assert_eq!(r.block()["gate"], "Gate H1");
-    assert_eq!(r.feed().unwrap().parkings.unwrap().names.len(), 260);
+    assert_eq!(r.feed().unwrap().parkings.unwrap().names.len(), 284);
     // Also while a command waits for its answer.
     for _ in 0..3 {
         r.raw(Message::text(big.to_string()));
@@ -1092,10 +1092,33 @@ async fn a_gate_goes_to_gsx_as_gsx_has_it_and_its_answer_comes_back() {
     r.cmd("t2", "gsx.gate", json!({"gate":"Gate H2"})).await;
     r.last_is("t2", false, Some("not_found")).await;
     assert_eq!(r.commands().len(), 13);
-    // A name two gates have is not on the list, so GSX is not asked.
+    // Two gates have this name: GSX is not asked.
     r.cmd("t3", "gsx.gate", json!({"gate":"Gate 16"})).await;
-    r.last_is("t3", false, Some("unknown_gate")).await;
+    r.last_is("t3", false, Some("ambiguous")).await;
     assert_eq!(r.commands().len(), 13);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_airport_with_too_many_gates_sends_no_list_and_no_gate() {
+    let mut r = boarded(60_000).await;
+    let mut hd = fixtures::board().handler_data();
+    let parkings = hd["value"]["airport"]["parkings"].as_array_mut().unwrap();
+    let more: Vec<Value> = (0..200).map(|i| json!({"uiGateName":format!("X {i}")})).collect();
+    parkings.extend(more);
+    r.send(&hd).await;
+    assert_eq!(r.feed().unwrap().parkings, None);
+    assert_eq!(r.block()["gate"], "Gate H1", "the block goes on");
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c1", false, Some("unknown_gate")).await;
+    assert!(r.commands().is_empty());
+    let frame = frame_json(
+        &own(),
+        None,
+        &mut Emitter::default(),
+        r.feed().as_ref(),
+        std::time::Instant::now(),
+    );
+    assert!(!frame.contains("gsxParkings"));
 }
 
 #[tokio::test(start_paused = true)]

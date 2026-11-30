@@ -40,9 +40,10 @@
 //! - The relay's `cmd` messages ([`super::commands`]): `gsx.read` sets the
 //!   read switch until the next ticket; `gsx.gate` and `gsx.simbrief` run
 //!   in the read loop, one at a time, and their result rides on the blocks
-//!   as `last`. A gate GSX does not list is `unknown_gate`; nothing runs
-//!   while GSX is not read or not running.
+//!   as `last`. A gate GSX does not list is `unknown_gate`, one it lists twice
+//!   `ambiguous`; nothing runs while GSX is not read or not running.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -52,7 +53,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
-use super::block::{block, parkings, CmdResult, Emitter, GsxBlock, GsxParkings};
+use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
 use super::client::GsxClient;
 use super::commands::{execute, parse_cmd, refused, resolve_gate, Cmd, BUSY, NOT_READING};
 use super::detect::{classify, GsxCode};
@@ -280,6 +281,8 @@ struct Session {
     state: GsxState,
     last: Option<CmdResult>,
     timeline: Timeline,
+    /// Airports whose gate list is too big, already in the log.
+    too_big: HashSet<String>,
     polls_left: u8,
     next_poll: Option<Instant>,
 }
@@ -292,6 +295,7 @@ impl Session {
             state: GsxState::default(),
             last: None,
             timeline: Timeline::default(),
+            too_big: HashSet::new(),
             polls_left: 0,
             next_poll: None,
         };
@@ -391,7 +395,16 @@ impl Session {
         if let Some(line) = self.timeline.line(&block, now) {
             log::info!("{line}");
         }
-        let parkings = parkings(&self.state);
+        let parkings = match gate_list(&self.state) {
+            GateList::List(p) => Some(p),
+            GateList::Nothing => None,
+            GateList::TooBig { apt, names } => {
+                if self.too_big.insert(apt) {
+                    log::info!("gsx: no gate list for this airport: {names} gates are too many");
+                }
+                None
+            }
+        };
         publish(&self.cfg.out, Some(GsxFeed { block, parkings }));
     }
 
@@ -1282,7 +1295,7 @@ mod tests {
             assert_eq!(feed.block.apt.as_deref(), Some("EHAM"));
             assert_eq!(feed.block.gate.as_deref(), Some("Gate H1"));
             assert_eq!(feed.block.svc.len(), 12);
-            assert_eq!(feed.parkings.unwrap().names.len(), 260);
+            assert_eq!(feed.parkings.unwrap().names.len(), 284);
             quiet().await;
             assert_eq!(posts(&a).await.len(), 1, "no change, no post");
             assert_eq!(g.accepts.load(Ordering::SeqCst), 1, "no second socket");

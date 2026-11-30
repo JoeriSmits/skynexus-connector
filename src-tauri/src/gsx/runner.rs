@@ -637,20 +637,19 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         deliver(&mut pending, &reader);
         let next_detect = Instant::now() + t.detect_every;
         let wake = loop {
-            // In this order: a ticket before a command, which overrides it.
             tokio::select! {
-                biased;
+                _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
+                _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
+                _ = ended(&mut reader) => break Wake::ReaderEnded,
                 r = cfg.features.changed() => break if r.is_err() { Wake::Closed } else { Wake::Ticket },
                 r = cfg.credential.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
                 r = cfg.tray.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
                 r = cfg.sim.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
-                _ = ended(&mut reader) => break Wake::ReaderEnded,
-                _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
-                _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
                 c = cfg.cmds.recv(), if cmds_open => match c {
                     None => cmds_open = false,
                     Some(c) => {
-                        // A ticket that landed since the first arm was polled goes first too.
+                        // A ticket that is there already goes first, whichever arm
+                        // was picked: the command overrides it, not the other way.
                         let (_, new_ticket) = take_ticket(&mut cfg.features);
                         if new_ticket {
                             server_off = false;

@@ -26,7 +26,7 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 ## What stays on your computer
 
 - The device credential, in Windows Credential Manager or the macOS Keychain.
-- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services, the gates SkyNexus asked GSX for with GSX's answers (which name the gate), the status of its SimBrief plan, and when and why GSX stopped. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
+- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services, the gates SkyNexus asked GSX for, with GSX's airport, whether the aircraft was on the ground, and GSX's answers (which name the gate, or the gates it could be), the status of its SimBrief plan, and when and why GSX stopped. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
 - Its settings, and on Windows one entry in MSFS's `exe.xml` add-on list ("Start with MSFS").
 
 ## How to stop it

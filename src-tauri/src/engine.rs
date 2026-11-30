@@ -150,6 +150,8 @@ pub struct Engine {
     sim_extras: watch::Sender<sim::SimExtras>,
     /// The connected sim while a flight is loaded, and since when it is lost.
     sim_link: watch::Sender<SimLink>,
+    /// `own.onGround` of the last frame; None without a flight.
+    on_ground: watch::Sender<Option<bool>>,
     /// `(features.gsx, features.gsxRead)` of every ticket; None until the
     /// first ticket, so GSX is neither read nor posted before one.
     gsx_features: watch::Sender<Option<(bool, bool)>>,
@@ -196,6 +198,7 @@ impl Engine {
             aircraft: watch::channel(None).0,
             sim_extras: watch::channel(sim::SimExtras::default()).0,
             sim_link: watch::channel(SimLink::default()).0,
+            on_ground: watch::channel(None).0,
             gsx_features: watch::channel(None).0,
             read_gsx: watch::channel(true).0,
             gsx: watch::channel(None).0,
@@ -301,6 +304,7 @@ impl Engine {
         let aircraft = self.aircraft.clone();
         let sim_extras = self.sim_extras.clone();
         let sim_link = self.sim_link.clone();
+        let (on_ground, no_ground) = (self.on_ground.clone(), self.on_ground.clone());
         let gsx = self.gsx.subscribe();
         let relay = self.relay_state.subscribe();
         let mut gsx_emitter = Emitter::default();
@@ -313,6 +317,8 @@ impl Engine {
                     &stop,
                     |f: &Frame, hz: u32| {
                         let tl = tl.borrow().clone();
+                        let ground = Some(f.own.on_ground);
+                        on_ground.send_if_modified(|cur| std::mem::replace(cur, ground) != ground);
                         // Only frames that reach the relay spend the GSX emitter: one built while
                         // the relay is down may be replaced in the slot before it is sent.
                         let sending = !offline && *relay.borrow() == RelayState::Connected;
@@ -342,6 +348,7 @@ impl Engine {
                         let connected = matches!(s, SimState::Connected { .. });
                         if !connected {
                             frames.send_replace(None);
+                            no_ground.send_replace(None);
                         }
                         sim_link.send_if_modified(|cur| {
                             let next = cur.after(&s, tokio::time::Instant::now());
@@ -430,6 +437,7 @@ impl Engine {
             features: self.gsx_features.subscribe(),
             tray: self.read_gsx.subscribe(),
             sim: self.sim_link.subscribe(),
+            on_ground: self.on_ground.subscribe(),
             extras: self.sim_extras.subscribe(),
             probe,
             posted_file,
@@ -735,6 +743,7 @@ mod tests {
             rt.handle().clone(),
         );
         let mut frames = engine.frames.subscribe();
+        let mut on_ground = engine.on_ground.subscribe();
         engine.start();
         let mut rx = engine.status();
         rt.block_on(async {
@@ -752,6 +761,8 @@ mod tests {
             .unwrap();
         });
         assert!(engine.frames.borrow().is_none(), "no stale frame left for a reconnect");
+        assert!(on_ground.has_changed().unwrap(), "a frame said so");
+        assert_eq!(*on_ground.borrow_and_update(), None, "and it is gone with the sim");
         engine.shutdown();
     }
 

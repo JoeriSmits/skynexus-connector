@@ -180,7 +180,10 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
         };
         if v.contains(['*', '?']) {
             out.unused.push((field, "a pattern"));
-        } else if others.iter().any(|q| answers_to(q, v, field != "uiGateName")) {
+        } else if others
+            .iter()
+            .any(|q| digits_mean(q, v) || answers_to(q, v, field != "uiGateName"))
+        {
             out.unused.push((field, NOT_UNIQUE));
         } else {
             out.add(field, json!(v));
@@ -210,19 +213,28 @@ fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
     if names.iter().flatten().any(|n| *n == v) {
         return true;
     }
-    if let (Some(b), Some(n)) = (&names[2], p.number) {
-        if v == format!("{b}{n}") || v == format!("{b} {n}") {
+    if let (Some(b), Some(n)) = (&names[2], p.number.filter(|n| *n != 0)) {
+        // A `bglName` that ends in its number is the whole name already.
+        let last = b.rsplit(|c: char| !c.is_ascii_digit()).next();
+        let whole = last.is_some_and(|d| d.parse() == Ok(n));
+        if !whole && (v == format!("{b}{n}") || v == format!("{b} {n}")) {
             return true;
         }
     }
     tail && names[0].as_deref().is_some_and(|n| n.ends_with(&v))
 }
 
+/// Whether the text `v` is only digits, and those may be the number of `p`.
+fn digits_mean(p: &Parking, v: &str) -> bool {
+    v.trim().parse().is_ok_and(|n| may_have_number(p, n))
+}
+
 /// Whether `p` has the number `n`, or does not say its number and has `n` in
-/// one of its names.
+/// one of its names (the area before the name does not count).
 fn may_have_number(p: &Parking, n: u32) -> bool {
     let named = |t: &String| {
-        let mut runs = t.split(|c: char| !c.is_ascii_digit());
+        let name = t.rsplit(" | ").next().unwrap_or(t);
+        let mut runs = name.split(|c: char| !c.is_ascii_digit());
         runs.any(|run| run.parse() == Ok(n))
     };
     match p.number {
@@ -236,6 +248,17 @@ pub fn brief(v: &Value, max: usize) -> String {
     v.to_string().chars().take(max).collect()
 }
 
+/// The names of the parkings a refusal says it could be.
+fn candidates(result: &Value) -> Option<Value> {
+    let list = result.get("error")?.get("candidates")?.as_array()?;
+    let name = |c: &Value| {
+        ["uiName", "gate"]
+            .iter()
+            .find_map(|k| c.get(*k)?.as_str().map(String::from))
+    };
+    Some(json!(list.iter().filter_map(name).collect::<Vec<_>>()))
+}
+
 /// GSX's answer to `what`, in the log: of an ok its code and its gate.
 fn log_answer(what: &str, r: &Result<CommandResult, CommandError>) {
     match r {
@@ -244,7 +267,14 @@ fn log_answer(what: &str, r: &Result<CommandResult, CommandError>) {
             let (code, gate) = (brief(of("code"), LOG_VALUE), brief(of("gate"), LOG_GATE));
             log::info!("gsx: {what}: ok, code {code}, gate {gate}");
         }
-        Ok(r) => log::info!("gsx: {what}: {}", r.code.as_deref().unwrap_or("refused without a code")),
+        Ok(r) => {
+            let code = r.code.as_deref().unwrap_or("refused without a code");
+            let of = match candidates(&r.raw) {
+                Some(names) => format!(", candidates {}", brief(&names, LOG_GATE)),
+                None => String::new(),
+            };
+            log::info!("gsx: {what}: {code}{of}");
+        }
         Err(e) => log::info!("gsx: {what}: no result ({e})"),
     }
 }
@@ -266,12 +296,15 @@ fn answer(id: &str, r: &Result<CommandResult, CommandError>) -> CmdResult {
 
 /// Asks GSX once for `gate` and waits for its result (3 s). GSX's own error
 /// code is passed on; no answer in time is `timeout`, a GSX that stopped or a
-/// socket that failed meanwhile `not_reading`.
-pub async fn select(client: &mut GsxClient, id: &str, gate: &str, t: &Try) -> CmdResult {
+/// socket that failed meanwhile `not_reading`. `ground` goes in the log.
+pub async fn select(client: &mut GsxClient, id: &str, gate: &str, t: &Try, ground: &str) -> CmdResult {
     let r = client
         .command("gate.select", json!({ "gate": t.value, "force": false }))
         .await;
-    log_answer(&format!("gate.select {} {}", t.field, brief(&t.value, LOG_VALUE)), &r);
+    log_answer(
+        &format!("gate.select {} {}, {ground}", t.field, brief(&t.value, LOG_VALUE)),
+        &r,
+    );
     if let Ok(r) = r.as_ref().map_err(|_| ()) {
         match judge(&r.raw, gate) {
             _ if !r.ok => {}
@@ -517,6 +550,70 @@ mod tests {
         assert_eq!(asks("Gate 16", list), Err(AMBIGUOUS));
     }
 
+    /// How many of these parkings can be asked for.
+    fn asked_of(list: Vec<Value>) -> usize {
+        let all = gates(json!(list));
+        let names = shown(&all);
+        names.iter().filter(|n| plan(n, Some(&names), &all).is_ok()).count()
+    }
+
+    #[test]
+    fn a_bgl_name_that_has_its_number_is_not_glued_to_it_again() {
+        for with_ui in [true, false] {
+            let of = |kind: &str, n: u32| {
+                let name = format!("{kind} {n}");
+                let mut p = json!({"uiGateName":format!(" {name} "),"bglName":name,"number":n});
+                if with_ui {
+                    p["uiName"] = json!(format!("Apron {} | {name} ", n % 4));
+                }
+                p
+            };
+            let list = ["Gate", "Parking"].iter().flat_map(|k| (1..=40).map(move |n| of(k, n)));
+            assert_eq!(asked_of(list.collect()), 80, "{with_ui}");
+        }
+        let zero = |n: u32| json!({"uiGateName":format!("Gate {n}"),"bglName":format!("Gate {n}"),"number":0});
+        assert_eq!(asked_of((1..=15).map(zero).collect()), 15);
+        let padded = |n: u32| json!({"uiGateName":format!("Gate {n:02}"),"bglName":format!("Gate {n:02}"),"number":n});
+        assert_eq!(asked_of((1..=40).map(padded).collect()), 40);
+        // Its last digit is not its number: GSX may put it behind it.
+        let list = json!([{"uiGateName":"Gate 111"},{"uiGateName":"x","bglName":"Gate 11","number":1}]);
+        assert_eq!(asks("Gate 111", list), Err(AMBIGUOUS));
+    }
+
+    #[test]
+    fn digits_alone_are_not_sent_when_they_could_be_another_parkings_number() {
+        let other = |o: Value| {
+            asks(
+                "16",
+                json!([{"uiGateName":" 16 ","uiName":"North | 16","bglName":"016"}, o]),
+            )
+        };
+        let fields = |r: Result<Vec<(&'static str, Value)>, _>| {
+            let mut f: Vec<_> = r.unwrap().into_iter().map(|(f, _)| f).collect();
+            f.dedup();
+            f
+        };
+        assert_eq!(
+            fields(other(json!({"uiGateName":"17","number":17}))),
+            ["uiGateName", "uiName", "bglName"]
+        );
+        for o in [json!({"uiGateName":"B","number":16}), json!({"uiGateName":"Ramp 16"})] {
+            assert_eq!(fields(other(o.clone())), ["uiName"], "{o}");
+        }
+        // The number in an area's name is not the parking's.
+        let o = json!({"uiGateName":"17","uiName":"Apron 16 | 17"});
+        assert_eq!(fields(other(o)), ["uiGateName", "uiName", "bglName"]);
+        let stands = |n: u32| json!({"uiGateName":format!("{n}"),"uiName":format!("Apron {} | {n}", n % 4)});
+        assert_eq!(asked_of((1..=40).map(stands).collect()), 40);
+        // And GSX's answer is judged as any other.
+        let alone = json!([{"uiGateName":"16","number":16}]);
+        assert_eq!(
+            asks("16", alone),
+            Ok(vec![("uiGateName", json!("16")), ("number", json!(16))])
+        );
+        assert_eq!(judge(&took(json!({"uiGateName":"Gate 17"})), "16"), Judged::Other);
+    }
+
     #[test]
     fn a_wildcard_is_never_sent() {
         for name in ["Gate *", "Gate 1?", "*"] {
@@ -614,7 +711,7 @@ mod tests {
     async fn run(answers: Vec<Value>) -> (CmdResult, Arc<Mutex<Vec<Value>>>) {
         let (port, got) = gsx(answers).await;
         let mut c = client(port).await;
-        (select(&mut c, "c1", "Gate H1", &by_name(" Gate H1 ")).await, got)
+        (select(&mut c, "c1", "Gate H1", &by_name(" Gate H1 "), "x").await, got)
     }
 
     fn done() -> CmdResult {
@@ -645,7 +742,7 @@ mod tests {
                 field: "number",
                 value: json!(16),
             };
-            let r = select(&mut client(port).await, "c1", "Gate 16", &t).await;
+            let r = select(&mut client(port).await, "c1", "Gate 16", &t, "x").await;
             assert_eq!(r, done());
             assert_eq!(args(&got), [json!({"gate":16,"force":false})]);
         })
@@ -756,7 +853,7 @@ mod tests {
                 for value in [json!("H-Pier | Gate H1"), json!("Stand X"), json!(1)] {
                     let (port, _got) = gsx(vec![h(n)]).await;
                     let t = Try { field: "x", value };
-                    let r = select(&mut client(port).await, "c1", "Gate H1", &t).await;
+                    let r = select(&mut client(port).await, "c1", "Gate H1", &t, "x").await;
                     assert_eq!(r, want, "{t:?}");
                 }
             }

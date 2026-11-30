@@ -35,7 +35,7 @@
 //!   port refuses), back to 2 s after one of 60 s.
 //!   What got done ([`Latch`]) outlives the socket, MSFS without a flight
 //!   for less than 5 minutes, and a lost connection to MSFS when the flight
-//!   is back within 60 s; another sim or account forgets it.
+//!   is back within 90 s; another sim or account forgets it.
 //! - A 503 `disabled` stops posting until the next ticket; a 401 until the
 //!   credential changes; a 400 is not resent for the same health. Any other
 //!   failure (404, 5xx, network) holds that health for 30 s, doubling to
@@ -107,7 +107,7 @@ const REDIAL_FOR: Duration = Duration::from_secs(120);
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
 /// And one whose connection is lost this long, until a flight is loaded
 /// again: an MSFS that crashed and came back at the same gate is not ready.
-const MSFS_LOST: Duration = Duration::from_secs(60);
+const MSFS_LOST: Duration = Duration::from_secs(90);
 
 /// The time now in epoch ms, for the times on the block.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -217,6 +217,8 @@ pub struct GsxRunnerCfg {
     /// The tray's "Read GSX".
     pub tray: watch::Receiver<bool>,
     pub sim: watch::Receiver<SimLink>,
+    /// Whether the aircraft is on the ground, for the log; None without frames.
+    pub on_ground: watch::Receiver<Option<bool>>,
     /// GSX L:vars from MSFS.
     pub extras: watch::Receiver<SimExtras>,
     pub probe: GsxProbe,
@@ -329,6 +331,7 @@ enum Ask {
 
 /// What the runner gives every read loop.
 struct Reading {
+    on_ground: watch::Receiver<Option<bool>>,
     extras: watch::Receiver<SimExtras>,
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
@@ -466,6 +469,22 @@ impl Session {
         Ask::Nothing
     }
 
+    /// Lets the latch see the state.
+    fn observe(&self) {
+        if self.shows() {
+            lock(&self.cfg.latch).observe(&self.state, Instant::now(), (self.cfg.clock)());
+        }
+    }
+
+    /// Where the aircraft is, for the log.
+    fn ground(&self) -> &'static str {
+        match *self.cfg.on_ground.borrow() {
+            Some(true) => "on the ground",
+            Some(false) => "in the air",
+            None => "ground unknown",
+        }
+    }
+
     /// Puts the state on the frames, or nothing while GSX does not run or
     /// has not said anything yet.
     fn publish(&mut self) {
@@ -474,11 +493,8 @@ impl Session {
             return;
         }
         let now = Instant::now();
-        let done = {
-            let mut latch = lock(&self.cfg.latch);
-            latch.observe(&self.state, now, (self.cfg.clock)());
-            latch.done()
-        };
+        self.observe();
+        let done = lock(&self.cfg.latch).done();
         let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &done);
         if let Some(line) = self.timeline.line(&block, now) {
             log::info!("{line}");
@@ -548,11 +564,13 @@ async fn ask(client: &mut GsxClient, what: Ask) -> Result<(), Over> {
     sent.map_err(|e| Over::Ended(format!("socket: cannot send ({e})")))
 }
 
-/// Takes a message; a GSX that stops with it is in the log with what was sent
+/// Takes a message, what got done with it too (more may come before the next
+/// block is published); a GSX that stops with it is in the log with what was sent
 /// before that.
 fn take(client: &GsxClient, s: &mut Session, msg: Msg) -> Ask {
     let ran = s.runs();
     let what = s.on_msg(msg);
+    s.observe();
     if ran && !s.runs() {
         log::info!("gsx: last sent to GSX: {}", client.last_sent());
     }
@@ -672,21 +690,25 @@ async fn ask_gate(
     id: &str,
     gate: &str,
 ) -> Result<CmdResult, Over> {
+    let asked = {
+        let (name, apt) = (brief(&json!(gate), LOG_VALUE), s.state.airport().unwrap_or("-"));
+        format!("gsx.gate {name} at {apt}, {}", s.ground())
+    };
     let first = match s.plan(gate) {
         Ok(p) => p,
         Err(code) => {
-            log::info!("gsx: gsx.gate: GSX not asked ({code})");
+            log::info!("gsx: {asked}: GSX not asked ({code})");
             return Ok(refused(id.to_string(), code));
         }
     };
     let n = s.state.parkings().len();
-    log::info!("gsx: gsx.gate: {n} parkings{}", first.unused_text());
+    log::info!("gsx: {asked}: {n} parkings{}", first.unused_text());
     let (started, airport) = (Instant::now(), s.state.airport().map(str::to_string));
     let mut tries = first.tries;
     let mut tried: Vec<Try> = vec![];
     let mut last = refused(id.to_string(), NOT_FOUND);
     while let Some(t) = tries.into_iter().find(|t| !tried.contains(t)) {
-        last = wait(select(client, id, gate, &t), s, cmds).await?;
+        last = wait(select(client, id, gate, &t, s.ground()), s, cmds).await?;
         tried.push(t);
         if last.code.as_deref() != Some(NOT_FOUND) {
             break;
@@ -930,7 +952,8 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         let gone_for_good = match sim {
             Some(SimKind::Msfs) => {
                 let over = |t0: Option<Instant>, d| t0.is_some_and(|t0: Instant| t0.elapsed() >= d);
-                over(away_since.take(), MSFS_AWAY) || over(lost_since.take(), MSFS_LOST)
+                let (away, lost) = (away_since.take(), lost_since.take());
+                over(away, MSFS_AWAY) || over(lost, MSFS_LOST)
             }
             Some(_) => true,
             None => {
@@ -978,6 +1001,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                 let (tx, rx) = mpsc::channel(READER_QUEUE);
                                 let (running_tx, running) = watch::channel(running);
                                 let reading = Reading {
+                                    on_ground: cfg.on_ground.clone(),
                                     extras: cfg.extras.clone(),
                                     out: out.clone(),
                                     latch: latch.clone(),
@@ -1383,6 +1407,7 @@ mod tests {
             features: features_rx,
             tray: tray_rx,
             sim: sim_rx,
+            on_ground: watch::channel(None).1,
             extras: extras_rx,
             probe: GsxProbe {
                 installed: Arc::new(move || installed),

@@ -141,6 +141,7 @@ struct Rig {
     features: watch::Sender<Option<(bool, bool)>>,
     sim: watch::Sender<SimLink>,
     extras: watch::Sender<SimExtras>,
+    on_ground: watch::Sender<Option<bool>>,
     cmds: mpsc::Sender<(Instant, Value)>,
     app: MockServer,
     /// When it dialled, in virtual seconds.
@@ -197,6 +198,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         couatl_started: couatl,
         ..SimExtras::default()
     });
+    let (on_ground, on_ground_rx) = watch::channel(Some(true));
     let (cmds, cmds_rx) = mpsc::channel(16);
     let t0 = Instant::now();
     let dials = Arc::new(Mutex::new(Vec::new()));
@@ -206,6 +208,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         features: features_rx,
         tray: tray_rx,
         sim: sim_rx,
+        on_ground: on_ground_rx,
         extras: extras_rx,
         probe: GsxProbe {
             installed: Arc::new(|| true),
@@ -228,6 +231,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         features,
         sim,
         extras,
+        on_ground,
         cmds,
         app,
         dials,
@@ -965,7 +969,7 @@ async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_simulator_forgets_what_got_done_after_60_s() {
+async fn a_lost_simulator_forgets_what_got_done_after_90_s() {
     // What the sim driver said, through the link the engine keeps.
     let say = |r: &Rig, s: SimState| {
         let next = r.sim.borrow().after(&s, Instant::now());
@@ -983,20 +987,20 @@ async fn a_lost_simulator_forgets_what_got_done_after_60_s() {
     };
     let lost = |r: &Rig| say(r, SimState::Searching);
     assert_eq!(done_after(0, lost, flight).await, 3);
-    assert_eq!(done_after(59, lost, flight).await, 3);
-    assert_eq!(done_after(60, lost, flight).await, 0);
+    assert_eq!(done_after(89, lost, flight).await, 3);
+    assert_eq!(done_after(90, lost, flight).await, 0);
     assert_eq!(done_after(250, |r| say(r, menu()), flight).await, 3, "the menus");
-    // A crash: MSFS is back within the minute, in its menus, and the flight
+    // A crash: MSFS is back within the 90 s, in its menus, and the flight
     // takes longer.
     let crash = |r: &Rig| {
         lost(r);
         say(r, menu());
     };
-    assert_eq!(done_after(59, crash, flight).await, 3);
-    assert_eq!(done_after(60, crash, flight).await, 0);
-    // First the menus, then the crash: the 60 s start there.
+    assert_eq!(done_after(89, crash, flight).await, 3);
+    assert_eq!(done_after(90, crash, flight).await, 0);
+    // First the menus, then the crash: the 90 s start there.
     let f = fixtures::board();
-    for (secs, want) in [(59, 3), (60, 0)] {
+    for (secs, want) in [(89, 3), (90, 0)] {
         let mut r = boarded(1_400_000).await;
         say(&r, menu());
         r.until("no block", |r| r.feed().is_none()).await;
@@ -1013,6 +1017,38 @@ async fn a_lost_simulator_forgets_what_got_done_after_60_s() {
         r.until("a block", |r| r.feed().is_some()).await;
         let done = r.block()["done"].as_object().map_or(0, |d| d.len());
         assert_eq!(done, want, "{secs}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loss_of_before_does_not_count_the_next_time() {
+    let f = fixtures::board();
+    let mut r = boarded(1_400_000).await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_400_000));
+    // Away and lost for long, then the menus for a moment.
+    for (secs, lost) in [(400, true), (10, false)] {
+        let since = lost.then(Instant::now);
+        let _ = r.sim.send_replace(SimLink {
+            kind: None,
+            lost: since,
+        });
+        r.until("no block", |r| r.feed().is_none()).await;
+        r.conn = None;
+        r.pass(secs).await;
+        real_ms(20).await;
+        let _ = r.sim.send_replace(SimLink::flying(SimKind::Msfs));
+        r.accept_within(0).await;
+        r.raw(Message::text(hello(true).to_string()));
+        r.until("a block", |r| r.feed().is_some()).await;
+        r.settle().await;
+        if lost {
+            assert_eq!(r.block().get("done"), None);
+            for s in [5, 6, 1] {
+                let m = json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Refueling","stateRaw":s}]});
+                r.send(&m).await;
+            }
+        }
+        assert!(r.block().get("done").is_some(), "{secs}");
     }
 }
 
@@ -1257,7 +1293,7 @@ async fn a_gate_is_asked_for_by_every_identifier_until_gsx_finds_it() {
         for (i, l) in of.iter().enumerate() {
             let want = if i < n { "not_found" } else { "ok, code \"ok\", gate {" };
             assert!(
-                l.starts_with(&format!("gsx: gate.select {}: {want}", ALL_TRIES[i])),
+                l.starts_with(&format!("gsx: gate.select {}, on the ground: {want}", ALL_TRIES[i])),
                 "{l}"
             );
         }
@@ -1286,7 +1322,7 @@ async fn any_other_answer_ends_the_tries() {
         r.last_is("c1", false, Some(code)).await;
         assert_eq!(r.gates().len(), 3, "{code}");
         let log = fixtures::logged();
-        let want = format!("gsx: gate.select {}: {code}", ALL_TRIES[2]);
+        let want = format!("gsx: gate.select {}, on the ground: {code}", ALL_TRIES[2]);
         assert!(log.contains(&want), "{log:#?}");
     }
     // An ok to another gate, whatever it was asked by.
@@ -1310,12 +1346,13 @@ async fn the_log_says_which_identifiers_there_were_and_why_gsx_was_not_asked() {
     fixtures::capture_log();
     r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
     r.last_is("c1", true, None).await;
-    let want = "gsx: gsx.gate: 284 parkings; bglName absent; number absent".to_string();
+    let want =
+        "gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: 284 parkings; bglName absent; number absent".to_string();
     assert_eq!(fixtures::logged()[0], want);
     for (gate, code) in [("Gate 16", "ambiguous"), ("Gate XX", "unknown_gate")] {
         r.cmd("c2", "gsx.gate", json!({ "gate": gate })).await;
         r.last_is("c2", false, Some(code)).await;
-        let want = format!("gsx: gsx.gate: GSX not asked ({code})");
+        let want = format!("gsx: gsx.gate \"{gate}\" at EHAM, on the ground: GSX not asked ({code})");
         assert_eq!(fixtures::logged().last(), Some(&want));
     }
     assert_eq!(r.commands().len(), 1);
@@ -1392,9 +1429,81 @@ async fn no_answer_ends_the_tries() {
     r.pass(4).await;
     r.last_is("c1", false, Some("timeout")).await;
     assert_eq!(r.gates().len(), 2);
-    let want = format!("gsx: gate.select {}: no result (timeout)", ALL_TRIES[1]);
+    let want = format!("gsx: gate.select {}, on the ground: no result (timeout)", ALL_TRIES[1]);
     let log = fixtures::logged();
     assert!(log.contains(&want), "{log:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_try_says_whether_the_aircraft_is_on_the_ground() {
+    for (on, want) in [
+        (Some(true), "on the ground"),
+        (Some(false), "in the air"),
+        (None, "ground unknown"),
+    ] {
+        let mut r = boarded(60_000).await;
+        r.on_ground.send_replace(on);
+        fixtures::capture_log();
+        r.cmd("c1", "gsx.gate", json!({"gate":"Gate XX"})).await;
+        r.last_is("c1", false, Some("unknown_gate")).await;
+        r.brain.lock().unwrap().answers = VecDeque::from([not_found(), Value::Null]);
+        r.cmd("c2", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.until("two tries", |r| r.gates().len() == 2).await;
+        // It lands while the second waits: that one was asked before it.
+        r.on_ground.send_replace(Some(true));
+        r.pass(4).await;
+        r.last_is("c2", false, Some("timeout")).await;
+        let log = fixtures::logged();
+        let of: Vec<&String> = log
+            .iter()
+            .filter(|l| l.contains("gsx.gate") || l.contains("gate.select"))
+            .collect();
+        assert_eq!(of.len(), 4, "{log:#?}");
+        assert!(of.iter().all(|l| l.contains(&format!(", {want}: "))), "{of:#?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ambiguous_answer_is_logged_with_its_candidates() {
+    let c = |n: u32| json!({"uiName":format!("Pier {n} | Gate H2 "),"gate":"H2","number":n,"bglName":"secret"});
+    let mut list: Vec<Value> = vec![c(1), json!({"gate":"H2"}), json!({"number":7}), json!(8)];
+    list.extend((10..60).map(c));
+    let no = json!({"v":1,"type":"result","ok":false,"error":{"code":"ambiguous","candidates":list}});
+    let mut r = asked(vec![no]).await;
+    r.last_is("c1", false, Some("ambiguous")).await;
+    let log = fixtures::logged();
+    let line = log.iter().find(|l| l.contains("candidates")).unwrap();
+    let want = "gsx: gate.select uiGateName \" Gate H2 \", on the ground: ambiguous, candidates [\"Pier 1 | Gate H2 \",\"H2\",\"Pier 10";
+    assert!(line.starts_with(want), "{line}");
+    assert!(!line.contains("secret") && line.len() < 450, "{line}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completion_between_two_tries_is_not_lost() {
+    let refuel = |s: u8| json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Refueling","stateRaw":s}]});
+    for queued in [true, false] {
+        let mut r = boarded(60_000).await;
+        r.send(&refuel(5)).await;
+        assert_eq!(r.block().get("done"), None);
+        r.brain.lock().unwrap().answers = VecDeque::from([Value::Null]);
+        let verb = if queued { "gsx.simbrief" } else { "gsx.gate" };
+        r.cmd("c1", verb, json!({"gate":"Gate H2"})).await;
+        r.until("c1 at GSX", |r| r.commands().len() == 1).await;
+        let mut no = not_found();
+        no["id"] = r.commands()[0]["id"].clone();
+        // Completed and available again, both before GSX's answer.
+        for m in [refuel(6), refuel(1), no] {
+            r.raw(Message::text(m.to_string()));
+        }
+        let (ok, code) = if queued {
+            (false, Some("not_found"))
+        } else {
+            (true, None)
+        };
+        r.last_is("c1", ok, code).await;
+        assert_eq!(r.svc("Refueling")["s"], 1);
+        assert!(r.block()["done"]["Refueling"].is_u64(), "{queued}");
+    }
 }
 
 /// The log lines about a GSX that stops.

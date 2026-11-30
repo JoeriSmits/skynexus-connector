@@ -583,10 +583,14 @@ async fn golden_board() {
     );
     assert_eq!(at(440_000).get("done"), None);
 
-    // Pushback: the others bypassed, what got done kept.
+    // Pushback requested: the others bypassed, what got done kept. Gone once
+    // it moves.
+    let asked = at(1_500_000);
+    assert_eq!((state(asked, "Departure"), state(asked, "Boarding")), (4, 3));
+    assert_eq!(asked["done"], done);
     let end = at(1_530_000);
     assert_eq!((state(end, "Departure"), state(end, "Boarding")), (5, 3));
-    assert_eq!(end["done"], done);
+    assert_eq!(end.get("done"), None);
 
     for v in frames.iter().filter_map(|v| v.get("gsx")) {
         assert!(v.get("ver").is_none() && v.get("cargoPct").is_none());

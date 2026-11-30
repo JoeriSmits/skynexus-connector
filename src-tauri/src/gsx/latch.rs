@@ -21,6 +21,7 @@ const BOARDING: &str = "Boarding";
 const DEBOARDING: &str = "Deboarding";
 const REFUELING: &str = "Refueling";
 const CATERING: &str = "Catering";
+const DEPARTURE: &str = "Departure";
 
 #[derive(Debug, Default)]
 pub struct Latch {
@@ -90,12 +91,14 @@ impl Latch {
                 self.done.clear();
             }
         }
-        // Deboarding first: it ends the turnaround before.
-        for id in [DEBOARDING, BOARDING, REFUELING, CATERING] {
+        // Deboarding first: it ends the turnaround before. Departure last: it
+        // ends this one.
+        for id in [DEBOARDING, BOARDING, REFUELING, CATERING, DEPARTURE] {
             let Some(s) = st.service(id) else { continue };
             let before = self.seen.insert(id, s.state).unwrap_or(0);
             let starts = matches!(s.state, 4 | 5) && !active(before);
-            if id == DEBOARDING && starts {
+            let leaves = matches!(s.state, 5..=7) && !matches!(before, 5..=7);
+            if (id == DEBOARDING && starts) || (id == DEPARTURE && leaves) {
                 self.done.clear();
             }
             if id == BOARDING {
@@ -116,7 +119,7 @@ impl Latch {
             }
             let completed = s.state == 6 && before != 6;
             let full = id != BOARDING || (self.pax_full != Some(false) && self.cargo_full != Some(false));
-            if completed && full && id != DEBOARDING {
+            if completed && full && !matches!(id, DEBOARDING | DEPARTURE) {
                 self.done.insert(id, epoch_ms);
             }
         }
@@ -283,6 +286,27 @@ mod tests {
         t.svc(both(5));
         assert_eq!(t.svc(both(6)), ["Refueling"]);
         assert_eq!(t.svc(both(1)), ["Refueling"]);
+    }
+
+    #[test]
+    fn a_departure_that_moves_clears_all_and_one_requested_does_not() {
+        for state in [5, 6, 7] {
+            let mut t = T::full();
+            assert_eq!(t.at("Departure", 4).len(), 3, "requested");
+            assert!(t.at("Departure", state).is_empty(), "{state}");
+        }
+        // Only when it enters: what completes after that is of the next one.
+        let mut t = T::full();
+        t.at("Departure", 5);
+        let both = |cat: u8| json!([{"id":"Departure","stateRaw":5},{"id":"Catering","stateRaw":cat}]);
+        t.svc(both(5));
+        assert_eq!(t.svc(both(6)), ["Catering"]);
+        assert_eq!(t.at("Departure", 1), ["Catering"]);
+        // In one message with a completion, the departure wins.
+        let mut t = T::new();
+        t.at("Boarding", 5);
+        let last = json!([{"id":"Departure","stateRaw":5},{"id":"Boarding","stateRaw":6}]);
+        assert!(t.svc(last).is_empty());
     }
 
     #[test]

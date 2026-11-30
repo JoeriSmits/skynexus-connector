@@ -29,7 +29,8 @@
 //!   current block and gate list go on `out` for the frame builder
 //!   ([`frame_json`]). Only the read loop subscribes (to `state`). A socket
 //!   that drops, the subscription included, is redialled after 2 s, doubling
-//!   to 30 s while sessions keep dropping, back to 2 s after one of 60 s.
+//!   to 30 s while sessions keep dropping (or, for the first 2 minutes, the
+//!   port refuses), back to 2 s after one of 60 s.
 //!   What got done ([`Latch`]) outlives the socket, and MSFS in its menus
 //!   or gone for less than 5 minutes; another sim or account forgets it.
 //! - A 503 `disabled` stops posting until the next ticket; a 401 until the
@@ -56,7 +57,7 @@ use tokio::time::{sleep_until, Instant};
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
 use super::client::GsxClient;
 use super::commands::{execute, parse_cmd, refused, resolve_gate, Cmd, BUSY, NOT_READING};
-use super::detect::{classify, GsxCode};
+use super::detect::{classify, GsxCode, Hello};
 use super::latch::Latch;
 use super::msg::Msg;
 use super::state::GsxState;
@@ -80,6 +81,9 @@ const MAX_CMD_AGE: Duration = Duration::from_secs(10);
 /// this often, at most [`MAX_POLLS`] times.
 const POLL_EVERY: Duration = Duration::from_secs(10);
 const MAX_POLLS: u8 = 6;
+/// After a dropped socket a port that refuses is dialled on the redial wait
+/// this long, then every [`GsxTiming::detect_every`].
+const REDIAL_FOR: Duration = Duration::from_secs(120);
 /// MSFS in its menus, searched for or disconnected keeps what got done for
 /// this long.
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
@@ -563,27 +567,37 @@ fn on_cmd(
     false
 }
 
+/// What a detection found.
+struct Found {
+    code: GsxCode,
+    /// The open client and whether GSX runs.
+    client: Option<(GsxClient, bool)>,
+    /// Nobody answered on the port.
+    refused: bool,
+}
+
 /// One detection: the hello only, nothing is sent. With a GSX that can be
 /// read, also the open client and whether GSX runs, for the read loop; any
 /// other socket is closed with a Close frame. An installed GSX is always
 /// dialled: a valid hello wins over `L:FSDT_GSX_COUATL_STARTED`.
-async fn probe(p: &GsxProbe, couatl: Option<bool>) -> (GsxCode, Option<(GsxClient, bool)>) {
+async fn probe(p: &GsxProbe, couatl: Option<bool>) -> Found {
+    let found = |code, client, refused| Found { code, client, refused };
     if !(p.installed)() {
-        return (GsxCode::NotInstalled, None);
+        return found(GsxCode::NotInstalled, None, false);
     }
     let (client, hello) = match GsxClient::connect((p.port)()).await {
         Ok((c, h)) => (Some(c), h),
         Err(h) => (None, h),
     };
-    let open = hello.open();
+    let (open, refused) = (hello.open(), hello == Hello::Refused);
     let code = classify(true, couatl, hello);
     match (client, open) {
-        (Some(c), Some(running)) => (code, Some((c, running))),
+        (Some(c), Some(running)) => found(code, Some((c, running)), refused),
         (Some(c), None) => {
             c.close().await;
-            (code, None)
+            found(code, None, refused)
         }
-        (None, _) => (code, None),
+        (None, _) => found(code, None, refused),
     }
 }
 
@@ -741,7 +755,12 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                     Some(false) => GsxCode::NotRunning,
                     None => {
                         let couatl = cfg.extras.borrow().couatl_started;
-                        let (code, client) = probe(&cfg.probe, couatl).await;
+                        let Found { code, client, refused } = probe(&cfg.probe, couatl).await;
+                        redial_at = None;
+                        // GSX restarts: its port comes back within the minute.
+                        if refused && dropped_at.is_some_and(|t0| t0.elapsed() < REDIAL_FOR) {
+                            redial_at = Some(Instant::now() + redial.after(Duration::ZERO, t.stable_after));
+                        }
                         match client {
                             Some((client, running)) if gsx && gsx_read && tray => {
                                 let (tx, rx) = mpsc::channel(READER_QUEUE);

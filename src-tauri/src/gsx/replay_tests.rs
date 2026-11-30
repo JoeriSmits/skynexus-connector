@@ -139,6 +139,8 @@ struct Rig {
     extras: watch::Sender<SimExtras>,
     cmds: mpsc::Sender<(Instant, Value)>,
     app: MockServer,
+    /// When it dialled, in virtual seconds.
+    dials: Arc<Mutex<Vec<u64>>>,
     t0: Instant,
     credential: watch::Sender<Option<String>>,
     _tray: watch::Sender<bool>,
@@ -193,6 +195,8 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
     });
     let (cmds, cmds_rx) = mpsc::channel(16);
     let t0 = Instant::now();
+    let dials = Arc::new(Mutex::new(Vec::new()));
+    let d = dials.clone();
     let cfg = GsxRunnerCfg {
         credential: credential_rx,
         features: features_rx,
@@ -201,7 +205,10 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         extras: extras_rx,
         probe: GsxProbe {
             installed: Arc::new(|| true),
-            port: Arc::new(move || port),
+            port: Arc::new(move || {
+                d.lock().unwrap().push(t0.elapsed().as_secs());
+                port
+            }),
         },
         posted_file: None,
         timing,
@@ -219,6 +226,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         extras,
         cmds,
         app,
+        dials,
         t0,
         credential,
         _tray: tray,
@@ -1193,6 +1201,30 @@ async fn a_port_that_is_closed_for_a_restart_is_not_a_missing_api() {
     assert_eq!(posts.len(), 3);
     assert_eq!(posts[1], ("GSX_NOT_RUNNING".to_string(), false));
     assert_eq!(posts[2], ("GSX_NO_API".to_string(), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_port_that_refuses_after_a_drop_is_redialled_for_two_minutes() {
+    let mut r = rig_with(GsxTiming::default(), None, 1).await;
+    r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;
+    r.pass(120).await;
+    r.close().await;
+    real_ms(50).await;
+    let t0 = r.t0.elapsed().as_secs();
+    let before = r.dials.lock().unwrap().len();
+    for _ in 0..300 {
+        advance(Duration::from_secs(1)).await;
+        real_ms(5).await;
+    }
+    let at: Vec<u64> = r.dials.lock().unwrap()[before..].iter().map(|t| t - t0).collect();
+    let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    // 2, then 4, 8, 16, 30, 30: at 2, 6, 14, 30, 60, 90 and 120 s. A dial
+    // itself may take 2 s (Windows), and the clock moves by whole seconds.
+    assert!((2..=3).contains(&at[0]), "{at:?}");
+    for (gap, want) in gaps.iter().zip([4, 8, 16, 30, 30, 30, 30, 30]) {
+        assert!((want..=want + 4).contains(gap), "{gap} for {want}: {at:?}");
+    }
+    assert!(gaps.len() >= 7, "{at:?}");
 }
 
 #[tokio::test(start_paused = true)]

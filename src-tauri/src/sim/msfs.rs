@@ -5,6 +5,8 @@
 //! `LoadLibraryExW(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`,
 //! so neither the DLL nor its dependencies can come from the current
 //! directory or `PATH` (search-order hijacking). No SDK is needed to build.
+//! It is loaded once and never unloaded ([`simconnect`]): its pipe I/O
+//! completes on the process's thread pool, also after `SimConnect_Close`.
 //! The connection is read-only: data definitions and requests, never events
 //! or writes.
 //!
@@ -29,6 +31,7 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use libloading::os::windows::{
@@ -36,6 +39,7 @@ use libloading::os::windows::{
 };
 use libloading::Library;
 
+use super::msfs_probe::may_connect;
 use super::msfs_proto::*;
 use super::rate::{RateMode, RateSelector};
 use super::{Sim, SimError, SimExtras};
@@ -69,7 +73,9 @@ const SILENCE_LIMIT_NO_FLIGHT: Duration = Duration::from_secs(120);
 /// within a poll in a flight and within ~25 s on a loading screen.
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(45);
 
+#[derive(Clone, Copy)]
 struct Api {
+    open: FnOpen,
     close: FnClose,
     add_to_data_definition: FnAddToDataDefinition,
     request_data_on_sim_object: FnRequestDataOnSimObject,
@@ -101,25 +107,23 @@ pub struct MsfsSim {
     next_traffic_request: Instant,
     last_answer: Instant,
     opened_at: Instant,
-    // Dropped last: the function pointers above point into it.
-    _lib: Library,
 }
 
 // The handle is only ever used from the driver thread that owns the value.
 unsafe impl Send for MsfsSim {}
 
-fn load(lib: &Library) -> Result<(FnOpen, Api), String> {
+fn load(lib: &Library) -> Result<Api, String> {
     // SAFETY: the symbol types match the SimConnect.h prototypes (stdcall on
-    // x86, the system ABI on x64), and the pointers are copied out while the
-    // library stays loaded for the lifetime of MsfsSim.
+    // x86, the system ABI on x64), and the pointers are copied out of
+    // a library that is never unloaded (see `simconnect`).
     unsafe {
         let sym = |name: &[u8]| -> Result<*const c_void, String> {
             lib.get::<*const c_void>(name)
                 .map(|s| *s)
                 .map_err(|e| format!("SimConnect.dll lacks {}: {e}", String::from_utf8_lossy(name)))
         };
-        let open: FnOpen = std::mem::transmute(sym(b"SimConnect_Open\0")?);
         let api = Api {
+            open: std::mem::transmute::<*const c_void, FnOpen>(sym(b"SimConnect_Open\0")?),
             close: std::mem::transmute::<*const c_void, FnClose>(sym(b"SimConnect_Close\0")?),
             add_to_data_definition: std::mem::transmute::<*const c_void, FnAddToDataDefinition>(sym(
                 b"SimConnect_AddToDataDefinition\0",
@@ -137,7 +141,7 @@ fn load(lib: &Library) -> Result<(FnOpen, Api), String> {
                 b"SimConnect_GetNextDispatch\0",
             )?),
         };
-        Ok((open, api))
+        Ok(api)
     }
 }
 
@@ -191,18 +195,51 @@ fn load_simconnect() -> Result<Library, ConnectError> {
     Ok(lib.into())
 }
 
+/// `SimConnect.dll`'s functions, loaded on the first call and kept: nothing
+/// ever unloads it.
+///
+/// SimConnect reads and writes its pipe with overlapped I/O, and the
+/// completions call back into the DLL on the process's thread pool.
+/// `SimConnect_Close` closes the pipe and returns without waiting for them: a
+/// pending read ends within moments (as soon as a pool thread is free), a
+/// pending write only when MSFS reads it or goes away. Unloading the DLL
+/// before that runs unmapped memory (0xC0000005 with no module at the
+/// address). While the DLL stays, a late completion is harmless: each pending
+/// I/O holds a reference to SimConnect's connection object, which frees
+/// itself with the last one (`tests/simconnect_close.rs`).
+fn simconnect() -> Result<Api, ConnectError> {
+    // A static is never dropped, so neither is the library.
+    static LIB: OnceLock<Library> = OnceLock::new();
+    static API: OnceLock<Api> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Ok(*api);
+    }
+    let lib = match LIB.get() {
+        Some(lib) => lib,
+        // Not kept when it fails: a missing DLL may be put back.
+        None => {
+            let lib = load_simconnect()?;
+            LIB.get_or_init(|| lib)
+        }
+    };
+    let api = load(lib)?;
+    Ok(*API.get_or_init(|| api))
+}
+
 impl MsfsSim {
     /// `hz` is the air rate: 1 asks once per second, 2 asks every 11th
     /// visual frame (the pacer trims to 2 Hz). On the ground and slow it asks
     /// every 3rd visual frame whatever `hz` is. All keep the CHANGED flag.
     pub fn connect(hz: u32) -> Result<Self, ConnectError> {
-        let lib = load_simconnect()?;
-        let (open, api) = load(&lib)?;
+        let api = simconnect()?;
+        if !may_connect() {
+            return Err(ConnectError::Other("not running".into()));
+        }
         let name = CString::new("SkyNexus Connector").expect("no NUL");
         let mut handle: Handle = ptr::null_mut();
         // SAFETY: valid out-pointer and NUL-terminated name; no window or
         // event handle, the connector polls GetNextDispatch.
-        let hr = unsafe { open(&mut handle, name.as_ptr(), ptr::null_mut(), 0, ptr::null_mut(), 0) };
+        let hr = unsafe { (api.open)(&mut handle, name.as_ptr(), ptr::null_mut(), 0, ptr::null_mut(), 0) };
         if hr != S_OK || handle.is_null() {
             return Err(ConnectError::Other("not running".into()));
         }
@@ -221,7 +258,6 @@ impl MsfsSim {
             next_traffic_request: Instant::now(),
             last_answer: Instant::now(),
             opened_at: Instant::now(),
-            _lib: lib,
         };
         sim.define(DEF_OWN, &OWN_DATUMS)?;
         sim.define(DEF_TRAFFIC, &TRAFFIC_DATUMS)?;

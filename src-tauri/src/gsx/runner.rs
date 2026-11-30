@@ -468,6 +468,15 @@ impl Redial {
     }
 }
 
+type Features = Option<(bool, bool)>;
+
+/// The current ticket's features, and whether it is a ticket not seen before;
+/// it is now. One look, so none can land in between.
+fn take_ticket(features: &mut watch::Receiver<Features>) -> (Features, bool) {
+    let f = features.borrow_and_update();
+    (*f, f.has_changed())
+}
+
 enum Wake {
     Closed,
     Ticket,
@@ -503,12 +512,12 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     loop {
         let credential = cfg.credential.borrow_and_update().clone();
         // A ticket that came together with another wake-up (the next detection,
-        // say) is marked as seen below: it counts here, or it is never noticed.
-        if cfg.features.has_changed().unwrap_or(false) {
+        // say) is marked as seen here: it counts here, or it is never noticed.
+        let (features, new_ticket) = take_ticket(&mut cfg.features);
+        if new_ticket {
             server_off = false;
             read_override = None;
         }
-        let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
         let msfs = *cfg.sim.borrow_and_update() == Some(SimKind::Msfs);
         let signed_in_msfs = credential.clone().filter(|_| msfs);
@@ -606,9 +615,9 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                         }
                         Err(ApiError::Disabled) => {
                             log::info!("gsx: switched off on SkyNexus; asking again on the next ticket");
+                            // The ticket of this round is marked as seen: only a newer
+                            // one, also one that came during the post, turns it back on.
                             server_off = true;
-                            // Mark the current ticket as seen: only a newer one turns it back on.
-                            cfg.features.borrow_and_update();
                         }
                         Err(e) => {
                             let wait = backoff.fail(now, &current);
@@ -628,17 +637,29 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         deliver(&mut pending, &reader);
         let next_detect = Instant::now() + t.detect_every;
         let wake = loop {
+            // In this order: a ticket before a command, which overrides it.
             tokio::select! {
-                _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
-                _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
-                _ = ended(&mut reader) => break Wake::ReaderEnded,
+                biased;
                 r = cfg.features.changed() => break if r.is_err() { Wake::Closed } else { Wake::Ticket },
                 r = cfg.credential.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
                 r = cfg.tray.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
                 r = cfg.sim.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
+                _ = ended(&mut reader) => break Wake::ReaderEnded,
+                _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
+                _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
                 c = cfg.cmds.recv(), if cmds_open => match c {
                     None => cmds_open = false,
-                    Some(c) => if on_cmd(c, &reader, &mut read_override, &mut pending) { break Wake::Other },
+                    Some(c) => {
+                        // A ticket that landed since the first arm was polled goes first too.
+                        let (_, new_ticket) = take_ticket(&mut cfg.features);
+                        if new_ticket {
+                            server_off = false;
+                            read_override = None;
+                        }
+                        if on_cmd(c, &reader, &mut read_override, &mut pending) || new_ticket {
+                            break Wake::Other;
+                        }
+                    }
                 },
             }
         };
@@ -1394,6 +1415,79 @@ mod tests {
             h.features.send_replace(Some((true, true)));
         }
     }
+
+    /// How many of `n` `gsx.read` commands that come right after a ticket,
+    /// against what it says, are lost. The runner sees both in one turn, or
+    /// while it posts (`post_ms`).
+    async fn reads_lost_after_a_ticket(n: usize, on: bool, post_ms: u64) -> usize {
+        let mut lost = 0;
+        for _ in 0..n {
+            let g = gsx_answering(0).await;
+            let slow = ResponseTemplate::new(204).set_delay(Duration::from_millis(post_ms));
+            let a = app(slow).await;
+            let o = Opts {
+                features: Some((true, !on)),
+                ..opts(g.port)
+            };
+            let mut h = start(&a, o);
+            n_posts(&a, 1).await;
+            if post_ms == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            h.features.send_replace(Some((true, !on)));
+            h.cmd("r1", "gsx.read", json!({ "on": on })).await;
+            let ms = Duration::from_secs(2);
+            let as_told = |f: &Option<GsxFeed>| f.is_some() == on;
+            // It must also stay so: past the next detections.
+            let told = tokio::time::timeout(ms, h.out.wait_for(as_told)).await.is_ok();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if !told || h.out.borrow().is_some() != on {
+                lost += 1;
+            }
+        }
+        lost
+    }
+
+    #[tokio::test]
+    async fn a_gsx_read_right_after_a_ticket_is_not_lost() {
+        for on in [true, false] {
+            assert_eq!(reads_lost_after_a_ticket(RACES, on, 0).await, 0, "on: {on}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_gsx_read_right_after_a_ticket_is_not_lost_on_many_threads() {
+        for on in [true, false] {
+            assert_eq!(reads_lost_after_a_ticket(RACES, on, 0).await, 0, "on: {on}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gsx_read_after_a_ticket_during_a_post_is_not_lost() {
+        for on in [true, false] {
+            assert_eq!(reads_lost_after_a_ticket(RACES / 4, on, 60).await, 0, "on: {on}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_during_the_post_that_gets_disabled_counts() {
+        let off = json!({ "error": "disabled" });
+        let resp = ResponseTemplate::new(503).set_body_json(off);
+        let a = app(resp.set_delay(Duration::from_millis(150))).await;
+        let o = Opts {
+            installed: false,
+            ..opts(refused_port())
+        };
+        let h = start(&a, o);
+        n_posts(&a, 1).await;
+        h.features.send_replace(Some((true, true)));
+        n_posts(&a, 2).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(posts(&a).await.len(), 2, "once per ticket");
+    }
+
+    /// Tries per race; more only take longer.
+    const RACES: usize = 20;
 
     #[tokio::test]
     async fn disabled_stops_posting_until_the_next_ticket() {

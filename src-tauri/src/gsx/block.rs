@@ -251,7 +251,7 @@ fn trim(b: &mut GsxBlock) {
 
 /// A gate name trimmed (GSX may pad it, Any2GSX trims it too), or None.
 /// Never cut: the EFB sends the name back and only an exact match is
-/// selected (with GSX's untrimmed name, [`super::commands::resolve_gate`]).
+/// selected (by GSX's own identifiers of it, [`super::commands::plan`]).
 fn gate_name(s: &str) -> Option<String> {
     let t = s.trim();
     let ok = !t.is_empty() && t.encode_utf16().count() <= MAX_TEXT && !t.chars().any(char::is_control);

@@ -21,12 +21,12 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 - The relay does not store frames: they go to your open map tabs and nowhere else, and never to another account.
 - No analytics, no telemetry, no crash reports, no advertising.
 - It does not read anything from your computer except the simulator data above, GSX Pro's local remote control (and whether GSX is installed, and its port), TechLog if you switch on "Read TechLog", and its own settings.
-- Of what GSX sends, it keeps and passes on only what is listed above. It asks GSX for two things only, when your own SkyNexus does: to prepare your gate, and to reload the SimBrief plan.
+- Of what GSX sends, it passes on only what is listed above. While it runs it also keeps how GSX identifies the airport's gates and the status of GSX's SimBrief plan; those are not sent anywhere. It asks GSX for two things only, when your own SkyNexus does: to prepare your gate, and to reload the SimBrief plan.
 
 ## What stays on your computer
 
 - The device credential, in Windows Credential Manager or the macOS Keychain.
-- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
+- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services, the gates SkyNexus asked GSX for with GSX's answers (which name the gate), the status of its SimBrief plan, and when and why GSX stopped. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
 - Its settings, and on Windows one entry in MSFS's `exe.xml` add-on list ("Start with MSFS").
 
 ## How to stop it

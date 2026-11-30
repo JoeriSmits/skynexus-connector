@@ -45,7 +45,11 @@
 //!   read switch until the next ticket; `gsx.gate` and `gsx.simbrief` run
 //!   in the read loop, one at a time, and their result rides on the blocks
 //!   as `last`. A gate GSX does not list is `unknown_gate`, one it lists twice
-//!   `ambiguous`; nothing runs while GSX is not read or not running.
+//!   `ambiguous`; nothing runs while GSX is not read or not running. A gate
+//!   GSX does not find is asked for by its next identifier, for 6 s at most;
+//!   between two tries what GSX said meanwhile goes first.
+//! - The local log has why GSX stopped and what was last sent to it, every
+//!   try of a gate, and what became of a SimBrief reload.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -1920,7 +1924,7 @@ mod tests {
         let p = |code| GsxPosted {
             credential: "f".into(),
             code,
-            version: "0.1.6".into(),
+            version: "0.1.7".into(),
             reading: false,
         };
         let (down, up) = (p(GsxCode::NotRunning), p(GsxCode::Ok));

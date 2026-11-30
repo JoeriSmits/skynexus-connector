@@ -2,7 +2,8 @@
 //! and reads the hello (all detection needs), subscribes to `state` only
 //! when GSX is read, and sends commands with ids `sn.<n>`. Messages leave
 //! here cut down to what SkyNexus uses ([`super::msg`]): a raw one can be
-//! 1.7 MB and is never kept.
+//! 1.7 MB and is never kept. It knows what it last sent and why the socket
+//! went, for the log.
 
 use std::collections::VecDeque;
 use std::time::Duration;

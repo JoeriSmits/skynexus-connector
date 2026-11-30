@@ -4,12 +4,13 @@
 //! writes and how a gate is asked for (`commands`), the local log of a
 //! turnaround (`timeline`), and the
 //! capture mode (`--gsx-record`) that records the local Remote API for
-//! fixtures.
+//! fixtures, and the gate test (`--gsx-gate-test`, `gate_test`).
 
 pub mod block;
 pub mod client;
 pub mod commands;
 pub mod detect;
+pub mod gate_test;
 pub mod latch;
 pub mod msg;
 pub mod port;

@@ -113,6 +113,16 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub gsx_record: Option<PathBuf>,
 
+    /// Find out by which form of its name GSX knows the gate the aircraft is
+    /// parked at, and write it to FILE. Runs without tray, pairing or relay.
+    #[arg(long, value_name = "FILE")]
+    pub gsx_gate_test: Option<PathBuf>,
+
+    /// After --gsx-gate-test: write what changes in GSX's state for 15
+    /// minutes more, or until Ctrl+C.
+    #[arg(long, requires = "gsx_gate_test")]
+    pub watch: bool,
+
     /// Run without the tray: log status to the terminal and pair on the command line.
     #[arg(long)]
     pub headless: bool,
@@ -162,6 +172,8 @@ pub struct Config {
     pub headless: bool,
     /// Capture mode: record the GSX Remote API to this file.
     pub gsx_record: Option<PathBuf>,
+    /// The gate test: where it writes, and whether it watches after it.
+    pub gsx_gate_test: Option<(PathBuf, bool)>,
     pub offline: bool,
     pub print_frames: bool,
     pub ephemeral: bool,
@@ -208,6 +220,7 @@ impl Config {
             },
             headless: cli.headless,
             gsx_record: cli.gsx_record,
+            gsx_gate_test: cli.gsx_gate_test.map(|f| (f, cli.watch)),
             offline: cli.offline,
             print_frames: cli.print_frames || cli.offline,
             ephemeral: cli.ephemeral,
@@ -353,6 +366,17 @@ mod tests {
         let mut all = vec!["skynexus-connector"];
         all.extend_from_slice(args);
         Config::from_cli(Cli::parse_from(all))
+    }
+
+    #[test]
+    fn the_gate_test_takes_a_file_and_watch_only_comes_with_it() {
+        let of = |args: &[&str]| Cli::try_parse_from([&["x"], args].concat()).map(Config::from_cli);
+        let got = of(&["--gsx-gate-test", "a b.txt", "--watch"]).unwrap().gsx_gate_test;
+        assert_eq!(got, Some(("a b.txt".into(), true)));
+        let got = of(&["--gsx-gate-test", "x"]).unwrap().gsx_gate_test;
+        assert_eq!(got, Some(("x".into(), false)));
+        assert_eq!(of(&[]).unwrap().gsx_gate_test, None);
+        assert!(of(&["--watch"]).is_err());
     }
 
     #[test]

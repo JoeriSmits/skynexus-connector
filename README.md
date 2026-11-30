@@ -50,6 +50,7 @@ The Windows-only SimConnect code type-checks from a Mac with `rustup target add 
 | `--no-browser` | Do not open the browser during pairing. |
 | `--hz <1-2>` | Own-aircraft frame rate in the air. Default 1. On the ground below 40 kt it is always 4 Hz (the relay allows at most 5 frames per second). |
 | `--gsx-record <file>` | Record GSX Pro's local Remote API to a file until Ctrl+C. No tray, pairing or relay. |
+| `--gsx-gate-test <file>` | Find out by which form of its name GSX knows your gate; see [Diagnostics](#diagnostics). No tray, pairing or relay. `--watch` after it keeps writing what changes for 15 minutes. |
 | `--launched-by-msfs` | Set by the `exe.xml` entry: quit once MSFS has closed. |
 
 The keychain entry is per web-app host, so a dev `--base-url` never touches the production credential. Release builds accept plain `http://` and `ws://` only for localhost; anything else must be `https://` or `wss://`, and a relay URL handed out in a ticket must be `wss://`. Release builds on Windows have no console, so use a debug build for `--headless` there.
@@ -83,7 +84,7 @@ While MSFS is connected, the connector looks for GSX Pro and reads its local Rem
 - **Commands** from the account's own EFB, over the relay: `gsx.gate` (`gate.select` with `force: false`, which only prepares the gate; an answer that names another gate is `wrong_gate`), `gsx.simbrief` and `gsx.read`. Nothing else reaches GSX: no services, no pushback.
 - **The gate** is asked for by one identifier of GSX's parking after the other, the next only when GSX answers `not_found`: `uiGateName` as GSX has it and trimmed, `uiName` the same two ways, `bglName`, `number`. Digits alone are not sent as text when they could be another parking's number. A value GSX could take for another parking too is left out, as is one with `*` or `?`. Between two tries what GSX said meanwhile goes first, and after 6 s there is no new one. Whatever it was asked by, the gate in GSX's ok is compared with the one SkyNexus asked for.
 - **Messages are cut down on arrival** to the fields above, and each parking to the identifiers it can be asked for by (one can be 1.7 MB), and a malformed one changes nothing.
-- **Log:** one line per change, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, at most one a second. Also every gate SkyNexus asked for, with GSX's airport and whether the aircraft was on the ground, and every try of it (the identifier, its value, and GSX's code, with the names of the candidates of an ambiguous one, or the code and gate of its ok), the outcome of a SimBrief reload and the `gen` and status of GSX's plan, and why GSX stopped (the engine event, a hello, or how the socket went) with the verb last sent to it and how long before. It stays on this computer.
+- **Log:** one line per change, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, at most one a second. Also every gate SkyNexus asked for, with GSX's airport and whether the aircraft was on the ground, and every try of it (the identifier, its value, and GSX's code, with the names of the candidates of an ambiguous one, or the code and gate of its ok), the outcome of a SimBrief reload and the `gen` and status of GSX's plan, when GSX has a gate and which, and why GSX stopped (the engine event, a hello, or how the socket went) with the verb last sent to it and how long before. It stays on this computer.
 
 The tests replay two sanitised recordings (`src-tauri/tests/fixtures/gsx/turnaround-*.jsonl`) over a local WebSocket through all of that. What the frames carried is in `turnaround-*.blocks.jsonl`; `GSX_UPDATE_GOLDEN=1 cargo test golden` writes those again. `--gsx-record <file>` records the Remote API; keep recordings out of the repo.
 
@@ -102,7 +103,19 @@ All of it is in `src-tauri/src/msfs_launch.rs`.
 
 ## Logs
 
-Release builds on Windows have no console, so every log line also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services, the gates SkyNexus asked it for (with the airport and whether the aircraft was on the ground) with its answers, the status of its SimBrief plan and why it stopped are. `RUST_LOG` still sets the level.
+Release builds on Windows have no console, so every log line also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services, the gates SkyNexus asked it for (with the airport and whether the aircraft was on the ground) with its answers, the gate it has, the status of its SimBrief plan and why it stopped are. `RUST_LOG` still sets the level.
+
+## Diagnostics
+
+`--gsx-gate-test <file>` is for a GSX that answers `not_found` to a gate it lists itself. It talks to GSX's Remote API only (no SimConnect, no sign-in, nothing goes to SkyNexus) and works while the tray app runs. Park at a gate with GSX running and its menu closed, then in PowerShell:
+
+```powershell
+& "$env:LOCALAPPDATA\SkyNexus Connector\skynexus-connector.exe" --gsx-gate-test "$env:USERPROFILE\Desktop\gsx-gate-test.txt" --watch | Out-Host
+```
+
+(with the folder the Connector is installed in). It asks `gate.select` for that one gate by every form of its name, at least 300 ms apart: with the menu as it is, with it open (`menu.open`), and closed again (`menu.close`). That takes under 90 s. `force` is false and nothing is revoked, picked, searched or repositioned and no service is called, so a match is refused (`already_parked`, `already_selected`) and nothing changes. A form another parking could be meant by is skipped, and if GSX answers ok all the same, the test stops at once and says so in capitals. With `--watch` it then writes what changes in GSX for 15 minutes, or until Ctrl+C: taxi and pick a gate in GSX by hand.
+
+The file has GSX's capabilities, the airport, the number of its parkings and how it is customised, the gate's names, every try with GSX's answer, and the changes of GSX's small values: flags, small numbers and gate names, of other text only whether a gate name is in it. Nothing of the flight, the aircraft, the airline or billing. Every line is in the file at once.
 
 ## Replay files
 

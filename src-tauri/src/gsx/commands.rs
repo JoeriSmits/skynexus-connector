@@ -208,7 +208,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
 /// Whether GSX could take `p` when it is asked for the text `v`: by one of
 /// its names, by `bglName` and number together, or (`tail`, when GSX may not
 /// know `v` itself) because its gate name ends in it.
-fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
+pub fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
     let fold = |s: &str| s.trim().to_lowercase();
     let v = fold(v);
     let names = [&p.gate_name, &p.name, &p.bgl].map(|n| n.as_deref().map(fold));
@@ -228,13 +228,13 @@ fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
 }
 
 /// Whether the text `v` is only digits, and those may be the number of `p`.
-fn digits_mean(p: &Parking, v: &str) -> bool {
+pub fn digits_mean(p: &Parking, v: &str) -> bool {
     v.trim().parse().is_ok_and(|n| may_have_number(p, n))
 }
 
 /// Whether `p` has the number `n`, or does not say its number and has `n` in
 /// one of its names (the area before the name does not count).
-fn may_have_number(p: &Parking, n: u32) -> bool {
+pub fn may_have_number(p: &Parking, n: u32) -> bool {
     let named = |t: &String| {
         let name = t.rsplit(" | ").next().unwrap_or(t);
         let mut runs = name.split(|c: char| !c.is_ascii_digit());

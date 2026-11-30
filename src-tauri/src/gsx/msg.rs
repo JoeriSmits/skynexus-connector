@@ -249,7 +249,7 @@ fn services(v: &Value) -> Change<Vec<Service>> {
     (list.is_empty() || !got.is_empty()).then_some(Some(got))
 }
 
-fn parking(v: &Value) -> Option<Parking> {
+pub fn parking(v: &Value) -> Option<Parking> {
     let p = Parking {
         gate_name: text(v.get("uiGateName")),
         name: text(v.get("uiName")),

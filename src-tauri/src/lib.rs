@@ -73,6 +73,10 @@ pub fn run() {
         run_gsx_record(&path);
         return;
     }
+    if let Some((path, watch)) = cfg.gsx_gate_test.clone() {
+        run_gsx_gate_test(&path, watch);
+        return;
+    }
     log::info!(
         "SkyNexus Connector {} ({}{})",
         env!("CARGO_PKG_VERSION"),
@@ -128,6 +132,21 @@ fn run_gsx_record(path: &std::path::Path) {
         .expect("tokio runtime");
     if let Err(e) = rt.block_on(gsx::record::run(path, port)) {
         eprintln!("gsx-record: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// `--gsx-gate-test FILE`: headless, no tray, pairing or relay.
+fn run_gsx_gate_test(path: &std::path::Path, watch: bool) {
+    attach_parent_console();
+    let port = gsx::port::remote_port(&gsx::port::ini_path());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(e) = rt.block_on(gsx::gate_test::run(path, port, watch)) {
+        log::warn!("gsx-gate-test: {e:#}");
         std::process::exit(1);
     }
 }

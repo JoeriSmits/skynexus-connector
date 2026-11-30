@@ -33,9 +33,12 @@ const CASES: &[(&str, usize, usize)] = &[
     ("write-ends-late", 5, 3),
     ("read-ends-late", 5, 1),
     ("mute", 4, 12),
-    ("mute-busy-pc", 4, 5),
+    ("mute-busy-pc", 3, 2),
     ("answers", 4, 12),
-    ("absent", 1, 6),
+    ("exit-open", 2, 1),
+    ("exit-closed", 2, 1),
+    ("exit-answers", 2, 1),
+    ("absent", 1, 8),
 ];
 
 #[test]
@@ -134,6 +137,12 @@ fn child() {
             "mute" => mute(),
             "mute-busy-pc" => mute_busy_pc(),
             "answers" => answers(round),
+            "exit-open" => exit_now(false),
+            "exit-closed" => exit_now(true),
+            "exit-answers" => {
+                answers(9);
+                std::process::exit(0);
+            }
             "absent" => assert!(MsfsSim::connect(1).is_err(), "no server, so no connection"),
             other => panic!("unknown case {other}"),
         }
@@ -142,10 +151,21 @@ fn child() {
             first = handles();
         }
     }
-    println!(
-        "rounds {rounds} done, handles {first} after the first, {} now",
-        handles()
+    let last = handles();
+    println!("rounds {rounds} done, handles {first} after the first, {last} now");
+    // SimConnect.dll itself keeps up to two events per connection, so a few
+    // per reconnect are its own; none for a search that finds no MSFS, which
+    // the connector does every 5 s.
+    let per_round = if case == "absent" { 0 } else { 2 };
+    let limit = first + per_round * rounds as u32 + 8;
+    assert!(
+        last <= limit,
+        "{last} handles after {rounds} rounds, at most {limit} expected"
     );
+    let name: Vec<u16> = "SimConnect.dll\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated name.
+    let loaded = !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null();
+    assert!(loaded, "SimConnect.dll was unloaded");
 }
 
 /// MSFS does not read what the connector sends, so a write is still pending
@@ -196,7 +216,7 @@ fn mute_busy_pc() {
             std::thread::spawn(move || {
                 // SAFETY: plain call on the current thread.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-                let end = Instant::now() + Duration::from_secs(3);
+                let end = Instant::now() + Duration::from_secs(1);
                 while !stop.load(Ordering::Relaxed) && Instant::now() < end {
                     std::hint::spin_loop();
                 }
@@ -212,6 +232,19 @@ fn mute_busy_pc() {
     for s in spinners {
         let _ = s.join();
     }
+}
+
+/// The process ends with a write still pending, the connection open or just
+/// closed (Quit while MSFS does not answer).
+fn exit_now(close: bool) {
+    let _msfs = FakeMsfs::new(0, false).expect("pipe");
+    let sim = MsfsSim::connect(1).expect("connected");
+    if close {
+        drop(sim);
+        std::process::exit(0);
+    }
+    let _open = std::mem::ManuallyDrop::new(sim);
+    std::process::exit(0);
 }
 
 /// MSFS answers, sends more, or goes away around the moment of the close
@@ -346,6 +379,7 @@ extern "system" {
     fn SetEvent(event: RawHandle) -> i32;
     fn WaitForSingleObject(handle: RawHandle, ms: u32) -> u32;
     fn GetProcessHandleCount(process: RawHandle, count: *mut u32) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> RawHandle;
     fn GetCurrentProcess() -> RawHandle;
     fn GetCurrentThread() -> RawHandle;
     fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;

@@ -346,6 +346,8 @@ struct Session {
     state: GsxState,
     last: Option<CmdResult>,
     timeline: Timeline,
+    /// The gate the log last said GSX has.
+    gate: Option<String>,
     /// What the log last said of GSX's SimBrief plan.
     simbrief: Option<Simbrief>,
     /// Airports whose gate list is too big, already in the log.
@@ -362,6 +364,7 @@ impl Session {
             state: GsxState::default(),
             last: None,
             timeline: Timeline::default(),
+            gate: None,
             simbrief: None,
             too_big: HashSet::new(),
             polls_left: 0,
@@ -415,10 +418,13 @@ impl Session {
                 }
             }
             Msg::Update(u) => {
-                let plan_sent = u.simbrief.is_some();
+                let (plan_sent, gate_sent) = (u.simbrief.is_some(), u.handler.is_some());
                 self.state.apply(u);
                 if plan_sent {
                     self.log_simbrief();
+                }
+                if gate_sent {
+                    self.log_gate();
                 }
                 if self.state.complete() {
                     self.next_poll = None;
@@ -427,6 +433,16 @@ impl Session {
             Msg::Other => {}
         }
         Ask::Nothing
+    }
+
+    /// GSX's gate in the log, when it changed.
+    fn log_gate(&mut self) {
+        let now = self.state.gate();
+        if self.gate.as_deref() != now {
+            let name = now.map_or("none".into(), |g| brief(&json!(g), LOG_VALUE));
+            log::info!("gsx: GSX's gate: {name}");
+            self.gate = now.map(str::to_string);
+        }
     }
 
     /// GSX's SimBrief plan in the log, when it changed.

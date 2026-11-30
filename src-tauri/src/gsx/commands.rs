@@ -178,11 +178,13 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
             out.unused.push((field, ABSENT));
             continue;
         };
+        // GSX has the exact gate name before anything else it could match.
+        let derived = field != "uiGateName";
         if v.contains(['*', '?']) {
             out.unused.push((field, "a pattern"));
         } else if others
             .iter()
-            .any(|q| digits_mean(q, v) || answers_to(q, v, field != "uiGateName"))
+            .any(|q| answers_to(q, v, derived) || (derived && digits_mean(q, v)))
         {
             out.unused.push((field, NOT_UNIQUE));
         } else {
@@ -213,10 +215,11 @@ fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
     if names.iter().flatten().any(|n| *n == v) {
         return true;
     }
-    if let (Some(b), Some(n)) = (&names[2], p.number.filter(|n| *n != 0)) {
-        // A `bglName` that ends in its number is the whole name already.
+    if let (Some(b), Some(n)) = (&names[2], p.number) {
+        // A `bglName` that ends in its number is the whole name already, as is
+        // one that ends in any when the number is 0 (none).
         let last = b.rsplit(|c: char| !c.is_ascii_digit()).next();
-        let whole = last.is_some_and(|d| d.parse() == Ok(n));
+        let whole = last.is_some_and(|d| !d.is_empty() && (n == 0 || d.parse() == Ok(n)));
         if !whole && (v == format!("{b}{n}") || v == format!("{b} {n}")) {
             return true;
         }
@@ -575,6 +578,9 @@ mod tests {
         assert_eq!(asked_of((1..=15).map(zero).collect()), 15);
         let padded = |n: u32| json!({"uiGateName":format!("Gate {n:02}"),"bglName":format!("Gate {n:02}"),"number":n});
         assert_eq!(asked_of((1..=40).map(padded).collect()), 40);
+        // Without a digit at its end a number 0 is put behind it, too.
+        let list = json!([{"uiGateName":"Gate 0"},{"uiGateName":"x","bglName":"Gate","number":0}]);
+        assert_eq!(asks("Gate 0", list), Err(AMBIGUOUS));
         // Its last digit is not its number: GSX may put it behind it.
         let list = json!([{"uiGateName":"Gate 111"},{"uiGateName":"x","bglName":"Gate 11","number":1}]);
         assert_eq!(asks("Gate 111", list), Err(AMBIGUOUS));
@@ -598,13 +604,26 @@ mod tests {
             ["uiGateName", "uiName", "bglName"]
         );
         for o in [json!({"uiGateName":"B","number":16}), json!({"uiGateName":"Ramp 16"})] {
-            assert_eq!(fields(other(o.clone())), ["uiName"], "{o}");
+            assert_eq!(fields(other(o.clone())), ["uiGateName", "uiName"], "{o}");
         }
         // The number in an area's name is not the parking's.
         let o = json!({"uiGateName":"17","uiName":"Apron 16 | 17"});
         assert_eq!(fields(other(o)), ["uiGateName", "uiName", "bglName"]);
         let stands = |n: u32| json!({"uiGateName":format!("{n}"),"uiName":format!("Apron {} | {n}", n % 4)});
         assert_eq!(asked_of((1..=40).map(stands).collect()), 40);
+        // "1" next to "1A" is GSX's own exact name.
+        let pairs = |n: u32| {
+            [
+                json!({"uiGateName":format!("{n}")}),
+                json!({"uiGateName":format!("{n}A")}),
+            ]
+        };
+        assert_eq!(asked_of((1..=20).flat_map(pairs).collect()), 40);
+        let numbered = |n: u32| {
+            let p = |name: String| json!({"uiGateName":name,"bglName":name,"number":n});
+            [p(format!("{n}")), p(format!("{n}A"))]
+        };
+        assert_eq!(asked_of((1..=20).flat_map(numbered).collect()), 40);
         // And GSX's answer is judged as any other.
         let alone = json!([{"uiGateName":"16","number":16}]);
         assert_eq!(

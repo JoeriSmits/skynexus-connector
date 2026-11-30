@@ -1435,6 +1435,32 @@ async fn no_answer_ends_the_tries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_log_says_when_gsx_has_a_gate() {
+    fixtures::capture_log();
+    let mut r = boarded(60_000).await;
+    let gates = || {
+        fixtures::logged()
+            .into_iter()
+            .filter(|l| l.contains("GSX's gate"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gates(), ["gsx: GSX's gate: \" Gate H1 \""]);
+    let mut hd = fixtures::board().handler_data();
+    r.send(&hd).await;
+    hd["value"]["gate"]["uiGateName"] = json!(" Gate H2 ");
+    r.send(&hd).await;
+    hd["value"]["gate"] = json!(null);
+    r.send(&hd).await;
+    r.send(&hd).await;
+    let want = [
+        "gsx: GSX's gate: \" Gate H1 \"",
+        "gsx: GSX's gate: \" Gate H2 \"",
+        "gsx: GSX's gate: none",
+    ];
+    assert_eq!(gates(), want);
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_try_says_whether_the_aircraft_is_on_the_ground() {
     for (on, want) in [
         (Some(true), "on the ground"),

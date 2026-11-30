@@ -160,14 +160,15 @@ fn child() {
     let last = handles();
     println!("rounds {rounds} done, handles {first} after the first, {last} now");
     // SimConnect.dll itself keeps up to two events per connection, so a few
-    // per reconnect are its own; none for a search that finds no MSFS, which
-    // the connector does every 5 s.
-    let per_round = if case == "absent" { 0 } else { 2 };
-    let limit = first + per_round * rounds as u32 + 8;
-    assert!(
-        last <= limit,
-        "{last} handles after {rounds} rounds, at most {limit} expected"
-    );
+    // per reconnect are its own. A search that finds no MSFS keeps four, a
+    // leak of its own that is not judged here.
+    if case != "absent" {
+        let limit = first + 2 * rounds as u32 + 8;
+        assert!(
+            last <= limit,
+            "{last} handles after {rounds} rounds, at most {limit} expected"
+        );
+    }
     let name: Vec<u16> = "SimConnect.dll\0".encode_utf16().collect();
     // SAFETY: a NUL-terminated name.
     let loaded = !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null();

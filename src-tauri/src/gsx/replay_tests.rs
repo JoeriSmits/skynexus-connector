@@ -616,6 +616,11 @@ async fn golden_deboard() {
     let between = |v: &&Value| (400_000..445_500).contains(&v["at"].as_u64().unwrap());
     assert_eq!(frames.iter().filter(between).count(), 0, "no block, nulls over");
     assert_eq!(at(446_000)["apt"], "EHAM");
+    assert_eq!(
+        at(446_000)["svc"].as_array().unwrap().len(),
+        12,
+        "all of it in the patches"
+    );
     assert_eq!(at(470_000)["gate"], "Gate H1");
 
     // Refuelling flickers between available and requested; nothing is done.
@@ -709,7 +714,7 @@ async fn the_polling_stops_when_everything_is_there() {
     let f = fixtures::deboard();
     let mut r = rig().await;
     r.connect(true, None).await;
-    // After its restart GSX sent handlerData, and services only much later.
+    // Made up: both recordings have the services right before handlerData.
     let hd = f.lines.iter().find(|l| l.at == 445_817).unwrap().msg.clone();
     r.send(&hd).await;
     assert_eq!(r.block()["apt"], "EHAM");

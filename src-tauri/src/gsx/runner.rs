@@ -502,6 +502,12 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut cmds_open = true;
     loop {
         let credential = cfg.credential.borrow_and_update().clone();
+        // A ticket that came together with another wake-up (the next detection,
+        // say) is marked as seen below: it counts here, or it is never noticed.
+        if cfg.features.has_changed().unwrap_or(false) {
+            server_off = false;
+            read_override = None;
+        }
         let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
         let msfs = *cfg.sim.borrow_and_update() == Some(SimKind::Msfs);
@@ -1368,6 +1374,25 @@ mod tests {
         assert_eq!(waits, [ms(2), ms(4), ms(8), ms(16), ms(30), ms(30)]);
         assert_eq!(r.after(stable, stable), ms(2), "a long session resets it");
         assert_eq!(r.after(short, stable), ms(4));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_comes_with_a_detection_is_not_lost() {
+        let off = json!({ "error": "disabled" });
+        let a = app(ResponseTemplate::new(503).set_body_json(off)).await;
+        let o = Opts {
+            installed: false,
+            ..opts(refused_port())
+        };
+        let h = start(&a, o);
+        for round in 1..=10 {
+            // Every ticket asks SkyNexus again.
+            n_posts(&a, round).await;
+            // Let the next detection and this ticket fall due in one turn.
+            tokio::spawn(async { std::thread::sleep(Duration::from_millis(60)) });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            h.features.send_replace(Some((true, true)));
+        }
     }
 
     #[tokio::test]

@@ -136,7 +136,7 @@ struct Rig {
     cmds: mpsc::Sender<(Instant, Value)>,
     app: MockServer,
     t0: Instant,
-    _credential: watch::Sender<Option<String>>,
+    credential: watch::Sender<Option<String>>,
     _tray: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     _frozen: Frozen,
@@ -216,7 +216,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         cmds,
         app,
         t0,
-        _credential: credential,
+        credential,
         _tray: tray,
         tasks: vec![task, accept],
         _frozen: frozen,
@@ -860,19 +860,53 @@ async fn boarding_cut_short_is_not_done() {
     assert_eq!(r.block()["done"].get("Boarding"), None);
 }
 
-#[tokio::test(start_paused = true)]
-async fn msfs_gone_forgets_what_got_done() {
+/// What got done at H1, after `away` took MSFS or the account away for
+/// `secs` and everything came back as it was.
+async fn done_after(secs: u64, away: impl Fn(&Rig), back: impl Fn(&Rig)) -> usize {
     let f = fixtures::board();
     let mut r = boarded(1_400_000).await;
-    r.sim.send_replace(None);
+    assert_eq!(r.block()["done"].as_object().unwrap().len(), 3);
+    away(&r);
     r.until("no block", |r| r.feed().is_none()).await;
-    r.sim.send_replace(Some(SimKind::Msfs));
-    r.accept().await;
+    r.conn = None;
+    for _ in 0..secs {
+        advance(Duration::from_secs(1)).await;
+        yield_now().await;
+    }
+    real_ms(20).await;
+    back(&r);
     r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(1_400_000));
+    r.accept_within(0).await;
     r.raw(Message::text(hello(true).to_string()));
     r.until("a block", |r| r.feed().is_some()).await;
     assert_eq!(r.block()["gate"], "Gate H1");
-    assert_eq!(r.block().get("done"), None);
+    r.block()["done"].as_object().map_or(0, |d| d.len())
+}
+
+#[tokio::test(start_paused = true)]
+async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
+    // The ESC menu, a stall, Searching: the driver says there is no flight.
+    let gone = |r: &Rig| drop(r.sim.send_replace(None));
+    let msfs = |r: &Rig| drop(r.sim.send_replace(Some(SimKind::Msfs)));
+    assert_eq!(done_after(0, gone, msfs).await, 3);
+    assert_eq!(done_after(20, gone, msfs).await, 3);
+    assert_eq!(done_after(299, gone, msfs).await, 3);
+    assert_eq!(done_after(300, gone, msfs).await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_sim_or_account_forgets_what_got_done_at_once() {
+    let msfs = |r: &Rig| drop(r.sim.send_replace(Some(SimKind::Msfs)));
+    for other in [SimKind::Xplane, SimKind::Replay] {
+        let away = |r: &Rig| drop(r.sim.send_replace(Some(other)));
+        assert_eq!(done_after(0, away, msfs).await, 0, "{other:?}");
+    }
+    let sign_in = |r: &Rig| drop(r.credential.send_replace(Some("snc_1".into())));
+    let sign_out = |r: &Rig| drop(r.credential.send_replace(None));
+    assert_eq!(done_after(0, sign_out, sign_in).await, 0);
+    // Signed in as someone else before the runner saw the sign-out.
+    let other = |r: &Rig| drop(r.credential.send_replace(Some("snc_2".into())));
+    assert_eq!(done_after(0, other, |_| ()).await, 0);
 }
 
 #[tokio::test(start_paused = true)]

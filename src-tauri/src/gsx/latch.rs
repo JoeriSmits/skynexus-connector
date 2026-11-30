@@ -1,7 +1,8 @@
 //! What got done at this gate, and when. GSX shows a service as completed
 //! for only 10 s and then as available again, so the moment is kept here:
 //! Boarding, Refueling and Catering, for the measured READY in SkyNexus. The
-//! runner owns it, so a dropped socket or a restarted GSX keeps it.
+//! runner owns it, so a dropped socket, a restarted GSX or a visit to the
+//! menus of MSFS keeps it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -55,7 +56,7 @@ impl Latch {
         self.done.iter().map(|(id, (at, _))| (*id, *at)).collect()
     }
 
-    /// Forgets everything: MSFS is gone.
+    /// Forgets everything: MSFS is gone for good, or it is another account.
     pub fn reset(&mut self) {
         *self = Latch::default();
     }

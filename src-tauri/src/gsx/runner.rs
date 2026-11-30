@@ -30,7 +30,8 @@
 //!   ([`frame_json`]). Only the read loop subscribes (to `state`). A socket
 //!   that drops, the subscription included, is redialled after 2 s, doubling
 //!   to 30 s while sessions keep dropping, back to 2 s after one of 60 s.
-//!   What got done ([`Latch`]) outlives the socket, until MSFS is gone.
+//!   What got done ([`Latch`]) outlives the socket, and MSFS in its menus
+//!   or gone for less than 5 minutes; another sim or account forgets it.
 //! - A 503 `disabled` stops posting until the next ticket; a 401 until the
 //!   credential changes; a 400 is not resent for the same health. Any other
 //!   failure (404, 5xx, network) holds that health for 30 s, doubling to
@@ -78,6 +79,9 @@ const MAX_CMD_AGE: Duration = Duration::from_secs(10);
 /// this often, at most [`MAX_POLLS`] times.
 const POLL_EVERY: Duration = Duration::from_secs(10);
 const MAX_POLLS: u8 = 6;
+/// MSFS in its menus, searched for or disconnected keeps what got done for
+/// this long.
+const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
 /// GSX only sends data when it runs: data for this long without the event
 /// that says so counts as running.
 const RUNS_AFTER: Duration = Duration::from_secs(5);
@@ -675,6 +679,9 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut redial_at: Option<Instant> = None;
     let mut dropped_at: Option<Instant> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
+    // The account the latch is of, and since when MSFS is away.
+    let mut latch_of: Option<String> = None;
+    let mut away_since: Option<Instant> = None;
     // `gsx.read` from SkyNexus; the next ticket clears it.
     let mut read_override: Option<bool> = None;
     // The `gsx.read` result, for the next block when GSX is read after it.
@@ -684,11 +691,24 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         let credential = cfg.credential.borrow_and_update().clone();
         let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
-        let msfs = *cfg.sim.borrow_and_update() == Some(SimKind::Msfs);
-        if !msfs {
+        let sim = *cfg.sim.borrow_and_update();
+        let msfs = sim == Some(SimKind::Msfs);
+        let other_account = latch_of != credential;
+        if !msfs || other_account {
             stop_reading(&mut reader, &out).await;
-            lock(&latch).reset();
             dropped_at = None;
+        }
+        let gone_for_good = match sim {
+            Some(SimKind::Msfs) => away_since.take().is_some_and(|t0| t0.elapsed() >= MSFS_AWAY),
+            Some(_) => true,
+            None => {
+                away_since.get_or_insert_with(Instant::now);
+                false
+            }
+        };
+        if gone_for_good || other_account {
+            lock(&latch).reset();
+            latch_of = credential.clone();
         }
         let signed_in_msfs = credential.clone().filter(|_| msfs);
         // The settle window starts when MSFS connects, not at the ticket.

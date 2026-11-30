@@ -10,7 +10,7 @@
 //! - GSX's port answers before GSX runs, and says so (`gsxRunning`). Such a
 //!   socket is kept and read, but the health is `GSX_NOT_RUNNING`, no block
 //!   goes out and commands are `not_reading`. An `engine` event or another
-//!   hello on the same socket says when GSX starts (a snapshot is asked for,
+//!   hello on the same socket, and nothing else, says when GSX starts (a snapshot is asked for,
 //!   every 10 s and at most 6 times more until everything is there) or
 //!   stops (the state and the block are cleared); either is posted at once.
 //! - POSTs `{health: {code, connectorVersion, schema: 1, reading}}` only
@@ -82,9 +82,6 @@ const MAX_POLLS: u8 = 6;
 /// MSFS in its menus, searched for or disconnected keeps what got done for
 /// this long.
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
-/// GSX only sends data when it runs: data for this long without the event
-/// that says so counts as running.
-const RUNS_AFTER: Duration = Duration::from_secs(5);
 
 /// The time now in epoch ms, for the times on the block.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -285,8 +282,6 @@ struct Session {
     timeline: Timeline,
     polls_left: u8,
     next_poll: Option<Instant>,
-    /// Since when data arrives from a GSX that did not say it runs.
-    data_since: Option<Instant>,
 }
 
 impl Session {
@@ -299,7 +294,6 @@ impl Session {
             timeline: Timeline::default(),
             polls_left: 0,
             next_poll: None,
-            data_since: None,
         };
         lock(&s.cfg.latch).pause();
         if s.runs() {
@@ -322,7 +316,6 @@ impl Session {
         if changed {
             log::info!("gsx: GSX {}", if on { "runs" } else { "stopped" });
         }
-        self.data_since = None;
         if on {
             self.expect_data();
         } else {
@@ -352,12 +345,6 @@ impl Session {
                 if self.state.complete() {
                     self.next_poll = None;
                 }
-                let has = self.state.airport().is_some() || !self.state.services().is_empty();
-                if self.runs() || !has {
-                    self.data_since = None;
-                } else {
-                    self.data_since.get_or_insert_with(Instant::now);
-                }
             }
             Msg::Other => {}
         }
@@ -374,16 +361,11 @@ impl Session {
     fn deadline(&self) -> Option<Instant> {
         let latch = lock(&self.cfg.latch).deadline().filter(|_| self.shows());
         let line = self.timeline.deadline().filter(|_| self.shows());
-        let runs = self.data_since.map(|t| t + RUNS_AFTER);
-        [self.next_poll, latch, line, runs].into_iter().flatten().min()
+        [self.next_poll, latch, line].into_iter().flatten().min()
     }
 
     fn on_timer(&mut self) -> Ask {
         let now = Instant::now();
-        if self.data_since.is_some_and(|t| now >= t + RUNS_AFTER) {
-            self.set_running(true);
-            return Ask::StateGet;
-        }
         if self.next_poll.is_some_and(|t| now >= t) {
             self.polls_left = self.polls_left.saturating_sub(1);
             self.next_poll = (self.polls_left > 0).then(|| now + POLL_EVERY);
@@ -471,6 +453,9 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
         todo = Ask::Nothing;
         let deadline = s.deadline();
         tokio::select! {
+            // What GSX already said goes first, so no command runs on a GSX
+            // that said it stopped.
+            biased;
             msg = client.next() => {
                 let Some(msg) = msg else { break };
                 todo = s.on_msg(msg);
@@ -483,10 +468,11 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
                 Some(ToReader::Show(r)) => s.last = Some(r),
                 Some(ToReader::Run(id, cmd, at)) => {
                     if let Some((id, cmd)) = s.accept(id, cmd, at) {
-                        let run = execute(&mut client, id, cmd);
-                        tokio::pin!(run);
-                        let done = loop {
-                            tokio::select! {
+                        let done = {
+                            let run = execute(&mut client, id, cmd);
+                            tokio::pin!(run);
+                            loop { tokio::select! {
+                                biased;
                                 r = &mut run => break r,
                                 c = cmds.recv() => {
                                     match c {
@@ -496,9 +482,17 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
                                     }
                                     s.publish();
                                 }
-                            }
+                            } }
                         };
                         s.last = Some(done);
+                        // Before anything is published or run: GSX may have stopped.
+                        while let Some(msg) = client.kept() {
+                            let what = s.on_msg(msg);
+                            if let Err(e) = ask(&mut client, what).await {
+                                log::info!("gsx: the socket is done ({e})");
+                                break 'session;
+                            }
+                        }
                     }
                 }
             },

@@ -31,6 +31,9 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 pub enum CommandError {
     #[error("timeout")]
     Timeout,
+    /// GSX said meanwhile that it stops.
+    #[error("GSX stopped")]
+    Stopped,
     #[error("connection closed")]
     Closed,
     #[error("send failed ({0})")]
@@ -141,10 +144,15 @@ impl GsxClient {
 
     /// The next message from GSX; None when the connection closed.
     pub async fn next(&mut self) -> Option<Msg> {
-        if let Some(m) = self.backlog.pop_front() {
+        if let Some(m) = self.kept() {
             return Some(m);
         }
         self.read_json().await.map(|v| Msg::parse(&v))
+    }
+
+    /// A message kept while a command waited, if any is left.
+    pub fn kept(&mut self) -> Option<Msg> {
+        self.backlog.pop_front()
     }
 
     #[cfg(test)]
@@ -153,7 +161,8 @@ impl GsxClient {
     }
 
     /// Sends `verb` with `args` and waits for the `result` with the same id.
-    /// Other messages in the meantime are kept for `next`.
+    /// Other messages in the meantime are kept for `next`; one that says GSX
+    /// stops ends the wait.
     pub async fn command(&mut self, verb: &str, args: Value) -> Result<CommandResult, CommandError> {
         self.next_id += 1;
         let id = format!("sn.{}", self.next_id);
@@ -163,11 +172,11 @@ impl GsxClient {
         let limit = self.result_timeout;
         let wait = async {
             loop {
-                let v = self.read_json().await?;
+                let v = self.read_json().await.ok_or(CommandError::Closed)?;
                 let is_ours = v.get("type").and_then(Value::as_str) == Some("result")
                     && v.get("id").and_then(Value::as_str) == Some(id.as_str());
                 if is_ours {
-                    return Some(v);
+                    return Ok(v);
                 }
                 let m = Msg::parse(&v);
                 if m == Msg::Other {
@@ -176,12 +185,15 @@ impl GsxClient {
                 if self.backlog.len() >= BACKLOG_MAX {
                     self.backlog.pop_front();
                 }
+                let stops = m.stops();
                 self.backlog.push_back(m);
+                if stops {
+                    return Err(CommandError::Stopped);
+                }
             }
         };
         let raw = match tokio::time::timeout(limit, wait).await {
-            Ok(Some(v)) => v,
-            Ok(None) => return Err(CommandError::Closed),
+            Ok(r) => r?,
             Err(_) => return Err(CommandError::Timeout),
         };
         let err = raw.get("error");
@@ -386,7 +398,7 @@ mod tests {
                     r#"{"type":"patch","path":"/state","value":1}"#,
                     r#"{"type":"patch","path":"/services","value":[]}"#,
                     r#"{"type":"result","id":"other","ok":true}"#,
-                    r#"{"type":"event","topic":"engine","gsxRunning":false}"#,
+                    r#"{"type":"event","topic":"engine","gsxRunning":true}"#,
                 ] {
                     ws.send(Message::text(m)).await.unwrap();
                 }
@@ -401,7 +413,7 @@ mod tests {
             assert!(!r.ok);
             assert_eq!(r.code.as_deref(), Some("not_found"));
             assert!(matches!(c.next().await, Some(Msg::Update(_))));
-            assert_eq!(c.next().await, Some(Msg::Engine(false)));
+            assert_eq!(c.next().await, Some(Msg::Engine(true)));
         })
         .await;
     }

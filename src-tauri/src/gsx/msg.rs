@@ -90,6 +90,15 @@ pub enum Msg {
 }
 
 impl Msg {
+    /// It says GSX does not run, or can no longer be read.
+    pub fn stops(&self) -> bool {
+        match self {
+            Msg::Engine(on) => !on,
+            Msg::Hello(h) => h.open() != Some(true),
+            _ => false,
+        }
+    }
+
     pub fn parse(v: &Value) -> Msg {
         let of = |k: &str| v.get(k).and_then(Value::as_str);
         match of("type") {

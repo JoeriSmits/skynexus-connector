@@ -123,8 +123,8 @@ fn gsx_call(cmd: &Cmd) -> Option<(&'static str, Value)> {
 
 /// Runs one command on GSX and waits for its result (3 s). A gate GSX does
 /// not find is asked for once more by its trimmed name. GSX's own error code
-/// is passed on; no answer in time is `timeout`, a socket that failed
-/// meanwhile `not_reading`. `Read` sends nothing and is ok.
+/// is passed on; no answer in time is `timeout`, a GSX that stopped or a
+/// socket that failed meanwhile `not_reading`. `Read` sends nothing and is ok.
 pub async fn execute(client: &mut GsxClient, id: String, cmd: Cmd) -> CmdResult {
     let r = call(client, &id, &cmd).await;
     match &cmd {
@@ -162,7 +162,7 @@ async fn call(client: &mut GsxClient, id: &str, cmd: &Cmd) -> CmdResult {
             log::info!("gsx: {} got no result ({e})", cmd.verb());
             let code = match e {
                 CommandError::Timeout => TIMEOUT,
-                CommandError::Closed | CommandError::Send(_) => NOT_READING,
+                CommandError::Stopped | CommandError::Closed | CommandError::Send(_) => NOT_READING,
             };
             refused(id.to_string(), code)
         }

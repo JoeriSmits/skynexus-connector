@@ -57,8 +57,10 @@ fn freeze() -> Frozen {
 struct Brain {
     /// The answer to `subscribe` and `state.get`; None: no answer.
     snapshot: Option<Value>,
-    /// Answers to commands, in order; none left: ok.
+    /// Answers to commands, in order; null: none; none left: ok.
     answers: VecDeque<Value>,
+    /// Sent right before the next answer to a command.
+    before_answer: Option<Value>,
     /// Everything it got.
     got: Vec<Value>,
 }
@@ -108,13 +110,15 @@ async fn serve(
                                 replies.extend([ok, snap.clone()]);
                             }
                         } else {
-                            replies.push(b.answers.pop_front().unwrap_or(ok));
+                            let a = b.answers.pop_front().unwrap_or(ok);
+                            replies.extend((!a.is_null()).then_some(a));
                         }
                     }
                     if let Some(r) = replies.first_mut() {
                         r["id"] = id;
                     }
-                    for r in replies {
+                    let first = brain.lock().unwrap().before_answer.take_if(|_| v["verb"] != "state.get");
+                    for r in first.into_iter().chain(replies) {
                         if ws.send(Message::text(r.to_string())).await.is_err() { return }
                     }
                 }
@@ -734,24 +738,66 @@ async fn the_polling_stops_when_everything_is_there() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn data_without_the_engine_event_counts_as_running_after_5_s() {
+async fn data_from_a_gsx_that_says_it_does_not_run_is_never_published() {
     let f = fixtures::board();
-    let mut r = rig().await;
-    r.connect(false, None).await;
-    r.patches(&f, 0, 43_264).await;
+    for stop in [None, Some(engine(false)), Some(hello(false))] {
+        let mut r = rig().await;
+        r.connect(false, None).await;
+        if let Some(m) = stop {
+            r.send(&engine(true)).await;
+            r.send(&m).await;
+        }
+        r.patches(&f, 0, 650_000).await;
+        r.send(&f.snapshot_at(650_000)).await;
+        r.pass(120).await;
+        assert_eq!(r.feed(), None);
+        r.cmd("c1", "gsx.simbrief", json!({})).await;
+        r.settle().await;
+        assert!(r.commands().is_empty());
+        let posts = r.posts().await;
+        assert_eq!(posts.last().unwrap().0, "GSX_NOT_RUNNING");
+        r.send(&engine(true)).await;
+        assert_eq!(r.block()["gate"], "Gate H1");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gsx_that_stops_while_a_command_waits_ends_it_and_what_is_queued() {
+    for stop in [engine(false), hello(false)] {
+        let mut r = boarded(60_000).await;
+        r.brain.lock().unwrap().answers = VecDeque::from([Value::Null]);
+        r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.until("c1 at GSX", |r| r.commands().len() == 1).await;
+        // In one go: GSX stops, and a command is already in the queue.
+        r.raw(Message::text(stop.to_string()));
+        r.until("no block", |r| r.feed().is_none()).await;
+        r.cmd("c2", "gsx.simbrief", json!({})).await;
+        r.settle().await;
+        assert_eq!(r.feed(), None);
+        r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
+        r.send(&engine(true)).await;
+        r.last_is("c2", false, Some("not_reading")).await;
+        assert_eq!(r.commands().len(), 1, "c2 was never sent");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_not_found_is_not_asked_for_again_when_gsx_stopped() {
+    let no = json!({"v":1,"type":"result","ok":false,"error":{"code":"not_found"}});
+    let mut r = boarded(60_000).await;
+    {
+        let mut b = r.brain.lock().unwrap();
+        b.answers = VecDeque::from([no]);
+        b.before_answer = Some(engine(false));
+    }
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.until("c1 at GSX", |r| !r.commands().is_empty()).await;
+    r.settle().await;
     assert_eq!(r.feed(), None);
-    r.pass(4).await;
-    assert_eq!(r.feed(), None);
-    r.pass(1).await;
-    assert_eq!(r.block()["svc"].as_array().unwrap().len(), 12);
-    r.posted(&[NOT_RUNNING, OK]).await;
-    // Numbers and empty snapshots are not data.
-    let mut r = rig().await;
-    r.connect(false, Some(fold([].iter()))).await;
-    r.send(&json!({"type":"patch","path":"/state","value":3})).await;
-    r.send(&json!({"type":"patch","path":"/services","value":[]})).await;
-    r.pass(30).await;
-    assert_eq!(r.feed(), None);
+    assert_eq!(r.commands().len(), 1);
+    r.send(&engine(true)).await;
+    r.send(&fixtures::board().handler_data()).await;
+    r.last_is("c1", false, Some("not_reading")).await;
 }
 
 /// A rig on the board recording, all of it up to `at`, connected while GSX

@@ -12,13 +12,15 @@
 //!   goes out and commands are `not_reading`. An `engine` event or another
 //!   hello on the same socket, and nothing else, says when GSX starts (a snapshot is asked for,
 //!   every 10 s and at most 6 times more until everything is there) or
-//!   stops (the state and the block are cleared); either is posted at once.
+//!   stops (the state and the block are cleared).
 //! - POSTs `{health: {code, connectorVersion, schema: 1, reading}}` only
 //!   when (code, reading) changed, and once after sign-in or an update. The
 //!   last accepted value is kept on disk with a fingerprint of the
 //!   credential, so a restart without a change posts nothing. A GSX that is
 //!   not up yet in the first [`GsxTiming::settle`] after MSFS connected is
-//!   not posted: Couatl starts some seconds after the flight loads. For as
+//!   not posted: Couatl starts some seconds after the flight loads, and a
+//!   change between `GSX_NOT_RUNNING` and `GSX_OK` is posted only once it
+//!   held for [`GsxTiming::flip_hold`]. For as
 //!   long after a socket dropped, a port that refuses is a GSX that
 //!   restarts (`GSX_NOT_RUNNING`), not one without the Remote API.
 //! - Nothing is read or posted before the first ticket (or after sign-out
@@ -123,6 +125,9 @@ pub struct GsxTiming {
     /// After MSFS connected, `GSX_NOT_RUNNING` and `GSX_NO_API` wait this
     /// long before they are posted.
     pub settle: Duration,
+    /// A change between `GSX_NOT_RUNNING` and `GSX_OK` is posted only after
+    /// it held this long.
+    pub flip_hold: Duration,
     /// After the GSX socket dropped, before the next detection; doubles
     /// on every drop up to `reconnect_max`.
     pub reconnect_after: Duration,
@@ -140,6 +145,7 @@ impl Default for GsxTiming {
         GsxTiming {
             detect_every: Duration::from_secs(30),
             settle: Duration::from_secs(90),
+            flip_hold: Duration::from_secs(5),
             reconnect_after: Duration::from_secs(2),
             reconnect_max: Duration::from_secs(30),
             stable_after: Duration::from_secs(60),
@@ -699,6 +705,10 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     // After a dropped socket: no probe (and no post) before this.
     let mut redial_at: Option<Instant> = None;
     let mut dropped_at: Option<Instant> = None;
+    // What the last probe or the read loop said, and since when that code;
+    // nothing is known right after a drop.
+    let mut known: Option<GsxCode> = None;
+    let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
     // The account the latch is of, and since when MSFS is away.
     let mut latch_of: Option<String> = None;
@@ -709,6 +719,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut pending: Option<CmdResult> = None;
     let mut cmds_open = true;
     loop {
+        let mut flip_at: Option<Instant> = None;
         let credential = cfg.credential.borrow_and_update().clone();
         let features = *cfg.features.borrow_and_update();
         let tray = *cfg.tray.borrow_and_update();
@@ -746,11 +757,11 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             if !(gsx && gsx_read && tray) {
                 stop_reading(&mut reader, &out).await;
             }
-            // Inside the redial wait nothing is probed or posted; the wait
-            // does not block, so tickets and switches are seen meanwhile.
+            // Inside the redial wait nothing is probed; the wait does not
+            // block, so tickets and switches are seen meanwhile.
             let redialing = reader.is_none() && redial_at.is_some_and(|d| Instant::now() < d);
             if !redialing {
-                let code = match reader.as_mut().map(|r| *r.running.borrow_and_update()) {
+                known = Some(match reader.as_mut().map(|r| *r.running.borrow_and_update()) {
                     Some(true) => GsxCode::Ok,
                     Some(false) => GsxCode::NotRunning,
                     None => {
@@ -790,7 +801,12 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                             code => code,
                         }
                     }
-                };
+                });
+            }
+            if let Some(code) = known {
+                if code_since.is_none_or(|(c, _)| c != code) {
+                    code_since = Some((code, Instant::now()));
+                }
                 let current = GsxPosted {
                     credential: credential_fingerprint(credential),
                     code,
@@ -804,10 +820,20 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                 let now = Instant::now();
                 let settling =
                     matches!(code, GsxCode::NotRunning | GsxCode::NoApi) && now.duration_since(since) < t.settle;
+                // GSX that starts or stops may be a restart: wait if it holds.
+                let flips = posted.as_ref().is_some_and(|p| {
+                    use GsxCode::{NotRunning, Ok};
+                    let same = p.credential == current.credential && p.version == current.version;
+                    same && matches!((p.code, code), (NotRunning, Ok) | (Ok, NotRunning))
+                });
+                flip_at = code_since
+                    .map(|(_, t0)| t0 + t.flip_hold)
+                    .filter(|at| flips && now < *at);
                 let backing_off = backoff.holds(now, &current);
                 let held = refused.as_ref() == Some(credential)
                     || server_off
                     || settling
+                    || flip_at.is_some()
                     || invalid.as_ref() == Some(&current)
                     || backing_off
                     || hold_until.is_some_and(|h| now < h);
@@ -860,6 +886,8 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             }
         } else {
             stop_reading(&mut reader, &out).await;
+            known = None;
+            code_since = None;
         }
         deliver(&mut pending, &reader);
         let next_detect = Instant::now() + t.detect_every;
@@ -867,6 +895,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
             tokio::select! {
                 _ = sleep_until(next_detect), if active.is_some() => break Wake::Other,
                 _ = sleep_until(redial_at.unwrap_or(next_detect)), if redial_at.is_some_and(|d| Instant::now() < d) => break Wake::Other,
+                _ = sleep_until(flip_at.unwrap_or(next_detect)), if flip_at.is_some() => break Wake::Other,
                 w = reader_event(&mut reader) => break w,
                 r = cfg.features.changed() => break if r.is_err() { Wake::Closed } else { Wake::Ticket },
                 r = cfg.credential.changed() => break if r.is_err() { Wake::Closed } else { Wake::Other },
@@ -892,6 +921,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                 let ran = reader.as_ref().map_or(Duration::ZERO, |r| r.started.elapsed());
                 stop_reading(&mut reader, &out).await;
                 // A GSX that accepts and drops at once is not dialled every 2 s.
+                known = None;
                 dropped_at = Some(Instant::now());
                 redial_at = Some(Instant::now() + redial.after(ran, t.stable_after));
             }
@@ -1061,6 +1091,7 @@ mod tests {
         GsxTiming {
             detect_every: Duration::from_millis(30),
             settle: Duration::ZERO,
+            flip_hold: Duration::ZERO,
             reconnect_after: Duration::from_millis(10),
             reconnect_max: Duration::from_millis(40),
             stable_after: Duration::from_secs(60),

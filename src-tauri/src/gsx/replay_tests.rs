@@ -235,10 +235,11 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
     }
 }
 
-/// The shipping timing, but a GSX that does not run is posted at once.
+/// The shipping timing, but a GSX that starts or stops is posted at once.
 fn no_settle() -> GsxTiming {
     GsxTiming {
         settle: Duration::ZERO,
+        flip_hold: Duration::ZERO,
         ..GsxTiming::default()
     }
 }
@@ -407,6 +408,13 @@ impl Rig {
         assert_eq!(got, want);
         // The answer reached the runner, too.
         real_ms(20).await;
+    }
+
+    /// `secs` pass and these are still the only healths posted.
+    async fn only_posted(&mut self, secs: u64, want: &[(&str, bool)]) {
+        self.pass(secs).await;
+        real_ms(50).await;
+        self.posted(want).await;
     }
 
     async fn cmd(&mut self, id: &str, verb: &str, args: Value) {
@@ -1162,13 +1170,64 @@ async fn the_health_follows_gsx_after_the_settle_time() {
     r.posted(&[NOT_RUNNING]).await;
     r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
     r.send(&engine(true)).await;
+    assert!(r.feed().is_some(), "reading starts at once");
+    r.only_posted(4, &[NOT_RUNNING]).await;
+    r.pass(1).await;
     r.posted(&[NOT_RUNNING, OK]).await;
     r.send(&engine(true)).await;
+    r.only_posted(10, &[NOT_RUNNING, OK]).await;
     r.send(&engine(false)).await;
+    assert_eq!(r.feed(), None, "and stops at once");
+    r.only_posted(4, &[NOT_RUNNING, OK]).await;
+    r.pass(1).await;
     r.posted(&[NOT_RUNNING, OK, NOT_RUNNING]).await;
     r.send(&engine(false)).await;
-    r.pass(60).await;
-    r.posted(&[NOT_RUNNING, OK, NOT_RUNNING]).await;
+    r.only_posted(60, &[NOT_RUNNING, OK, NOT_RUNNING]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flip_that_does_not_hold_for_5_s_is_not_posted() {
+    let mut r = rig_with(GsxTiming::default(), None, usize::MAX).await;
+    r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;
+    r.posted(&[OK]).await;
+    r.pass(120).await;
+    for _ in 0..10 {
+        r.send(&engine(false)).await;
+        r.pass(4).await;
+        r.send(&engine(true)).await;
+        r.pass(4).await;
+    }
+    r.only_posted(60, &[OK]).await;
+    // A redial in time is no flip either.
+    r.close().await;
+    r.accept_within(4).await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.only_posted(60, &[OK]).await;
+    // Nor does one that does not hold start the 5 s of the next.
+    r.send(&engine(false)).await;
+    r.pass(3).await;
+    r.send(&engine(true)).await;
+    r.pass(1).await;
+    r.send(&engine(false)).await;
+    r.only_posted(4, &[OK]).await;
+    r.pass(1).await;
+    r.posted(&[OK, NOT_RUNNING]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flip_is_posted_also_while_the_port_refuses() {
+    let mut r = rig_with(GsxTiming::default(), None, 1).await;
+    r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;
+    r.posted(&[OK]).await;
+    r.pass(120).await;
+    r.close().await;
+    // Dials at 2, 6, 14 s: what the first one found has held after 7 s.
+    for _ in 0..12 {
+        real_ms(20).await;
+        advance(Duration::from_secs(1)).await;
+    }
+    r.posted(&[OK, NOT_RUNNING]).await;
 }
 
 #[tokio::test(start_paused = true)]

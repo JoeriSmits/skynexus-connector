@@ -948,8 +948,12 @@ async fn done_after(secs: u64, away: impl Fn(&Rig), back: impl Fn(&Rig)) -> usiz
 #[tokio::test(start_paused = true)]
 async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
     // The ESC menu, a stall, Searching: the driver says there is no flight.
-    let gone = |r: &Rig| drop(r.sim.send_replace(None));
-    let msfs = |r: &Rig| drop(r.sim.send_replace(Some(SimKind::Msfs)));
+    let gone = |r: &Rig| {
+        let _ = r.sim.send_replace(None);
+    };
+    let msfs = |r: &Rig| {
+        let _ = r.sim.send_replace(Some(SimKind::Msfs));
+    };
     assert_eq!(done_after(0, gone, msfs).await, 3);
     assert_eq!(done_after(20, gone, msfs).await, 3);
     assert_eq!(done_after(299, gone, msfs).await, 3);
@@ -958,16 +962,26 @@ async fn msfs_away_for_less_than_five_minutes_keeps_what_got_done() {
 
 #[tokio::test(start_paused = true)]
 async fn another_sim_or_account_forgets_what_got_done_at_once() {
-    let msfs = |r: &Rig| drop(r.sim.send_replace(Some(SimKind::Msfs)));
+    let msfs = |r: &Rig| {
+        let _ = r.sim.send_replace(Some(SimKind::Msfs));
+    };
     for other in [SimKind::Xplane, SimKind::Replay] {
-        let away = |r: &Rig| drop(r.sim.send_replace(Some(other)));
+        let away = |r: &Rig| {
+            let _ = r.sim.send_replace(Some(other));
+        };
         assert_eq!(done_after(0, away, msfs).await, 0, "{other:?}");
     }
-    let sign_in = |r: &Rig| drop(r.credential.send_replace(Some("snc_1".into())));
-    let sign_out = |r: &Rig| drop(r.credential.send_replace(None));
+    let sign_in = |r: &Rig| {
+        let _ = r.credential.send_replace(Some("snc_1".into()));
+    };
+    let sign_out = |r: &Rig| {
+        let _ = r.credential.send_replace(None);
+    };
     assert_eq!(done_after(0, sign_out, sign_in).await, 0);
     // Signed in as someone else before the runner saw the sign-out.
-    let other = |r: &Rig| drop(r.credential.send_replace(Some("snc_2".into())));
+    let other = |r: &Rig| {
+        let _ = r.credential.send_replace(Some("snc_2".into()));
+    };
     assert_eq!(done_after(0, other, |_| ()).await, 0);
 }
 

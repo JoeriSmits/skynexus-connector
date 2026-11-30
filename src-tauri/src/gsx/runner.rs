@@ -494,18 +494,20 @@ async fn read_loop(mut client: GsxClient, mut s: Session, mut cmds: mpsc::Receiv
                         let done = {
                             let run = execute(&mut client, id, cmd);
                             tokio::pin!(run);
-                            loop { tokio::select! {
-                                biased;
-                                r = &mut run => break r,
-                                c = cmds.recv() => {
-                                    match c {
-                                        None => break 'session,
-                                        Some(ToReader::Run(id, ..)) => s.last = Some(refused(id, BUSY)),
-                                        Some(ToReader::Show(r)) => s.last = Some(r),
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    r = &mut run => break r,
+                                    c = cmds.recv() => {
+                                        match c {
+                                            None => break 'session,
+                                            Some(ToReader::Run(id, ..)) => s.last = Some(refused(id, BUSY)),
+                                            Some(ToReader::Show(r)) => s.last = Some(r),
+                                        }
+                                        s.publish();
                                     }
-                                    s.publish();
                                 }
-                            } }
+                            }
                         };
                         s.last = Some(done);
                         // Before anything is published or run: GSX may have stopped.

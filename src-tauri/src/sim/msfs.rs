@@ -39,6 +39,7 @@ use libloading::os::windows::{
 };
 use libloading::Library;
 
+use super::msfs_probe::may_connect;
 use super::msfs_proto::*;
 use super::rate::{RateMode, RateSelector};
 use super::{Sim, SimError, SimExtras};
@@ -231,6 +232,9 @@ impl MsfsSim {
     /// every 3rd visual frame whatever `hz` is. All keep the CHANGED flag.
     pub fn connect(hz: u32) -> Result<Self, ConnectError> {
         let api = simconnect()?;
+        if !may_connect() {
+            return Err(ConnectError::Other("not running".into()));
+        }
         let name = CString::new("SkyNexus Connector").expect("no NUL");
         let mut handle: Handle = ptr::null_mut();
         // SAFETY: valid out-pointer and NUL-terminated name; no window or

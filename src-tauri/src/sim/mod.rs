@@ -14,6 +14,8 @@ use rate::{interval_for, RateSelector};
 
 #[cfg(windows)]
 pub mod msfs;
+#[cfg(windows)]
+mod msfs_probe;
 pub mod msfs_proto;
 pub mod rate;
 pub mod replay;

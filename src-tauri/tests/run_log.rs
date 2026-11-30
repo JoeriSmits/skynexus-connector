@@ -30,6 +30,24 @@ fn child() {
         }
         "second copy" => run_log::end("not the first copy"),
         "crash" => std::process::abort(),
+        // The installer of an update does not start: the app runs on.
+        "update fails, then crash" | "update fails, then quit" => {
+            let before = std::fs::read(dir.join(run_log::MARKER_FILE)).unwrap();
+            run_log::end("an update is being installed");
+            assert!(!dir.join(run_log::MARKER_FILE).exists());
+            run_log::resume();
+            assert_eq!(std::fs::read(dir.join(run_log::MARKER_FILE)).unwrap(), before);
+            if how.ends_with("quit") {
+                run_log::end("closed");
+                std::process::exit(0);
+            }
+            std::process::abort();
+        }
+        // It fails before the run was ended: nothing to take back.
+        "update fails early" => {
+            run_log::resume();
+            run_log::end("closed");
+        }
         "panic" => {
             let secret = "C:\\Users\\someone";
             let _ = std::panic::catch_unwind(|| panic!("in the source"));
@@ -91,5 +109,18 @@ fn every_ending_is_in_the_log() {
     assert!(log.contains("previous run"), "{log}");
     let log = run(&dir, "quit");
     assert!(!log.contains("previous run"), "{log}");
+
+    let log = run(&dir, "update fails, then quit");
+    assert!(log.contains("not ended: still running"), "{log}");
+    assert!(log.contains("ended: closed"), "{log}");
+    assert!(!marker.exists());
+    let log = run(&dir, "update fails early");
+    assert!(!log.contains("not ended"), "{log}");
+    assert!(log.contains("ended: closed"), "{log}");
+    assert!(!marker.exists());
+    run(&dir, "update fails, then crash");
+    assert!(marker.exists(), "watched again after the failed update");
+    let log = run(&dir, "quit");
+    assert!(log.contains("previous run"), "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }

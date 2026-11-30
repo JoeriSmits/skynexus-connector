@@ -1,16 +1,17 @@
 //! What the log says about how a run ended. Every way out writes a line: the
 //! tray's Quit and every other exit of the process ([`end`]; of a second copy
-//! the first one says it was started), and a panic (a hook). A native crash, a kill or a power loss cannot write one, so a
-//! small marker file ([`MARKER_FILE`], next to the log) exists while the tray
-//! app runs: the next start that still finds it logs that the run before did
-//! not close, with that run's version and start time. All of it stays in the
-//! log folder; nothing is sent anywhere.
+//! the first one says it was started), and a panic (a hook). A native crash,
+//! a kill or a power loss cannot write one, so a small marker file
+//! ([`MARKER_FILE`], next to the log) exists while the tray app runs: the next
+//! start that still finds it logs that the run before did not close, with
+//! that run's version and start time. All of it stays in the log folder;
+//! nothing is sent anywhere.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::logs;
 
@@ -19,8 +20,8 @@ pub const MARKER_FILE: &str = "running.txt";
 
 /// The log folder, for the panic hook.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
-/// This process's marker; None when it wrote none (headless).
-static MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// This process's marker and its text; None when it wrote none (headless).
+static MARKER: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 static ENDED: AtomicBool = AtomicBool::new(false);
 
 fn utc_now() -> String {
@@ -78,9 +79,17 @@ pub fn begin(dir: &Path) {
         log::warn!("the previous run ({previous}) ended without closing: it crashed or was killed, or the PC went off");
     }
     let text = format!("{} {}\n", env!("CARGO_PKG_VERSION"), utc_now());
-    match std::fs::write(&path, text) {
-        Ok(()) => *MARKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(path),
-        Err(e) => log::warn!("cannot write {MARKER_FILE}: {e}"),
+    write_marker(&path, &text);
+    *marker() = Some((path, text));
+}
+
+fn marker() -> MutexGuard<'static, Option<(PathBuf, String)>> {
+    MARKER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_marker(path: &Path, text: &str) {
+    if let Err(e) = std::fs::write(path, text) {
+        log::warn!("cannot write {MARKER_FILE}: {e}");
     }
 }
 
@@ -96,14 +105,26 @@ fn describe(marker: &[u8]) -> String {
 }
 
 /// The run ends by itself: the log's last line, and no marker any more. Only
-/// the first call counts.
+/// the first call counts, until [`resume`].
 pub fn end(why: &str) {
     if ENDED.swap(true, Ordering::SeqCst) {
         return;
     }
     log::info!("ended: {why}");
-    if let Some(path) = MARKER.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    if let Some((path, _)) = marker().as_ref() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The run goes on after all: the updater ends it just before it starts the
+/// installer, which may fail. Nothing if it was not ended.
+pub fn resume() {
+    if !ENDED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    log::info!("not ended: still running");
+    if let Some((path, text)) = marker().as_ref() {
+        write_marker(path, text);
     }
 }
 

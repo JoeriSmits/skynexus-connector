@@ -303,6 +303,7 @@ fn run_tray(rt: &tokio::runtime::Runtime, engine: Arc<Engine>) {
                 log::info!("updater: installing {} on quit", update.version);
                 if let Err(e) = update.install(bytes) {
                     log::warn!("updater: install failed: {e}");
+                    run_log::resume();
                 }
             }
             run_log::end("closed");
@@ -385,7 +386,10 @@ async fn update_loop(app: tauri::AppHandle, engine: Arc<Engine>, pending: Pendin
                     log::info!("updater: installing {}", update.version);
                     match update.install(bytes) {
                         Ok(()) => app.restart(),
-                        Err(e) => log::warn!("updater: install failed: {e}"),
+                        Err(e) => {
+                            log::warn!("updater: install failed: {e}");
+                            run_log::resume();
+                        }
                     }
                 }
             }

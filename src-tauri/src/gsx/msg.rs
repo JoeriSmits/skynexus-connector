@@ -51,13 +51,27 @@ pub struct Service {
     pub phase: Option<String>,
 }
 
+/// One of the airport's parkings: what it can be asked for by, as GSX has it
+/// (padded). Which of these are there differs per airport.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parking {
+    /// `uiGateName`, the name the gate list carries.
+    pub gate_name: Option<String>,
+    /// `uiName`, the area and the name.
+    pub name: Option<String>,
+    /// `bglName`.
+    pub bgl: Option<String>,
+    pub number: Option<u32>,
+}
+
 /// `handlerData`: where the aircraft is, and what it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Handler {
     /// The airport's ICAO code; None away from an airport GSX handles.
     pub airport: Option<String>,
-    /// The parkings' `uiGateName`, as GSX has them (padded).
-    pub parkings: Vec<String>,
+    /// Every parking that can be told from nothing, so that a value only one
+    /// of them has is known to be unique.
+    pub parkings: Vec<Parking>,
     pub gate: Option<String>,
     pub gate_type: Option<String>,
     /// The aircraft's ICAO type.
@@ -230,6 +244,16 @@ fn services(v: &Value) -> Change<Vec<Service>> {
     (list.is_empty() || !got.is_empty()).then_some(Some(got))
 }
 
+fn parking(v: &Value) -> Option<Parking> {
+    let p = Parking {
+        gate_name: text(v.get("uiGateName")),
+        name: text(v.get("uiName")),
+        bgl: text(v.get("bglName")),
+        number: num(v.get("number")),
+    };
+    (p != Parking::default()).then_some(p)
+}
+
 fn handler(v: &Value) -> Change<Handler> {
     if v.is_null() {
         return Some(None);
@@ -242,7 +266,7 @@ fn handler(v: &Value) -> Change<Handler> {
         parkings: parkings
             .into_iter()
             .flatten()
-            .filter_map(|p| text(p.get("uiGateName")))
+            .filter_map(parking)
             .collect(),
         gate: text(at("/gate/uiGateName")),
         gate_type: text(at("/gate/uiType")),
@@ -399,6 +423,48 @@ mod tests {
         assert_eq!(one(json!({"id":"GPU","stateRaw":5.0})).state, 5);
         let s = one(json!({"id":"GPU","stateRaw":5,"detail":{"pax":{"done":1.5,"total":2}}}));
         assert_eq!(s.pax, None);
+    }
+
+    #[test]
+    fn a_parking_keeps_what_it_can_be_asked_for_by() {
+        let of = |list: Value| {
+            let u = update(json!({"type":"patch","path":"/handlerData","value":{"airport":{"parkings":list}}}));
+            u.handler.unwrap().unwrap().parkings
+        };
+        let got = of(json!([
+            {"uiGateName":" Gate 16 ","uiName":"Gates N/A | Gate 16 ","bglName":"Gate","number":16,
+             "index":4,"uiType":"Gate Medium","uiNameWithParkingSystem":"x"},
+            {"uiGateName":" Gate 17 ","uiName":null,"index":5},
+            {"uiName":"Apron","uiGateName":" "},
+            {"number":0},
+            {"index":7,"uiType":"Ramp"},
+            7,
+        ]));
+        let t = |s: &str| Some(s.to_string());
+        let want = [
+            Parking {
+                gate_name: t(" Gate 16 "),
+                name: t("Gates N/A | Gate 16 "),
+                bgl: t("Gate"),
+                number: Some(16),
+            },
+            Parking {
+                gate_name: t(" Gate 17 "),
+                ..Parking::default()
+            },
+            Parking {
+                name: t("Apron"),
+                ..Parking::default()
+            },
+            Parking {
+                number: Some(0),
+                ..Parking::default()
+            },
+        ];
+        assert_eq!(got, want);
+        for odd in [json!("16"), json!(-1), json!(1.5), json!(null), json!([16])] {
+            assert_eq!(of(json!([{"uiName":"x","number":odd}]))[0].number, None, "{odd}");
+        }
     }
 
     #[test]

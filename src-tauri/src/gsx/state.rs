@@ -1,7 +1,7 @@
 //! The merged GSX state of one connection: the snapshots and patches of the
 //! Remote API, cut down to what SkyNexus uses ([`super::msg`]).
 
-use super::msg::{Handler, Service, Simbrief, Update};
+use super::msg::{Handler, Parking, Service, Simbrief, Update};
 
 /// A snapshot sets the keys it carries and a patch one key; a key that is
 /// not carried stays, `null` removes it. The read loop clears the state when
@@ -71,8 +71,8 @@ impl GsxState {
         self.services().iter().find(|s| s.id == id)
     }
 
-    /// The names of the airport's parkings as GSX has them (padded).
-    pub fn parkings(&self) -> &[String] {
+    /// The airport's parkings as GSX has them (padded).
+    pub fn parkings(&self) -> &[Parking] {
         self.handler.as_ref().map_or(&[], |h| &h.parkings)
     }
 
@@ -225,6 +225,7 @@ mod tests {
         assert_eq!(s.gate(), Some(" Gate H1 "));
         assert_eq!(s.parkings().len(), 284);
         assert_eq!(format!("{s:?}").len(), small);
+        assert!(small < 100_000, "{small}");
         v["value"]["gate"] = json!(null);
         put(&mut s, &v);
         assert_eq!(s.gate(), None);

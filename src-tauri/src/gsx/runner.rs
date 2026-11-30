@@ -433,7 +433,8 @@ impl Session {
             return None;
         }
         let gates = parkings(&self.state).map(|p| p.names);
-        match resolve_gate(&id, cmd, gates.as_deref(), self.state.parkings()) {
+        let names: Vec<String> = self.state.parkings().iter().filter_map(|p| p.gate_name.clone()).collect();
+        match resolve_gate(&id, cmd, gates.as_deref(), &names) {
             Ok(cmd) => Some((id, cmd)),
             Err(r) => {
                 self.last = Some(r);

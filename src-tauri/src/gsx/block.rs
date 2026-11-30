@@ -279,7 +279,10 @@ pub fn gate_list(state: &GsxState) -> GateList {
     let Some(apt) = state.airport().and_then(icao) else {
         return GateList::Nothing;
     };
-    let names: Vec<String> = state.parkings().iter().filter_map(|n| gate_name(n)).collect();
+    let names: Vec<String> = {
+        let names = state.parkings().iter().filter_map(|p| p.gate_name.as_deref());
+        names.filter_map(gate_name).collect()
+    };
     if names.is_empty() {
         return GateList::Nothing;
     }
@@ -615,7 +618,7 @@ mod tests {
         put(&mut st, &fixtures::board().handler_data());
         assert_eq!(st.parkings().len(), 284);
         let p = parkings(&st).unwrap();
-        let want: Vec<&str> = st.parkings().iter().map(|n| n.trim()).collect();
+        let want: Vec<&str> = st.parkings().iter().map(|p| p.gate_name.as_deref().unwrap().trim()).collect();
         assert_eq!(p.names, want, "in GSX's order");
         let times = |n: &str| p.names.iter().filter(|x| *x == n).count();
         assert_eq!((times("Gate H1"), times("Gate 16")), (1, 2));

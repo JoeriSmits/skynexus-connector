@@ -6,7 +6,7 @@ An optional tray app for [SkyNexus](https://skynexus.nl), the EFB for flight-sim
 
 Tauri 2, Rust core, tray only (no window). Windows first; the macOS build covers X-Plane. MIT licensed.
 
-What it does not do: install anything in the sim, write to the sim, open a listening port, scan processes, or store frames. Connections are outbound only: the SkyNexus web app (pairing and tickets) and the relay. The one file of the sim's it touches is MSFS's `exe.xml` add-on list, for "Start with MSFS" (see below), and only its own entry there.
+What it does not do: install anything in the sim, write to the sim, open a listening port, scan processes, or store frames. Connections are outbound only: the SkyNexus web app (pairing, tickets and health) and the relay, and on this computer the sim and the add-ons it reads (GSX Pro, TechLog). The one file of the sim's it touches is MSFS's `exe.xml` add-on list, for "Start with MSFS" (see below), and only its own entry there.
 
 ## Dev quick start
 
@@ -49,6 +49,7 @@ The Windows-only SimConnect code type-checks from a Mac with `rustup target add 
 | `--ephemeral` | Keep the credential in memory, not in the OS keychain. |
 | `--no-browser` | Do not open the browser during pairing. |
 | `--hz <1-2>` | Own-aircraft frame rate in the air. Default 1. On the ground below 40 kt it is always 4 Hz (the relay allows at most 5 frames per second). |
+| `--gsx-record <file>` | Record GSX Pro's local Remote API to a file until Ctrl+C. No tray, pairing or relay. |
 | `--launched-by-msfs` | Set by the `exe.xml` entry: quit once MSFS has closed. |
 
 The keychain entry is per web-app host, so a dev `--base-url` never touches the production credential. Release builds accept plain `http://` and `ws://` only for localhost; anything else must be `https://` or `wss://`, and a relay URL handed out in a ticket must be `wss://`. Release builds on Windows have no console, so use a debug build for `--headless` there.
@@ -59,7 +60,8 @@ The keychain entry is per web-app host, so a dev `--base-url` never touches the 
 2. **Tickets.** The credential buys a 15-minute ES256 ticket at `POST /api/connector/ticket`, refreshed 90 s before expiry. Expiry runs on the monotonic clock from `expires_in`, so a PC with a wrong clock still works; the JWT time is only used to warn about the clock. `Retry-After` on 429 and 503 is honoured. 401 means revoked (sign out); 403 `not_enabled` keeps the credential and asks again every 5 minutes.
 3. **Relay.** WebSocket to `/v1/connector/ws`; the first message is `{"type":"auth","ticket":...}`, then the relay acks `ready` and the connector sends bare frames. At the refresh time it sends the new ticket as another auth message on the same socket and the relay acks `ready` again, so the stream never stops for a refresh; a relay that does not ack within 5 s (one without renewal) gets a reconnect with that ticket. The ticket never goes in the URL (the relay answers `?ticket=` with HTTP 400). Backoff with jitter; close 4001 refreshes the ticket at once, 4003 fetches a new one (it also means the clock is off), 4029 waits 45 s, 1009 means a frame was too big; an upgrade answered 429 or 503 backs off from 5 s to 60 s.
 4. **Frames:** `{v:1, t, sim, own:{lat, lon, altFt, gsKt, hdg, trk, vsFpm, onGround, fuelKg?, callsign?}, traffic?:[{id, callsign?, lat, lon, altFt, gsKt, hdg, onGround?}]}`. Own latitude and longitude carry 6 decimals (about 0.1 m, so the docking board's STOP within 1 m works on real positions), traffic 5. `fuelKg` is total fuel on board in whole kilograms (MSFS `FUEL TOTAL QUANTITY WEIGHT` in pounds, converted; X-Plane `sim/flightmodel/weight/m_fuel_total`); it is left out when the sim gives no finite value of 0 or more, and fuel alone never triggers a frame, so a parked aircraft with the APU running stays on its heartbeat. Own position goes out when it changes: at most 4 times a second while the aircraft is on the ground and slower than 40 kt (taxi and docking), at most `--hz` times a second otherwise. The switch has hysteresis: back to the air rate above 45 kt or once airborne, so a roll near 40 kt does not flap. A parked aircraft sends only a 5 s heartbeat (the map calls a stream stale after 10 s). Traffic rides along at most every 2 s: the nearest 150 (the relay rejects more), cut further to stay under 15 KB (the relay's limit is 16 KB). Target ids and callsigns are trimmed printable ASCII; a non-ASCII callsign is left out rather than mangled.
-5. **Sign out** revokes the device (`DELETE /api/connector/devices` with the credential) and forgets the credential.
+5. **GSX** rides on the frames of MSFS as `gsx` (the block, or `null` for 15 s once GSX went away) and `gsxParkings`; see [GSX Pro](#gsx-pro-msfs-on-windows).
+6. **Sign out** revokes the device (`DELETE /api/connector/devices` with the credential) and forgets the credential.
 
 All web app request and response shapes live in `src-tauri/src/api.rs`; the relay protocol in `src-tauri/src/relay.rs`. Frames only ever go from your connector to your own map: the relay forwards them to the browser tabs of the same account and never back to a connector.
 
@@ -70,6 +72,19 @@ Auto-detect tries, every 5 s until one answers: MSFS, the X-Plane web API, X-Pla
 - **MSFS 2020/2024 (Windows):** SimConnect, with `SimConnect.dll` loaded at runtime from an absolute path beside the exe only (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`; never the current directory or `PATH`). Without the DLL the tray says "SimConnect.dll missing next to the app; reinstall". The DLL is in `src-tauri/vendor/` (Microsoft's, from the MSFS SDK, under its EULA and not MIT; see the README there); the installer places it next to the exe. For a debug build, copy it next to `target/debug/skynexus-connector.exe`. Own aircraft with the changed-only flag (position epsilon 0.000001°, about 0.1 m): once per second in the air (every 11th visual frame at `--hz 2`), every 3rd visual frame on the ground below 40 kt (5 Hz even at 15 fps; the driver sends 4). The request is replaced only when the aircraft changes between those states, so the airborne part of a flight costs no more SimConnect traffic than at 1 Hz; traffic (aircraft and helicopters within 80 km) every 2 s. vPilot never sets the on-ground flag for injected aircraft, so it is inferred from height above ground and speed. Every 2 s it also asks the "Sim" system state: 1 is a flight, 0 the menus or loading (tray: "MSFS running, no flight loaded", nothing streamed). MSFS 2024 answers nothing at all while it starts, and a connection opened too early can stay mute for good, so one with no "Sim" answer 45 s after opening is replaced; after that, 15 s of silence in a flight or 120 s outside one counts as gone.
 - **X-Plane 12.1.1+:** the built-in web API on `localhost:8086`. If X-Plane answers 403, untick "Disable incoming traffic" in Settings > Network. X-Plane pushes changed values at about 10 Hz, enough for the 4 Hz taxi rate. Traffic comes from the TCAS target datarefs that xPilot (XPMP2), LiveTraffic and X-Plane AI fill.
 - **X-Plane 11 and 12.0:** UDP RREF to port 49000 from an ephemeral local port, own aircraft at 10 Hz (so each 4 Hz taxi frame has a fresh sample) and the multiplayer slots at 5 Hz. Traffic from the 19 legacy multiplayer slots, without callsigns.
+
+## GSX Pro (MSFS on Windows)
+
+While MSFS is connected, the connector looks for GSX Pro and reads its local Remote API (a WebSocket on `127.0.0.1`, wire protocol 1; the port is `remote_server_port` in `CouatlAddons.ini`, 8744 without it). "Read GSX" in the tray and the ticket's `features` turn reading off. All of it is in `src-tauri/src/gsx/`.
+
+- **Health:** `POST /api/connector/gsx` with `{health: {code, connectorVersion, schema: 1, reading}}`, only when it changed. GSX's port answers before GSX runs and says so; that is `GSX_NOT_RUNNING`, and the socket is kept until GSX runs. There is no GSX version to report.
+- **Block:** `gsx: {v: 1, apt?, gate?, gateType?, svc: [{id, s, c}], pax?: {board, total}, cargo?: {done, total}, cargoPct?, done?, last?}`, at most 1500 bytes. `s` is GSX's raw state 1 to 7. `pax` and `cargo` come from Boarding's detail (passengers also from the sim's L:vars), `cargoPct` only exists as an L:var; GSX's progress text switches unit and is not used. GSX shows a service as completed for 10 s only, so `done` keeps when Boarding, Refueling and Catering were completed, until that turnaround is over.
+- **Gate names:** `gsxParkings: {apt, names}`, when the airport changes and every 60 s. A name two gates share, and one over 24 characters, is left out.
+- **Commands** from the account's own EFB, over the relay: `gsx.gate` (`gate.select` with `force: false`, which only prepares the gate), `gsx.simbrief` and `gsx.read`. Nothing else reaches GSX: no services, no pushback.
+- **Messages are cut down on arrival** to the fields above (one can be 1.7 MB), and a malformed one changes nothing.
+- **Log:** one line per change, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, at most one a second. It stays on this computer.
+
+The tests replay two sanitised recordings (`src-tauri/tests/fixtures/gsx/turnaround-*.jsonl`) over a local WebSocket through all of that. What the frames carried is in `turnaround-*.blocks.jsonl`; `GSX_UPDATE_GOLDEN=1 cargo test golden` writes those again. `--gsx-record <file>` records the Remote API; keep recordings out of the repo.
 
 ## Start with MSFS (Windows)
 
@@ -86,7 +101,7 @@ All of it is in `src-tauri/src/msfs_launch.rs`.
 
 ## Logs
 
-Release builds on Windows have no console, so every log line also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged. `RUST_LOG` still sets the level.
+Release builds on Windows have no console, so every log line also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services are. `RUST_LOG` still sets the level.
 
 ## Replay files
 
@@ -117,6 +132,8 @@ src-tauri/
     tray.rs               tray menu
     msfs_launch.rs        Start with MSFS: the exe.xml entry, quit when MSFS closes
     logs.rs               the log file, rotation, diagnostics.txt
+    gsx/                  GSX Pro: detection, health, read loop, block, commands
+    techlog/              TechLog: presence, snapshots
     sim/
       mod.rs              Sim trait, auto-detect, pacing driver
       rate.rs             own-aircraft rate: 4 Hz taxiing, the air rate otherwise

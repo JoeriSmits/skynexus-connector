@@ -10,6 +10,8 @@ What the SkyNexus Connector sends, where, and how to stop it. It sends nothing u
 | The device credential, to get relay tickets | SkyNexus (`app.skynexus.nl`) | About every 15 minutes while it runs |
 | Your own aircraft: position, altitude, ground speed, heading, track, vertical speed, on-ground, and the callsign set in the sim | The SkyNexus relay (`charts.skynexus.nl`), which passes it to **your own** SkyNexus map only | About once a second while a flight is loaded and you are signed in |
 | Traffic the sim knows within 80 km (AI, or other pilots from a network client): position, altitude, speed, heading and callsign | The same relay, to your own map only | At most every 2 seconds, with your own position |
+| Whether GSX Pro is installed, running and read by the Connector, with the Connector's version (MSFS on Windows only) | SkyNexus (`app.skynexus.nl`) | When one of them changes, and once after you sign in or the Connector updates |
+| From GSX Pro, while "Read GSX" is on and GSX runs: the airport, your gate and the airport's gate names, the state of its services, boarding and cargo counts, when boarding, refuelling and catering were completed, and the result of the last thing SkyNexus asked GSX | The relay, to your own map only | With your own position: when it changes, and at least every 5 seconds |
 | A request for the latest version (no personal data) | GitHub (`github.com`) | Every 6 hours, in release builds |
 
 As with any connection, SkyNexus and GitHub see your IP address. Requests to SkyNexus carry the app version (`SkyNexusConnector/<version>`) and nothing else about your system.
@@ -18,18 +20,20 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 
 - The relay does not store frames: they go to your open map tabs and nowhere else, and never to another account.
 - No analytics, no telemetry, no crash reports, no advertising.
-- It does not read anything from your computer except the simulator data above and its own settings.
+- It does not read anything from your computer except the simulator data above, GSX Pro's local remote control (and whether GSX is installed, and its port), TechLog if you switch on "Read TechLog", and its own settings.
+- Of what GSX sends, it keeps and passes on only what is listed above. It asks GSX for two things only, when your own SkyNexus does: to prepare your gate, and to reload the SimBrief plan.
 
 ## What stays on your computer
 
 - The device credential, in Windows Credential Manager or the macOS Keychain.
-- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position, and they are never uploaded; you share `diagnostics.txt` yourself if you want help.
+- Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position. With GSX they hold the states and the passenger and cargo counts of its services. They are never uploaded; you share `diagnostics.txt` yourself if you want help.
 - Its settings, and on Windows one entry in MSFS's `exe.xml` add-on list ("Start with MSFS").
 
 ## How to stop it
 
 - **Pause:** Quit from the tray. Nothing is sent while it is not running or while no flight is loaded.
 - **Stop for good:** Sign out from the tray. That revokes the device on SkyNexus and deletes the credential from this computer. You can also remove the device in your SkyNexus account.
+- **Read GSX** in the tray turns reading GSX off; so does the switch in SkyNexus.
 - **Start with MSFS** and **Start at login** can be switched off in the tray.
 - **Uninstall** removes the app and its `exe.xml` entry.
 

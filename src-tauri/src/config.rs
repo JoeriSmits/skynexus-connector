@@ -114,12 +114,14 @@ pub struct Cli {
     pub gsx_record: Option<PathBuf>,
 
     /// Find out by which form of its name GSX knows the gate the aircraft is
-    /// parked at, and write it to FILE. Runs without tray, pairing or relay.
+    /// parked at, and write it to FILE. Run it parked at the gate. Runs
+    /// without tray, pairing or relay.
     #[arg(long, value_name = "FILE")]
     pub gsx_gate_test: Option<PathBuf>,
 
-    /// After --gsx-gate-test: write what changes in GSX's state for 15
-    /// minutes more, or until Ctrl+C.
+    /// After --gsx-gate-test: write what changes in GSX's state for 30
+    /// minutes more, or until Ctrl+C. Do not press Ctrl+C before it says
+    /// "watching".
     #[arg(long, requires = "gsx_gate_test")]
     pub watch: bool,
 

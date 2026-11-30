@@ -3,18 +3,23 @@
 //! goes to SkyNexus. The answers go to FILE, every line at once.
 //!
 //! It asks only for the gate the aircraft is parked at, never with force or
-//! revokeServices, so a match is refused (`already_parked`,
+//! revokeServices, and looks right before every message that it still is:
+//! state 5, the `parking` key that gate, no service that runs
+//! ([`World::not_parked`]). So a match is refused (`already_parked`,
 //! `already_selected`) and nothing changes. A form GSX could take for another
 //! parking is not sent, and an ok (a gate was prepared) ends the test. What it
 //! can send is [`Ask`]: the menu is opened and closed, nothing in it is
-//! picked. With `--watch` it keeps writing what changes in GSX's state, so a
+//! picked, and only a menu it opened itself is closed, unless that went away
+//! meanwhile. With `--watch` it keeps writing what changes in GSX's state, so a
 //! pilot can pick a gate by hand.
 //!
 //! What it writes of GSX's state is gate names, flags and small numbers: no
-//! other text ([`redact`]), and nothing of the flight, aircraft or billing.
+//! other text ([`redact`]), and nothing of the flight, aircraft or billing. Of
+//! what changes in a parking it writes the names of the fields.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -33,6 +38,11 @@ const SMALL: usize = 200;
 const ANSWER: usize = 1_500;
 /// A gate name shorter than this is not looked for inside other text.
 const NAME_MIN: usize = 3;
+/// So many parkings that changed at once are one line, so many fields named,
+/// and so many of these lines written in all.
+const PARKINGS_MAX: usize = 5;
+const FIELDS_MAX: usize = 12;
+const CHANGES_MAX: usize = 2_000;
 /// So many answers missing in a row end the test.
 const MAX_SILENT: u32 = 3;
 
@@ -48,8 +58,8 @@ pub struct Timing {
     pub menu: Duration,
     /// After this no gate is asked for any more.
     pub tries: Duration,
-    /// After this everything stops but closing the menu and the socket, which
-    /// take at most two answers and the gap more.
+    /// After this everything stops but closing the menu, reading what still
+    /// comes and closing the socket: three answers and two gaps more at most.
     pub hard: Duration,
     pub watch: Duration,
 }
@@ -63,9 +73,9 @@ impl Default for Timing {
             data: s(10),
             answer: s(3),
             menu: s(2),
-            tries: s(65),
-            hard: s(80),
-            watch: s(15 * 60),
+            tries: s(60),
+            hard: s(75),
+            watch: s(30 * 60),
         }
     }
 }
@@ -93,7 +103,7 @@ impl Ask {
     }
 }
 
-/// Runs until done, Ctrl+C, or with `watch` 15 minutes more.
+/// Runs until done, Ctrl+C, or with `watch` 30 minutes more.
 pub async fn run(path: &Path, port: u16, watch: bool) -> anyhow::Result<()> {
     let url = format!("ws://127.0.0.1:{port}");
     run_until(path, &url, watch, &Timing::default(), async {
@@ -137,6 +147,10 @@ pub async fn run_until(
     report.line(&format!(
         "SkyNexus Connector {version}, GSX gate test, at unix time {at}"
     ));
+    let end = if watch { "watching" } else { "done" };
+    report.line(&format!(
+        "run this parked at a gate, services off, GSX's menu closed. Do not press Ctrl+C before it says \"{end}\""
+    ));
     tokio::pin!(stop);
     let hard = report.started + t.hard;
     let connect = tokio::time::timeout(t.connect, tokio_tungstenite::connect_async(url));
@@ -154,34 +168,43 @@ pub async fn run_until(
         world: World::default(),
         next_id: 0,
         last_sent: None,
-        menu_open: false,
+        menu: Menu::NotOurs,
+        needs_menu: false,
+        prepared: false,
         open_ids: vec![],
         answers: vec![],
     };
-    // Whatever ends the test, the menu is closed after it.
-    let done = tokio::select! {
-        r = s.test() => r,
-        _ = &mut stop => Err(End::Stopped),
-        _ = tokio::time::sleep_until(hard) => Err(End::TooLong),
+    let mut end = tokio::select! {
+        r = s.test() => r.err().unwrap_or(End::Done),
+        _ = &mut stop => End::Stopped,
+        _ = tokio::time::sleep_until(hard) => End::TooLong,
     };
-    if s.menu_open && !matches!(done, Err(End::Gone)) {
-        s.report.line("closing the menu");
-        let _ = s.close_menu().await;
-    }
-    s.summary();
-    match done {
-        Ok(()) if watch => {
-            s.report.line("watching: pick a gate in GSX by hand now. Ctrl+C stops.");
-            let end = Instant::now() + t.watch;
-            let why = tokio::select! {
-                r = s.hear(end, None) => r.err().unwrap_or(End::Done),
-                _ = &mut stop => End::Stopped,
-            };
-            s.report.line(why.text());
+    // Whatever ended the test, the menu it opened is closed after it.
+    if s.menu == Menu::Ours {
+        s.report.line("closing the menu of the test");
+        if s.close_menu().await == Err(End::Gone) {
+            end = End::Gone;
         }
-        Ok(()) => s.report.line(End::Done.text()),
-        Err(why) => s.report.line(why.text()),
     }
+    let end_of = |s: &Session, end: End| if s.prepared { End::Prepared } else { end };
+    if watch && end_of(&s, end).watches() {
+        s.summary();
+        s.report.line(end.text());
+        s.report
+            .line("watching: pick a gate in GSX by hand now. Ctrl+C stops it.");
+        let until = Instant::now() + t.watch;
+        end = tokio::select! {
+            r = s.hear(until, None) => r.err().unwrap_or(End::Watched),
+            _ = &mut stop => End::Stopped,
+        };
+    } else {
+        // What still comes: an ok to a gate that got no answer in time.
+        let more = if s.open_ids.is_empty() { t.gap } else { t.answer };
+        let _ = s.hear(Instant::now() + more, None).await;
+        s.summary();
+    }
+    let end = end_of(&s, end);
+    s.report.line(end.text());
     let _ = tokio::time::timeout(t.gap, s.ws.close(None)).await;
     Ok(())
 }
@@ -192,17 +215,30 @@ enum End {
     Done,
     /// Something it needs is not there; the file says what.
     Missing,
+    /// The aircraft is not parked; the file says by what.
+    NotParked,
     /// GSX prepared a gate.
     Prepared,
     /// The gate, the list or GSX is not what it was.
     Changed,
+    /// A menu is open, or GSX does not say.
+    MenuShown,
+    /// The menu the test opened is gone: it was closed, or GSX restarted.
+    MenuLost,
     Silent,
     TooLong,
     Stopped,
     Gone,
+    /// The time to watch is over.
+    Watched,
 }
 
 impl End {
+    /// `--watch` goes on after this. Not after an ok: that stops at once.
+    fn watches(self) -> bool {
+        !matches!(self, End::Prepared | End::Stopped | End::Gone)
+    }
+
     fn text(self) -> &'static str {
         match self {
             End::Done => "done",
@@ -210,11 +246,17 @@ impl End {
             End::Prepared => {
                 "GSX ANSWERED OK: A GATE WAS PREPARED. THE TEST STOPPED. CHECK THE GATE IN GSX BEFORE YOU GO ON."
             }
-            End::Changed => "stopped: GSX, its gate or its gate list changed",
+            End::NotParked => "stopped: GSX does not say that the aircraft is parked",
+            End::Changed => "stopped: GSX, its gate or its gate list changed, or the aircraft is not parked any more",
+            End::MenuShown => {
+                "stopped: a GSX menu is open already: close it and run the test again for the other rounds"
+            }
+            End::MenuLost => "the menu of the test is gone: no menu is closed any more",
             End::Silent => "stopped: GSX does not answer",
             End::TooLong => "stopped: the test took too long",
             End::Stopped => "stopped by you",
             End::Gone => "stopped: GSX closed the connection",
+            End::Watched => "done watching",
         }
     }
 }
@@ -415,7 +457,20 @@ struct World {
     sources: Value,
     customized: Option<u64>,
     parking: Option<String>,
-    menu_shown: bool,
+    /// What GSX says of the aircraft; None when it does not say.
+    state: Option<i64>,
+    /// GSX said of every service that it does not run.
+    idle: bool,
+    menu_shown: Option<bool>,
+    /// GSX said (again) that no menu is shown, or restarted.
+    menu_gone: bool,
+    /// The airport the fields below are of.
+    prints_of: Option<String>,
+    /// The field names there were, and of every parking its name and what
+    /// its fields looked like: field and hash.
+    field_names: Vec<String>,
+    prints: HashMap<String, Vec<(u16, u64)>>,
+    change_lines: usize,
     /// What was last written of every key.
     shown: BTreeMap<String, String>,
     /// GSX's gate names, for [`redact`].
@@ -476,12 +531,16 @@ impl World {
             Some("hello") => {
                 self.capabilities = v.get("capabilities").cloned().unwrap_or(Value::Null);
                 self.running = v.get("gsxRunning").and_then(Value::as_bool).unwrap_or(true);
+                self.forget();
                 let (caps, on) = (brief(&self.capabilities, SMALL), self.running);
                 out.push(format!("hello: GSX running {on}, capabilities {caps}"));
             }
             Some("event") if v["topic"] == "engine" => {
                 if let Some(on) = v.get("gsxRunning").and_then(Value::as_bool) {
                     self.running = on;
+                    if !on {
+                        self.forget();
+                    }
                     let restarting = v["restarting"] == json!(true);
                     out.push(format!("engine event: GSX running {on}, restarting {restarting}"));
                 }
@@ -506,12 +565,44 @@ impl World {
         out
     }
 
+    /// GSX starts over: nothing it said of the aircraft or a menu counts.
+    fn forget(&mut self) {
+        (self.state, self.parking, self.idle, self.menu_shown) = (None, None, false, None);
+        self.menu_gone = true;
+    }
+
+    /// Why the aircraft is not parked at `gate`, as far as GSX says: what it
+    /// does not say counts as not parked.
+    fn not_parked(&self, gate: &Gate) -> Option<&'static str> {
+        let key = self.parking.as_deref().map(single_spaces);
+        let names = [&gate.p.name, &gate.p.gate_name].map(|n| n.as_deref().map(single_spaces));
+        if self.state != Some(5) {
+            return Some("GSX's state is not 5 (parked)");
+        }
+        if key.is_none() || !names.contains(&key) {
+            return Some("GSX's parking key is not the gate it has");
+        }
+        (!self.idle).then_some("a service is requested or runs, or GSX does not say")
+    }
+
     fn key(&mut self, key: &str, v: &Value, out: &mut Vec<String>) {
         match key {
             "handlerData" => return self.handler_data(v, out),
             "parking" => self.parking = v.as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
-            "menuShown" => self.menu_shown = v.as_bool().unwrap_or(false),
+            "state" => self.state = v.as_i64(),
+            "menuShown" => {
+                self.menu_shown = v.as_bool();
+                self.menu_gone |= self.menu_shown != Some(true);
+            }
+            "menu" => {
+                for (what, at) in [("subtitle", "/subtitle"), ("entries[0]", "/entries/0")] {
+                    let text = redact(v.pointer(at).unwrap_or(&Value::Null), &self.names);
+                    self.show(&format!("menu.{what}"), &text, out);
+                }
+            }
             "services" => {
+                let quiet = |s: &Value| matches!(s["stateRaw"].as_u64(), Some(1 | 2 | 3 | 6));
+                self.idle = v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(quiet));
                 for s in v.as_array().into_iter().flatten() {
                     if let (Some(id), Some(n)) = (s["id"].as_str(), s["stateRaw"].as_u64()) {
                         if id.len() <= 40 && id.chars().all(char::is_alphanumeric) {
@@ -570,21 +661,33 @@ impl World {
                 }
             }
         }
+        let same_airport = self.prints_of == self.airport;
+        let mut lines = self.parking_changes(list.map_or(&[], Vec::as_slice), same_airport);
+        self.prints_of = self.airport.clone();
         let (apt, n) = (json!(self.airport), self.parkings.len());
         self.show("handlerData.airport", &json!({"icao":apt,"parkings":n}), out);
         let gate = self.gate.as_ref().map_or(Value::Null, Gate::json);
         self.show("handlerData.gate", &gate, out);
-        // Flags, whole numbers and gate names right under the two, but not
+        out.append(&mut lines);
+        // Of lists and objects only that they changed. Flags, whole numbers and gate names right under the two, but not
         // the first time: only a change says something.
         for of in ["airport", "gate"] {
             let fields = v.get(of).and_then(Value::as_object);
             for (k, v) in fields.into_iter().flatten().filter(|(k, _)| !private(k)) {
+                let key = format!("handlerData.{of}.{k}");
+                if v.is_array() || v.is_object() {
+                    let was = self.shown.insert(format!("{key} as a whole"), print(v).to_string());
+                    let other = was.is_some_and(|w| w != print(v).to_string());
+                    if other && k != "parkings" && same_airport && gate_was == self.gate && plain_name(k) {
+                        out.extend(self.change(format!("{key} changed")));
+                    }
+                    continue;
+                }
                 let value = match v {
                     Value::Bool(_) | Value::String(_) | Value::Null => redact(v, &self.names),
                     Value::Number(n) if n.is_i64() || n.is_u64() => redact(v, &self.names),
                     _ => continue,
                 };
-                let key = format!("handlerData.{of}.{k}");
                 let (first, mut lines) = (!self.shown.contains_key(&key), vec![]);
                 self.show(&key, &value, &mut lines);
                 if !first && gate_was == self.gate {
@@ -595,7 +698,110 @@ impl World {
     }
 }
 
+/// What a value looked like, to see that it changed without keeping it.
+fn print(v: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.to_string().hash(&mut h);
+    h.finish()
+}
+
+/// A field name that can be written as it is.
+fn plain_name(k: &str) -> bool {
+    k.len() <= 40 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl World {
+    /// A line about a change, if there may be more of them.
+    fn change(&mut self, line: String) -> Option<String> {
+        self.change_lines += 1;
+        (self.change_lines <= CHANGES_MAX).then_some(line)
+    }
+
+    /// Which fields of which parkings are not what they were, by name.
+    fn parking_changes(&mut self, list: &[Value], same_airport: bool) -> Vec<String> {
+        let mut now = HashMap::new();
+        let mut changed: Vec<(String, BTreeSet<u16>)> = vec![];
+        for (n, p) in list.iter().enumerate() {
+            let Some(fields) = p.as_object() else { continue };
+            let of = |(k, v): (&String, &Value)| (self.field_id(k), print(v));
+            let prints: Vec<(u16, u64)> = fields.iter().map(of).collect();
+            let key = p
+                .get("index")
+                .filter(|i| !i.is_null())
+                .map_or(n.to_string(), Value::to_string);
+            if let Some(was) = self.prints.get(&key).filter(|w| **w != prints) {
+                let differs = |a: &[(u16, u64)], b: &[(u16, u64)]| -> Vec<u16> {
+                    a.iter().filter(|f| !b.contains(f)).map(|f| f.0).collect()
+                };
+                let ids = [differs(was, &prints), differs(&prints, was)].concat();
+                let name = ["uiGateName", "uiName"].iter().find_map(|k| p[*k].as_str());
+                let name = name.map_or(format!("{n}"), |s| brief(&json!(s.trim()), 60));
+                changed.push((name, ids.into_iter().collect()));
+            }
+            now.insert(key, prints);
+        }
+        self.prints = now;
+        if !same_airport || changed.is_empty() {
+            return vec![];
+        }
+        let lines: Vec<String> = if changed.len() > PARKINGS_MAX {
+            let all = changed.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+            let n = changed.len();
+            vec![format!(
+                "handlerData.airport.parkings: {n} changed: {}",
+                self.names_of(&all)
+            )]
+        } else {
+            let of = |(name, f): &(String, BTreeSet<u16>)| {
+                format!("handlerData.airport.parkings {name} changed: {}", self.names_of(f))
+            };
+            changed.iter().map(of).collect()
+        };
+        lines.into_iter().filter_map(|l| self.change(l)).collect()
+    }
+
+    fn field_id(&mut self, name: &str) -> u16 {
+        let name = if plain_name(name) { name } else { "<field>" };
+        let at = self.field_names.iter().position(|n| n == name).unwrap_or_else(|| {
+            // GSX has some 130; a list without end is not kept.
+            if self.field_names.len() < 1_000 {
+                self.field_names.push(name.to_string());
+            }
+            self.field_names.len() - 1
+        });
+        at as u16
+    }
+
+    fn names_of(&self, ids: &BTreeSet<u16>) -> String {
+        let mut names: Vec<&str> = ids
+            .iter()
+            .filter_map(|i| self.field_names.get(*i as usize))
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        let more = names.len().saturating_sub(FIELDS_MAX);
+        names.truncate(FIELDS_MAX);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        names.join(", ") + &tail
+    }
+}
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The menu that is shown, if any.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Menu {
+    /// Not one the test may close.
+    NotOurs,
+    /// The test opened it, and GSX has not said since that none is shown.
+    Ours,
+    /// It was the test's, and went away; what is shown since is not.
+    Lost,
+}
 
 struct Session<'a> {
     ws: Ws,
@@ -604,8 +810,11 @@ struct Session<'a> {
     world: World,
     next_id: u32,
     last_sent: Option<Instant>,
-    /// The test opened the menu and has not closed it yet.
-    menu_open: bool,
+    menu: Menu,
+    /// What is asked now is for with the menu of the test open.
+    needs_menu: bool,
+    /// GSX answered ok to a gate.
+    prepared: bool,
     /// The gates asked for that GSX has not answered.
     open_ids: Vec<String>,
     /// Round, form and code of every answer that was not `not_found`.
@@ -615,9 +824,17 @@ struct Session<'a> {
 impl Session<'_> {
     /// Reads until `end`, or until the result with this id.
     async fn hear(&mut self, end: Instant, id: Option<&str>) -> Result<Option<Value>, End> {
+        let mut yielded = false;
         loop {
             let next = tokio::time::timeout_at(end, self.ws.next()).await;
             let v: Value = match next {
+                // Once more around the runtime: after many messages at once
+                // it gives none, though more are here.
+                Err(_) if !yielded => {
+                    yielded = true;
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 Err(_) => return Ok(None),
                 Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str(&t) {
                     Ok(v) => v,
@@ -630,6 +847,7 @@ impl Session<'_> {
                 Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => return Err(End::Gone),
                 Ok(Some(Ok(_))) => continue,
             };
+            yielded = false;
             if v["type"] == "result" {
                 let was = self.open_ids.len();
                 self.open_ids.retain(|i| v["id"] != i.as_str());
@@ -638,30 +856,79 @@ impl Session<'_> {
                 }
                 if self.open_ids.len() < was {
                     let of = v["id"].as_str().unwrap_or("-");
-                    self.report.line(&format!("answer to {of}, late:{}", answer(Some(&v))));
+                    let text = answer(Some(&v), &self.world.names);
+                    self.report.line(&format!("answer to {of}, late:{text}"));
                     if v["ok"] == json!(true) {
+                        self.prepared = true;
                         self.answers.push(format!("late answer to {of}: OK"));
                         return Err(End::Prepared);
                     }
                 }
                 continue;
             }
+            self.world.menu_gone = false;
             for line in self.world.take(&v) {
                 self.report.line(&line);
+            }
+            if self.world.menu_gone && self.menu == Menu::Ours {
+                self.menu = Menu::Lost;
+                self.report.line(End::MenuLost.text());
             }
         }
     }
 
-    /// Sends it, at least the gap after the one before; what was sent and its id.
-    async fn send(&mut self, ask: &Ask) -> Result<(String, String), End> {
+    /// [`Session::hear`], but a late ok does not end it.
+    async fn drain(&mut self, end: Instant, id: Option<&str>) -> Result<Option<Value>, End> {
+        loop {
+            match self.hear(end, id).await {
+                Err(End::Prepared) => {}
+                r => return r,
+            }
+        }
+    }
+
+    /// Whether this may go to GSX now, looked at right before it goes.
+    fn allowed(&mut self, ask: &Ask, found: &Found) -> Result<(), End> {
+        let why = match () {
+            _ if !self.world.running => Some("GSX does not run"),
+            _ if self.world.found().as_ref() != Some(found) => Some("the gate or the gate list is another"),
+            _ => self.world.not_parked(&found.gate),
+        };
+        if let Some(why) = why {
+            self.report.line(&format!("NOT SENT: {why}"));
+            return Err(End::Changed);
+        }
+        if *ask == Ask::MenuOpen && self.world.menu_shown != Some(false) {
+            return Err(End::MenuShown);
+        }
+        if self.needs_menu && self.menu != Menu::Ours {
+            return Err(End::MenuLost);
+        }
+        Ok(())
+    }
+
+    /// Sends it, at least the gap after the one before, if with `found` (a
+    /// gate, and the menu) that is still allowed then; what was sent and its
+    /// id. Between the last look at what GSX said and sending nothing waits.
+    async fn send(&mut self, ask: &Ask, found: Option<&Found>) -> Result<(String, String), End> {
         if let Some(t) = self.last_sent {
             self.hear(t + self.t.gap, None).await?;
         }
+        if let Some(found) = found {
+            self.allowed(ask, found)?;
+        }
+        self.put(ask).await
+    }
+
+    async fn put(&mut self, ask: &Ask) -> Result<(String, String), End> {
         self.next_id += 1;
         let id = format!("gt.{}", self.next_id);
         let text = ask.json(&id).to_string();
-        if matches!(ask, Ask::Gate(_)) {
-            self.open_ids.push(id.clone());
+        match ask {
+            Ask::Gate(_) => self.open_ids.push(id.clone()),
+            Ask::MenuOpen => self.menu = Menu::Ours,
+            Ask::MenuClose => self.menu = Menu::NotOurs,
+            Ask::Subscribe | Ask::StateGet => {}
         }
         let sent = tokio::time::timeout(self.t.answer, self.ws.send(Message::text(text.clone()))).await;
         self.last_sent = Some(Instant::now());
@@ -671,40 +938,71 @@ impl Session<'_> {
         }
     }
 
+    /// Closes the menu of the test, whatever else comes meanwhile; not when
+    /// it went away by itself.
     async fn close_menu(&mut self) -> Result<(), End> {
-        let (id, text) = self.send(&Ask::MenuClose).await?;
-        self.menu_open = false;
-        self.report.line(&format!("sent {text}"));
-        let r = self.hear(Instant::now() + self.t.answer, Some(&id)).await?;
-        self.report.line(&answer(r.as_ref()));
-        Ok(())
+        let before = self.last_sent.map_or(Instant::now(), |t| t + self.t.gap);
+        let mut r = self.drain(before, None).await.map(|_| ());
+        if self.menu != Menu::Ours {
+            return r;
+        }
+        if r.is_ok() {
+            match self.put(&Ask::MenuClose).await {
+                Ok((id, text)) => {
+                    self.report.line(&format!("sent {text}"));
+                    let wait = Instant::now() + self.t.answer;
+                    let got = self.drain(wait, Some(&id)).await;
+                    if let Ok(v) = &got {
+                        self.report.line(&answer(v.as_ref(), &self.world.names));
+                    }
+                    r = got.map(|_| ());
+                }
+                Err(e) => r = Err(e),
+            }
+        }
+        if r == Err(End::Gone) {
+            self.menu = Menu::NotOurs;
+            self.report
+                .line("THE CONNECTION IS LOST: THE GSX MENU MAY STILL BE OPEN. CLOSE IT IN GSX.");
+        }
+        r
     }
 
     async fn test(&mut self) -> Result<(), End> {
         let found = self.prepare().await?;
         self.round("menu not touched", &found).await?;
-        if self.world.menu_shown {
-            self.report
-                .line("a GSX menu is open already: close it and run the test again for the other rounds");
-            return Ok(());
-        }
-        self.menu_open = true;
-        let (id, text) = self.send(&Ask::MenuOpen).await?;
+        let (id, text) = self.send(&Ask::MenuOpen, Some(&found)).await?;
         self.report.line(&format!("sent {text}"));
         let wait = Instant::now() + self.t.answer;
         let r = self.hear(wait, Some(&id)).await?;
-        self.report.line(&answer(r.as_ref()));
+        self.report.line(&answer(r.as_ref(), &self.world.names));
+        if r.is_some_and(|r| r["ok"] != json!(true)) {
+            self.menu = Menu::NotOurs;
+            self.report.line("GSX did not open its menu: no other rounds");
+            return Ok(());
+        }
         self.hear(Instant::now() + self.t.menu, None).await?;
-        self.round("menu open", &found).await?;
+        self.needs_menu = true;
+        match self.round("menu open", &found).await {
+            Ok(()) | Err(End::MenuLost) => {}
+            Err(e) => return Err(e),
+        }
+        self.needs_menu = false;
         self.close_menu().await?;
         self.hear(Instant::now() + self.t.menu, None).await?;
+        if self.prepared {
+            return Err(End::Prepared);
+        }
+        if self.world.menu_shown != Some(false) {
+            return Err(End::MenuShown);
+        }
         self.round("menu closed again", &found).await
     }
 
     /// Reads GSX's state until there is a gate; what is missing otherwise.
     async fn prepare(&mut self) -> Result<Found, End> {
-        self.send(&Ask::Subscribe).await?;
-        self.send(&Ask::StateGet).await?;
+        self.send(&Ask::Subscribe, None).await?;
+        self.send(&Ask::StateGet, None).await?;
         let end = Instant::now() + self.t.data;
         while self.world.missing().is_some() && Instant::now() < end {
             let next = (Instant::now() + self.t.gap).min(end);
@@ -738,10 +1036,14 @@ impl Session<'_> {
             ),
             format!("the gate: {}", found.gate.json()),
             format!("the parking key: {}", json!(w.parking)),
-            format!("menuShown: {}", w.menu_shown),
+            format!("state: {}, menuShown: {}", json!(w.state), json!(w.menu_shown)),
         ];
         for l in lines {
             self.report.line(&l);
+        }
+        if let Some(why) = self.world.not_parked(&found.gate) {
+            self.report.line(&format!("NOT PARKED: {why}"));
+            return Err(End::NotParked);
         }
         Ok(found)
     }
@@ -762,17 +1064,10 @@ impl Session<'_> {
                 self.report.line("no more time for the other forms");
                 return Ok(());
             }
-            // Everything GSX said in the gap goes first.
-            if let Some(t) = self.last_sent {
-                self.hear(t + self.t.gap, None).await?;
-            }
-            if self.world.found().as_ref() != Some(found) || !self.world.running {
-                return Err(End::Changed);
-            }
-            let (id, text) = self.send(&Ask::Gate(value.clone())).await?;
+            let (id, text) = self.send(&Ask::Gate(value.clone()), Some(found)).await?;
             self.report.line(&format!("{what}: sent {text}"));
             let r = self.hear(Instant::now() + self.t.answer, Some(&id)).await?;
-            self.report.line(&answer(r.as_ref()));
+            self.report.line(&answer(r.as_ref(), &self.world.names));
             let Some(r) = r else {
                 silent += 1;
                 if silent >= MAX_SILENT {
@@ -788,6 +1083,7 @@ impl Session<'_> {
                 self.answers.push(format!("{label}: {what} {value}: {code}"));
             }
             if ok {
+                self.prepared = true;
                 self.report.line(End::Prepared.text());
                 return Err(End::Prepared);
             }
@@ -804,25 +1100,36 @@ impl Session<'_> {
     }
 }
 
-/// GSX's answer, on one line.
-fn answer(r: Option<&Value>) -> String {
+/// GSX's answer, on one line: its code and the gate it names as they are, of
+/// the rest what [`redact`] leaves.
+fn answer(r: Option<&Value>, names: &BTreeSet<String>) -> String {
     let Some(r) = r else {
         return "    no answer in time".into();
     };
     let mut out = format!("    ok {}", r["ok"]);
-    let fields = [
-        ("code", "/error/code"),
-        ("message", "/error/message"),
-        ("candidates", "/error/candidates"),
-        ("gate", "/error/gate"),
-        ("payload", "/payload"),
-    ];
-    for (what, at) in fields {
-        if let Some(v) = r.pointer(at) {
-            out += &format!(", {what} {}", brief(v, ANSWER));
+    for what in ["code", "message", "candidates", "gate"] {
+        if let Some(v) = r.get("error").and_then(|e| e.get(what)) {
+            out += &format!(", {what} {}", brief(&answer_field(what, v, names), ANSWER));
         }
     }
+    if let Some(v) = r.get("payload") {
+        out += &format!(", payload {}", brief(&answer_field("payload", v, names), ANSWER));
+    }
     out
+}
+
+fn answer_field(key: &str, v: &Value, names: &BTreeSet<String>) -> Value {
+    const AS_IT_IS: [&str; 6] = ["code", "gate", "uiName", "uiGateName", "number", "bglName"];
+    match v {
+        Value::Object(m) => {
+            let of = m.iter().filter(|(k, _)| !private(k));
+            let of = of.map(|(k, v)| (k.clone(), answer_field(k, v, names)));
+            of.collect::<Map<_, _>>().into()
+        }
+        Value::Array(a) => a.iter().map(|v| answer_field("", v, names)).collect(),
+        v if AS_IT_IS.contains(&key) => v.clone(),
+        v => redact(v, names),
+    }
 }
 
 /// The gate the aircraft is parked at and the ways to ask for it.
@@ -873,7 +1180,7 @@ mod tests {
 
     fn fast() -> Timing {
         Timing {
-            gap: ms(2),
+            gap: ms(5),
             connect: ms(2_000),
             data: ms(300),
             answer: ms(400),
@@ -969,45 +1276,150 @@ mod tests {
         }
     }
 
-    /// A GSX at the gate of `hd` (a `/handlerData` value). `after`: sent when
-    /// so many gates were asked for, with the answer to that one.
+    /// A fake GSX: what it sends and when.
+    #[derive(Clone)]
+    struct Spec {
+        model: Model,
+        hd: Value,
+        parking: Value,
+        state: Value,
+        services: Value,
+        menu: Value,
+        /// After so many gates were asked for, and so many ms, this.
+        after: Vec<(usize, u64, Value)>,
+        /// The same after `menu.open`.
+        after_menu: Vec<(u64, Value)>,
+        /// The answer to `menu.open`.
+        opens: Value,
+        /// Gates asked for with the menu open get no answer, but the first
+        /// of them an ok after so many ms.
+        late_ok_in_menu: Option<u64>,
+        /// The ok to the last gate comes so long after `menu.close`.
+        ok_after_close: Option<u64>,
+        /// The socket drops when so many gates were asked for.
+        drop_at: Option<usize>,
+        /// This gate gets no answer.
+        silent_at: Option<usize>,
+    }
+
+    fn idle() -> Value {
+        json!([{"id":"Boarding","stateRaw":1},{"id":"Catering","stateRaw":3},{"id":"GPU","stateRaw":2},{"id":"Cleaning","stateRaw":6}])
+    }
+
+    /// Parked at the gate of `hd`, as GSX says it then.
+    fn spec(model: Model, hd: Value) -> Spec {
+        let own = &hd["gate"];
+        let key = [&own["uiName"], &own["uiGateName"]].into_iter().find(|v| v.is_string());
+        Spec {
+            model,
+            parking: key.cloned().unwrap_or_default(),
+            hd,
+            state: json!(5),
+            services: idle(),
+            menu: json!(false),
+            after: vec![],
+            after_menu: vec![],
+            opens: json!({"ok":true}),
+            late_ok_in_menu: None,
+            ok_after_close: None,
+            drop_at: None,
+            silent_at: None,
+        }
+    }
+
     async fn gsx(model: Model, hd: Value, parking_key: Value, after: Vec<(usize, Value)>) -> Gsx {
+        let mut s = spec(model, hd);
+        if !parking_key.is_null() {
+            s.parking = parking_key;
+        }
+        s.after = after.into_iter().map(|(n, v)| (n, 0, v)).collect();
+        start(s).await
+    }
+
+    async fn start(s: Spec) -> Gsx {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let fake = Arc::new(Mutex::new(Fake::default()));
         let f = fake.clone();
         tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
-            let hello = json!({"type":"hello","protocol":1,"gsxRunning":true,"capabilities":["state","gate"]});
-            ws.send(Message::text(hello.to_string())).await.unwrap();
-            let list: Vec<Value> = hd["airport"]["parkings"].as_array().cloned().unwrap_or_default();
-            let mut gates = 0;
-            while let Some(Ok(m)) = ws.next().await {
+            let (c, _) = l.accept().await.unwrap();
+            let (mut sink, mut stream) = tokio_tungstenite::accept_async(c).await.unwrap().split();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let writer = tokio::spawn(async move {
+                while let Some(v) = rx.recv().await {
+                    if sink.send(Message::text(v.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let send = |delay: u64, v: Value| {
+                if delay == 0 {
+                    let _ = tx.send(v);
+                    return;
+                }
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(delay)).await;
+                    let _ = tx.send(v);
+                });
+            };
+            send(
+                0,
+                json!({"type":"hello","protocol":1,"gsxRunning":true,"capabilities":["state","gate"]}),
+            );
+            let list: Vec<Value> = s.hd["airport"]["parkings"].as_array().cloned().unwrap_or_default();
+            let (mut gates, mut in_menu) = (0, 0);
+            let mut last_gate = Value::Null;
+            while let Some(Ok(m)) = stream.next().await {
                 let Message::Text(t) = m else { continue };
                 let v: Value = serde_json::from_str(&t).unwrap();
                 f.lock().unwrap().got.push((Instant2::now(), v.clone()));
-                let ok = json!({"type":"result","id":v["id"],"ok":true});
-                let mut out = vec![];
+                let ok = |id: &Value| json!({"type":"result","id":id,"ok":true,"payload":{"code":"ok"}});
                 match v["verb"].as_str().unwrap_or("") {
                     "state.get" => {
-                        out.push(ok);
-                        out.push(json!({"type":"snapshot","handlerData":hd,"parking":parking_key,"menuShown":false,
-                            "state":1,"message":{"text":"Welcome aboard KLM1234, Captain Jansen","visible":true},
+                        send(0, json!({"type":"result","id":v["id"],"ok":true}));
+                        let mut snap = json!({"type":"snapshot","handlerData":s.hd,"parking":s.parking,"menuShown":s.menu,
+                            "state":s.state,"services":s.services,
+                            "message":{"text":"Welcome aboard KLM1234, Captain Jansen","visible":true},
                             "simBrief":{"callsign":"KLM1234"},"aircraft":"A320","airline":"KLM","statusHtml":"<b>KLM1234</b>",
-                            "billing":{"pilot":"Jansen"},"receipt":{"total":12}}));
+                            "billing":{"pilot":"Jansen"},"receipt":{"total":12}});
+                        for k in ["menuShown", "state", "services"] {
+                            if snap[k].is_null() {
+                                snap.as_object_mut().unwrap().remove(k);
+                            }
+                        }
+                        send(0, snap);
                     }
-                    verb @ ("menu.open" | "menu.close") => {
-                        let open = verb == "menu.open";
-                        f.lock().unwrap().menu = open;
-                        out.push(ok);
-                        out.push(json!({"type":"patch","path":"/menuShown","value":open}));
+                    "menu.open" => {
+                        let mut r = s.opens.clone();
+                        (r["type"], r["id"]) = (json!("result"), v["id"].clone());
+                        send(0, r);
+                        if s.opens["ok"] == true {
+                            f.lock().unwrap().menu = true;
+                            send(0, json!({"type":"patch","path":"/menuShown","value":true}));
+                        }
+                        s.after_menu.iter().for_each(|(d, m)| send(*d, m.clone()));
+                    }
+                    "menu.close" => {
+                        f.lock().unwrap().menu = false;
+                        if let Some(d) = s.ok_after_close {
+                            send(d, ok(&last_gate));
+                            send(d + 20, json!({"type":"result","id":v["id"],"ok":true}));
+                        } else {
+                            send(0, json!({"type":"result","id":v["id"],"ok":true}));
+                        }
+                        send(0, json!({"type":"patch","path":"/menuShown","value":false}));
                     }
                     "gate.select" => {
                         gates += 1;
+                        last_gate = v["id"].clone();
+                        if s.drop_at == Some(gates) {
+                            writer.abort();
+                            return;
+                        }
                         let menu = f.lock().unwrap().menu;
-                        let own = &hd["gate"];
-                        let found = finds(model, menu, &list, &v["args"]["gate"]);
+                        let own = &s.hd["gate"];
+                        let found = finds(s.model, menu, &list, &v["args"]["gate"]);
                         let no = |code: &str, more: Value| {
                             let mut e = json!({"code":code,"message":format!("{code} says GSX")});
                             for (k, v) in more.as_object().into_iter().flatten() {
@@ -1015,31 +1427,50 @@ mod tests {
                             }
                             json!({"type":"result","id":v["id"],"ok":false,"error":e})
                         };
-                        match &found[..] {
-                            _ if model == Model::Silent => {}
-                            [] => out.push(no("not_found", json!({}))),
-                            [one] if one["uiGateName"] == own["uiGateName"] && one["index"] == own["index"] => {
-                                out.push(no("already_parked", json!({"gate":{"uiName":one["uiName"]}})))
+                        in_menu += usize::from(menu);
+                        match (&found[..], s.late_ok_in_menu.filter(|_| menu)) {
+                            (_, Some(d)) => {
+                                if in_menu == 1 {
+                                    send(d, ok(&v["id"]));
+                                }
                             }
-                            [one] => {
+                            (_, None) if s.model == Model::Silent || s.silent_at == Some(gates) => {}
+                            ([], _) => send(0, no("not_found", json!({}))),
+                            ([one], _) if one["uiGateName"] == own["uiGateName"] && one["index"] == own["index"] => {
+                                send(0, no("already_parked", json!({"gate":{"uiName":one["uiName"]}})))
+                            }
+                            ([one], _) => {
                                 f.lock().unwrap().prepared += 1;
-                                out.push(json!({"type":"result","id":v["id"],"ok":true,
-                                    "payload":{"code":"ok","gate":{"uiName":one["uiName"]}}}));
+                                send(
+                                    0,
+                                    json!({"type":"result","id":v["id"],"ok":true,
+                                    "payload":{"code":"ok","gate":{"uiName":one["uiName"]}}}),
+                                );
                             }
-                            many => out.push(no("ambiguous", json!({"candidates":many}))),
+                            (many, _) => send(0, no("ambiguous", json!({"candidates":many}))),
                         }
-                        out.extend(after.iter().filter(|(n, _)| *n == gates).map(|(_, m)| m.clone()));
+                        let due = s.after.iter().filter(|(n, ..)| *n == gates);
+                        due.for_each(|(_, d, m)| send(*d, m.clone()));
                     }
-                    _ => out.push(ok),
-                }
-                for m in out {
-                    if ws.send(Message::text(m.to_string())).await.is_err() {
-                        return;
-                    }
+                    _ => send(0, json!({"type":"result","id":v["id"],"ok":true})),
                 }
             }
         });
         Gsx { port, fake }
+    }
+
+    fn patch(k: &str, v: Value) -> Value {
+        json!({"type":"patch","path":format!("/{k}"),"value":v})
+    }
+
+    /// How many forms of Gate H1 of [`plain`] are sent in a round.
+    fn forms_sent(hd: &Value) -> usize {
+        let g = Gate::parse(&hd["gate"]).unwrap();
+        let list = hd["airport"]["parkings"].as_array().unwrap();
+        let w: Vec<Gate> = list.iter().filter_map(Gate::parse).collect();
+        let others: Vec<&Gate> = w.iter().filter(|x| !x.same(&g)).collect();
+        let own = g.p.name.as_deref();
+        forms(&g, own, &others).iter().filter(|(_, v)| v.is_ok()).count()
     }
 
     /// handlerData with these parkings, at the one called `gate`.
@@ -1166,7 +1597,7 @@ mod tests {
                 "{text}"
             );
             assert!(
-                text.contains(r#"code "already_parked", message "already_parked says GSX", gate {"#),
+                text.contains(r#"code "already_parked", message "<text>", gate {"#),
                 "{text}"
             );
             assert!(text.contains("parking raw: not sent, the same as uiName raw"), "{text}");
@@ -1374,7 +1805,7 @@ mod tests {
                 let text = run_on("missing", &g, &fast(), true).await;
                 assert!(text.contains(want), "{text}");
                 assert_eq!(g.verbs(), ["subscribe", "state.get"]);
-                assert!(!text.contains("watching"), "{text}");
+                assert!(text.contains("watching: pick"), "{text}");
             }
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("ws://{}", l.local_addr().unwrap());
@@ -1455,7 +1886,10 @@ mod tests {
                 .await
                 .unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
-            assert!(text.contains("stopped by you") && !text.contains("watching"), "{text}");
+            assert!(
+                text.contains("stopped by you") && !text.contains("watching: pick"),
+                "{text}"
+            );
             assert_eq!(g.verbs().last().unwrap(), "menu.close");
         })
         .await;
@@ -1499,8 +1933,9 @@ mod tests {
         assert!(t.gap >= ms(300));
         assert!(t.tries < t.hard);
         // Closing the menu (gap, send, answer) and the socket come after it.
-        assert!(t.hard + t.gap + t.answer * 2 + t.gap < Duration::from_secs(90));
-        assert_eq!(t.watch, Duration::from_secs(900));
+        let after = t.gap + t.answer + t.answer + t.answer + t.gap;
+        assert!(t.hard + after < Duration::from_secs(90));
+        assert_eq!(t.watch, Duration::from_secs(30 * 60));
     }
 
     #[tokio::test]
@@ -1523,24 +1958,13 @@ mod tests {
     #[tokio::test]
     async fn watching_writes_what_changes_and_nothing_personal() {
         fixtures::limit(async {
-            let patch = |k: &str, v: Value| json!({"type":"patch","path":format!("/{k}"),"value":v});
             let mut hd = at("Gate H1", plain());
             hd["airport"]["selected"] = json!(false);
             hd["airport"]["owner"] = json!("Jansen");
             let mut later = hd.clone();
             later["airport"]["selected"] = json!(true);
             later["airport"]["owner"] = json!("Pietersen");
-            let last = {
-                let g = Gate::parse(&hd["gate"]).unwrap();
-                let w: Vec<Gate> = hd["airport"]["parkings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(Gate::parse)
-                    .collect();
-                let others: Vec<&Gate> = w.iter().filter(|x| !x.same(&g)).collect();
-                3 * forms(&g, None, &others).iter().filter(|(_, v)| v.is_ok()).count()
-            };
+            let last = 3 * forms_sent(&hd);
             let after = [
                 patch("parking", json!("H-Pier | Gate H2 ")),
                 patch(
@@ -1575,7 +1999,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             only_allowed(&g);
             for want in [
-                "watching",
+                "watching: pick",
                 r#"parking = "H-Pier | Gate H2 ""#,
                 r#"newKey = {"gate":" Gate H2 ","id":"<number>","on":true,"who":"<text>"}"#,
                 r#"message = {"text":"<text with Gate H10>","visible":true}"#,
@@ -1626,6 +2050,468 @@ mod tests {
                 text.starts_with("before\n") && text.contains("short: sent") || text.contains("uiName trimmed: sent"),
                 "{text}"
             );
+        })
+        .await;
+    }
+
+    const H2: &str = "H-Pier | Gate H2 ";
+
+    /// What makes a parked aircraft one that is not.
+    fn not_parked() -> Vec<(&'static str, Value)> {
+        let busy = |n: Value| json!([{"id":"Boarding","stateRaw":1},{"id":"Departure","stateRaw":n}]);
+        let mut all = vec![
+            ("parking", json!(null)),
+            ("parking", json!("")),
+            ("parking", json!(H2)),
+            ("parking", json!("h-pier | gate h1")),
+            ("services", json!(null)),
+            ("services", json!([])),
+            ("services", json!("x")),
+            ("services", json!([{"id":"Boarding"}])),
+        ];
+        all.extend([0, 1, 2, 3, 4, 6, 7, 8].map(|n| ("state", json!(n))));
+        all.extend([json!(null), json!("5"), json!(5.5), json!([5])].map(|v| ("state", v)));
+        all.extend([4, 5, 7, 0, 8].map(|n| ("services", busy(json!(n)))));
+        all
+    }
+
+    #[tokio::test]
+    async fn an_aircraft_that_is_not_parked_is_never_asked_for() {
+        fixtures::limit(async {
+            for (k, v) in not_parked() {
+                let mut s = spec(Model::Guide, at("Gate H1", plain()));
+                match k {
+                    "state" => s.state = v.clone(),
+                    "parking" => s.parking = v.clone(),
+                    _ => s.services = v.clone(),
+                }
+                let g = start(s).await;
+                let text = run_on("notparked", &g, &fast(), true).await;
+                assert_eq!(g.verbs(), ["subscribe", "state.get"], "{k} {v}\n{text}");
+                assert!(
+                    text.contains("NOT PARKED") && text.contains("watching: pick"),
+                    "{k} {v}\n{text}"
+                );
+            }
+            // A pushback to H2 is being planned while GSX's gate is H1.
+            let mut s = spec(Model::Guide, at("Gate H1", plain()));
+            (s.state, s.parking) = (json!(3), json!(H2));
+            let g = start(s).await;
+            run_on("state3", &g, &fast(), false).await;
+            assert!(g.asked().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn parked_is_by_either_name_whatever_the_spaces() {
+        fixtures::limit(async {
+            for key in ["H-Pier | Gate H1", "  H-Pier  |  Gate H1 ", "Gate H1", " Gate  H1 "] {
+                let mut s = spec(Model::Nothing, at("Gate H1", plain()));
+                s.parking = json!(key);
+                let g = start(s).await;
+                let text = run_on("parked", &g, &fast(), false).await;
+                assert!(g.asked().len() > 30, "{key}\n{text}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn one_that_leaves_its_gate_is_not_asked_for_again() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            for (k, v) in not_parked() {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after = vec![(4, 0, patch(k, v.clone()))];
+                let g = start(s).await;
+                let text = run_on("leaves", &g, &fast(), true).await;
+                assert_eq!(g.asked().len(), 4, "{k} {v}\n{text}");
+                assert!(!g.verbs().iter().any(|v| v.starts_with("menu.")), "{k} {v}");
+                assert!(
+                    text.contains("stopped: GSX, its gate") && text.contains("watching: pick"),
+                    "{text}"
+                );
+            }
+            // In the gap right before the next gate, before menu.open, and in
+            // the round with the menu open (which is closed then).
+            for (asked, menu) in [
+                (2, vec![]),
+                (n, vec![]),
+                (n + 3, vec!["menu.open", "menu.close"]),
+                (2 * n, vec!["menu.open", "menu.close"]),
+            ] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after = vec![(asked, 60, patch("state", json!(6)))];
+                let g = start(s).await;
+                let t = Timing {
+                    gap: ms(120),
+                    menu: ms(120),
+                    ..fast()
+                };
+                let text = run_on("gap", &g, &t, false).await;
+                assert_eq!(g.asked().len(), asked, "{text}");
+                let verbs = g.verbs();
+                let of: Vec<&String> = verbs.iter().filter(|v| v.starts_with("menu.")).collect();
+                assert_eq!(of, menu, "{text}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_gsx_that_restarts_is_not_parked_until_it_says_so() {
+        fixtures::limit(async {
+            for m in [
+                json!({"type":"hello","protocol":1,"gsxRunning":true,"capabilities":["gate"]}),
+                json!({"type":"event","topic":"engine","gsxRunning":false}),
+            ] {
+                let mut s = spec(Model::Nothing, at("Gate H1", plain()));
+                let on = json!({"type":"event","topic":"engine","gsxRunning":true});
+                s.after = vec![(3, 0, m), (3, 0, on)];
+                let g = start(s).await;
+                let text = run_on("restart", &g, &fast(), false).await;
+                assert_eq!(g.asked().len(), 3, "{text}");
+            }
+        })
+        .await;
+    }
+
+    fn slow_gap() -> Timing {
+        Timing {
+            gap: ms(200),
+            answer: ms(1_000),
+            ..fast()
+        }
+    }
+
+    /// Ends when so many gates were asked for, and `more` ms later.
+    async fn when_asked(g: &Gsx, n: usize, more: u64) {
+        while g.asked().len() < n {
+            tokio::time::sleep(ms(2)).await;
+        }
+        tokio::time::sleep(ms(more)).await;
+    }
+
+    async fn run_stopped(name: &str, g: &Gsx, t: &Timing, n: usize, more: u64) -> String {
+        let path = file(name);
+        let url = format!("ws://127.0.0.1:{}", g.port);
+        run_until(&path, &url, true, t, when_asked(g, n, more)).await.unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    fn times(g: &Gsx, verb: &str) -> usize {
+        g.verbs().iter().filter(|v| *v == verb).count()
+    }
+
+    #[tokio::test]
+    async fn the_menu_is_closed_also_when_a_late_ok_comes_first() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
+            let n = forms_sent(&hd);
+            // Ctrl+C while a gate waits; its ok comes in the gap before the
+            // close, or while the close waits for its answer.
+            for (gap, close) in [(Some(100), None), (None, Some(50))] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.late_ok_in_menu = gap.or(Some(600_000));
+                s.ok_after_close = close;
+                let g = start(s).await;
+                let text = run_stopped("lateok", &g, &slow_gap(), n + 1, 10).await;
+                assert_eq!(times(&g, "menu.close"), 1, "{text}");
+                assert_eq!(g.asked().len(), n + 1);
+                let closed = text.split("menu.close").nth(1).unwrap();
+                assert!(closed.contains("      ok true\n"), "its answer is there: {text}");
+                assert!(text.contains("GSX ANSWERED OK: A GATE WAS PREPARED"), "{text}");
+                assert!(text.trim_end().ends_with("BEFORE YOU GO ON."), "{text}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_drops_with_the_menu_open_is_said() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
+            let n = forms_sent(&hd);
+            for (at, open) in [(1, false), (n + 2, true), (2 * n + 1, false)] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.drop_at = Some(at);
+                let g = start(s).await;
+                let text = run_on("drop", &g, &fast(), true).await;
+                assert_eq!(text.contains("THE GSX MENU MAY STILL BE OPEN"), open, "{at}\n{text}");
+                assert!(text.contains("stopped: GSX closed the connection"), "{text}");
+                assert!(!text.contains("watching: pick"), "{text}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_is_not_the_tests_own_is_never_closed() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let shown = |on: bool| patch("menuShown", json!(on));
+            let t = Timing {
+                gap: ms(30),
+                menu: ms(60),
+                ..fast()
+            };
+            // The pilot closes the menu; another opens after it, or not, or
+            // it flickers in one go.
+            for (messages, third) in [
+                (vec![(150, shown(false))], true),
+                (vec![(150, shown(false)), (180, shown(true))], false),
+                (vec![(150, shown(false)), (150, shown(true))], false),
+                (vec![(150, patch("menuShown", json!(null)))], false),
+            ] {
+                let mut s = spec(Model::Nothing, hd.clone());
+                s.after_menu = messages.clone();
+                let g = start(s).await;
+                let text = run_on("lost", &g, &t, false).await;
+                assert_eq!(times(&g, "menu.close"), 0, "{messages:?}\n{text}");
+                assert_eq!(times(&g, "menu.open"), 1);
+                let asked = g.asked().len();
+                let most = if third { 2 * n + 4 } else { n + 5 };
+                assert!(
+                    asked > n && asked <= most && (asked >= 2 * n) == third,
+                    "{asked} {n} {messages:?}\n{text}"
+                );
+                assert!(text.contains("the menu of the test is gone"), "{text}");
+            }
+            // The same with Ctrl+C, and with a change in the gap before the close.
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after_menu = vec![(20, shown(false)), (25, shown(true))];
+            let g = start(s).await;
+            let wait = Timing { menu: ms(60_000), ..t };
+            let url = format!("ws://127.0.0.1:{}", g.port);
+            let stop = async {
+                when_asked(&g, n, 400).await;
+            };
+            run_until(&file("lostc"), &url, false, &wait, stop).await.unwrap();
+            assert_eq!((times(&g, "menu.open"), times(&g, "menu.close")), (1, 0));
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.after = vec![(2 * n, 60, shown(false)), (2 * n, 80, shown(true))];
+            let g = start(s).await;
+            let slow = Timing {
+                gap: ms(120),
+                menu: ms(20),
+                ..fast()
+            };
+            let text = run_on("lostgap", &g, &slow, false).await;
+            assert_eq!((g.asked().len(), times(&g, "menu.close")), (2 * n, 0), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_menu_is_opened_over_another_or_when_that_is_not_known() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", plain());
+            let n = forms_sent(&hd);
+            let t = Timing {
+                gap: ms(120),
+                menu: ms(20),
+                ..fast()
+            };
+            let mut late = spec(Model::Nothing, hd.clone());
+            late.after = vec![(n, 60, patch("menuShown", json!(true)))];
+            let mut open = spec(Model::Nothing, hd.clone());
+            open.menu = json!(true);
+            let mut unknown = spec(Model::Nothing, hd.clone());
+            unknown.menu = json!(null);
+            for s in [late, open, unknown] {
+                let g = start(s).await;
+                let text = run_on("over", &g, &t, false).await;
+                assert_eq!(g.asked().len(), n, "{text}");
+                assert!(!g.verbs().iter().any(|v| v.starts_with("menu.")), "{text}");
+                assert!(text.contains("a GSX menu is open already"), "{text}");
+            }
+            // GSX refuses to open it: nothing of ours to close.
+            let mut s = spec(Model::Nothing, hd);
+            s.opens = json!({"ok":false,"error":{"code":"unavailable"}});
+            s.after_menu = vec![(10, patch("menuShown", json!(true)))];
+            let g = start(s).await;
+            let text = run_on("refuses", &g, &fast(), false).await;
+            assert_eq!(times(&g, "menu.close"), 0, "{text}");
+            assert_eq!(g.asked().len(), n, "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_shows_a_selected_gate_is_written_by_name_only() {
+        fixtures::limit(async {
+            let mut hd = at("Gate H1", plain());
+            hd["airport"]["deIceAreas"] = json!([1]);
+            hd["airport"]["starts"] = json!([1]);
+            hd["airport"]["operators"] = json!(["Jansen"]);
+            hd["gate"]["vehiclePositions"] = json!({"a":1});
+            let last = 3 * forms_sent(&hd);
+            let h6 = hd["airport"]["parkings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|p| p["uiGateName"] == " Gate H6 ")
+                .unwrap();
+            let mut one = hd.clone();
+            for (k, v) in [
+                ("lcs", json!("SECRET1")),
+                ("preferredTextures", json!({"a":"SECRET2"})),
+                ("odd key!", json!(1)),
+            ] {
+                one["airport"]["parkings"][h6][k] = v;
+            }
+            let mut two = one.clone();
+            two["airport"]["parkings"][h6].as_object_mut().unwrap().remove("lcs");
+            two["airport"]["deIceAreas"] = json!(["SECRET3"]);
+            two["airport"]["operators"] = json!(["Pietersen"]);
+            two["gate"]["vehiclePositions"] = json!({"a":"SECRET4"});
+            let mut all = two.clone();
+            for p in all["airport"]["parkings"].as_array_mut().unwrap() {
+                p["heading"] = json!(12.5);
+            }
+            let mut away = at("Gate D 3", plain());
+            away["airport"]["icao"] = json!("EDDF");
+            for p in away["airport"]["parkings"].as_array_mut().unwrap() {
+                p["heading"] = json!(99);
+            }
+            let icons = vec!["data:image/png;base64,SECRET5"; 10];
+            let mut s = spec(Model::Nothing, hd);
+            let hd = |v| patch("handlerData", v);
+            let menu = json!({"title":"Change parking or service","subtitle":"H-Pier | Gate H2 \u{2639}",
+                "disabled":vec![false; 80],"icons":icons,
+                "entries":["Change Facility [H-Pier   Gate H6 ]","Captain Jansen","Request FollowMe"]});
+            s.after = [hd(one), hd(two), hd(all), hd(away), patch("menu", menu)]
+                .map(|m| (last, 0, m))
+                .to_vec();
+            let g = start(s).await;
+            let t = Timing {
+                watch: ms(800),
+                ..fast()
+            };
+            let text = run_on("selected", &g, &t, true).await;
+            let lines: Vec<&str> = text.lines().map(|l| &l[11..]).collect();
+            for want in [
+                "handlerData.airport.parkings \"Gate H6\" changed: <field>, lcs, preferredTextures",
+                "handlerData.airport.parkings \"Gate H6\" changed: lcs",
+                "handlerData.airport.deIceAreas changed",
+                "handlerData.gate.vehiclePositions changed",
+                "handlerData.airport.parkings: 30 changed: heading",
+                "menu.subtitle = \"<text with H-Pier | Gate H2>\"",
+                "menu.entries[0] = \"<text with H-Pier   Gate H6>\"",
+            ] {
+                assert_eq!(lines.iter().filter(|l| **l == want).count(), 1, "{want}\n{text}");
+            }
+            let of = lines.iter().filter(|l| l.starts_with("handlerData.airport.parkings"));
+            assert_eq!(of.count(), 3, "nothing for another airport\n{text}");
+            assert!(!lines.iter().any(|l| l.contains("starts")), "{text}");
+            for never in ["SECRET", "Jansen", "Pietersen", "Captain", "operators", "odd key"] {
+                assert!(!text.contains(never), "{never}\n{text}");
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn changes_of_parkings_are_bounded() {
+        let mut w = World::default();
+        let mut total = 0;
+        for n in 0..5_000 {
+            let mut hd = at("Gate H1", plain());
+            for p in hd["airport"]["parkings"].as_array_mut().unwrap().iter_mut().take(5) {
+                for k in 0..60 {
+                    p[format!("field{k}")] = json!(n);
+                }
+            }
+            let lines = w.take(&patch("handlerData", hd));
+            assert!(lines.len() <= 10 && lines.iter().all(|l| l.len() < 400), "{lines:?}");
+            total += lines.len();
+        }
+        assert!(total > 100 && total <= 2_100, "{total}");
+    }
+
+    #[tokio::test]
+    async fn the_text_of_an_answer_is_redacted_but_for_code_and_gate() {
+        fixtures::limit(async {
+            let e = json!({"code":"assigned_to_other","message":"KLM1234 of Captain Jansen is at Gate H1",
+                "gate":{"uiName":"H-Pier | Gate X9 ","gate":"X9","number":9,"occupant":"KLM1234"},
+                "candidates":[{"uiName":"X","gate":"X1","number":1,"bglName":"P 1","who":"Jansen"}]});
+            let payload =
+                json!({"code":"busy","note":"KLM1234","gate":{"uiName":"Gate Q","who":"Jansen"},"operator":"Jansen"});
+            let mut s = spec(Model::Silent, at("Gate H1", plain()));
+            s.after = vec![(
+                1,
+                0,
+                json!({"type":"result","id":"gt.3","ok":false,"error":e,"payload":payload}),
+            )];
+            let t = Timing {
+                answer: ms(100),
+                ..fast()
+            };
+            let g = start(s).await;
+            let text = run_on("redacted", &g, &t, false).await;
+            for want in [
+                r#"code "assigned_to_other", message "<text with Gate H1>""#,
+                r#"candidates [{"bglName":"P 1","gate":"X1","number":1,"uiName":"X","who":"<text>"}]"#,
+                r#"gate {"gate":"X9","number":9,"occupant":"<text>","uiName":"H-Pier | Gate X9 "}"#,
+                r#"payload {"code":"busy","gate":{"uiName":"Gate Q","who":"<text>"},"note":"<text>"}"#,
+            ] {
+                assert!(text.contains(want), "{want}\n{text}");
+            }
+            let mut s = spec(Model::Nothing, at("Gate H1", plain()));
+            s.opens = json!({"ok":true,"payload":{"menu":"KLM1234 Jansen","code":"ok"}});
+            let g = start(s).await;
+            let both = text + &run_on("redacted2", &g, &fast(), false).await;
+            assert!(both.contains(r#"payload {"code":"ok","menu":"<text>"}"#), "{both}");
+            assert!(!both.contains("KLM") && !both.contains("Jansen"), "{both}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_ok_after_the_last_gate_is_in_the_file_too() {
+        fixtures::limit(async {
+            let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
+            let n = forms_sent(&hd);
+            let t = Timing {
+                answer: ms(300),
+                gap: ms(40),
+                ..fast()
+            };
+            // The last gate gets no answer in time, but an ok after that.
+            let id = format!("gt.{}", 3 * n + 4);
+            let ok = json!({"type":"result","id":id,"ok":true,"payload":{"code":"ok"}});
+            let mut s = spec(Model::Nothing, hd.clone());
+            s.silent_at = Some(3 * n);
+            s.after = vec![(3 * n, 450, ok)];
+            let g = start(s).await;
+            let text = run_on("last", &g, &t, false).await;
+            assert_eq!(g.asked().len(), 3 * n, "{text}");
+            assert!(text.trim_end().ends_with("BEFORE YOU GO ON."), "{text}");
+            // The same for one that waits at Ctrl+C.
+            let mut s = spec(Model::Silent, hd);
+            s.after = vec![(1, 200, json!({"type":"result","id":"gt.3","ok":true}))];
+            let g = start(s).await;
+            let text = run_stopped("lastc", &g, &t, 1, 30).await;
+            assert!(text.trim_end().ends_with("BEFORE YOU GO ON."), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_to_do_is_said_first() {
+        fixtures::limit(async {
+            for (watch, want) in [
+                (true, "before it says \"watching\""),
+                (false, "before it says \"done\""),
+            ] {
+                let g = start(spec(Model::Nothing, at("Gate H1", plain()))).await;
+                let text = run_on("said", &g, &fast(), watch).await;
+                let line = text.lines().nth(1).unwrap();
+                assert!(line.contains("parked at a gate") && line.contains(want), "{line}");
+            }
         })
         .await;
     }

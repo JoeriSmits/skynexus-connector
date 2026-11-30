@@ -50,7 +50,7 @@ The Windows-only SimConnect code type-checks from a Mac with `rustup target add 
 | `--no-browser` | Do not open the browser during pairing. |
 | `--hz <1-2>` | Own-aircraft frame rate in the air. Default 1. On the ground below 40 kt it is always 4 Hz (the relay allows at most 5 frames per second). |
 | `--gsx-record <file>` | Record GSX Pro's local Remote API to a file until Ctrl+C. No tray, pairing or relay. |
-| `--gsx-gate-test <file>` | Find out by which form of its name GSX knows your gate; see [Diagnostics](#diagnostics). No tray, pairing or relay. `--watch` after it keeps writing what changes for 15 minutes. |
+| `--gsx-gate-test <file>` | Find out by which form of its name GSX knows your gate; see [Diagnostics](#diagnostics). No tray, pairing or relay. `--watch` after it keeps writing what changes for 30 minutes. |
 | `--launched-by-msfs` | Set by the `exe.xml` entry: quit once MSFS has closed. |
 
 The keychain entry is per web-app host, so a dev `--base-url` never touches the production credential. Release builds accept plain `http://` and `ws://` only for localhost; anything else must be `https://` or `wss://`, and a relay URL handed out in a ticket must be `wss://`. Release builds on Windows have no console, so use a debug build for `--headless` there.
@@ -103,7 +103,7 @@ All of it is in `src-tauri/src/msfs_launch.rs`.
 
 ## Logs
 
-Release builds on Windows have no console, so every log line also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services, the gates SkyNexus asked it for (with the airport and whether the aircraft was on the ground) with its answers, the gate it has, the status of its SimBrief plan and why it stopped are. `RUST_LOG` still sets the level.
+Release builds on Windows have no console, so every log line (but of `--gsx-record` and `--gsx-gate-test`, which run next to the tray app) also goes to `connector.log`: `%LOCALAPPDATA%\nl.skynexus.connector\logs` on Windows, `~/Library/Logs/nl.skynexus.connector` on macOS. Past 5 MB it is rotated at start-up (three files kept). "Open logs" in the tray writes `diagnostics.txt` there (version, OS, status, sim and relay state, the start options and which `exe.xml` files hold the entry, the last 300 log lines) and opens the folder; that file is what to attach to a bug report. No credential, ticket, pairing code or frame is ever logged; of GSX only the states and counts of its services, the gates SkyNexus asked it for (with the airport and whether the aircraft was on the ground) with its answers, the gate it has, the status of its SimBrief plan and why it stopped are. `RUST_LOG` still sets the level.
 
 ## Diagnostics
 
@@ -113,9 +113,11 @@ Release builds on Windows have no console, so every log line also goes to `conne
 & "$env:LOCALAPPDATA\SkyNexus Connector\skynexus-connector.exe" --gsx-gate-test "$env:USERPROFILE\Desktop\gsx-gate-test.txt" --watch | Out-Host
 ```
 
-(with the folder the Connector is installed in). It asks `gate.select` for that one gate by every form of its name, at least 300 ms apart: with the menu as it is, with it open (`menu.open`), and closed again (`menu.close`). That takes under 90 s. `force` is false and nothing is revoked, picked, searched or repositioned and no service is called, so a match is refused (`already_parked`, `already_selected`) and nothing changes. A form another parking could be meant by is skipped, and if GSX answers ok all the same, the test stops at once and says so in capitals. With `--watch` it then writes what changes in GSX for 15 minutes, or until Ctrl+C: taxi and pick a gate in GSX by hand.
+(with the folder the Connector is installed in). It asks `gate.select` for that one gate by every form of its name, at least 300 ms apart: with the menu as it is, with it open (`menu.open`), and closed again (`menu.close`). That takes under 90 s. `force` is false and nothing is revoked, picked, searched or repositioned and no service is called, so a match is refused (`already_parked`, `already_selected`) and nothing changes. A form another parking could be meant by is skipped, and if GSX answers ok all the same, the test stops at once and says so in capitals. Right before every message it looks whether GSX still says that the aircraft is parked there (state 5, the `parking` key that gate, no service requested or running); if not, it sends nothing more. It only closes the menu it opened, and not even that one once GSX said that no menu is shown. Run it parked; do not press Ctrl+C before it says "watching", or without `--watch` before it says "done".
 
-The file has GSX's capabilities, the airport, the number of its parkings and how it is customised, the gate's names, every try with GSX's answer, and the changes of GSX's small values: flags, small numbers and gate names, of other text only whether a gate name is in it. Nothing of the flight, the aircraft, the airline or billing. Every line is in the file at once.
+With `--watch` it then writes what changes in GSX for 30 minutes, or until Ctrl+C: taxi and pick a gate in GSX by hand. That also goes for a run that did not start because the aircraft was not parked.
+
+The file has GSX's capabilities, the airport, the number of its parkings and how it is customised, the gate's names, every try with GSX's answer, and the changes of GSX's small values: flags, small numbers and gate names, of other text only whether a gate name is in it, and of what changes in the airport's gates the names of the fields. GSX's answers to the test are there with their code and gate; their other text the same way. Nothing of the flight, the aircraft, the airline or billing. Every line is in the file at once.
 
 ## Replay files
 

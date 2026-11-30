@@ -33,9 +33,10 @@ use engine::Engine;
 use frame::SimKind;
 use sim::SimState;
 
-/// Logs to stderr and to the log file (see `logs`).
-fn init_logging() {
-    let file = logs::log_dir().and_then(|d| logs::open(&d));
+/// Logs to stderr and, `to_file`, to the log file (see `logs`). Not for a
+/// process next to the tray app: opening the file may rotate it.
+fn init_logging(to_file: bool) {
+    let file = logs::log_dir().filter(|_| to_file).and_then(|d| logs::open(&d));
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,tao=warn,wry=warn"))
         .format_timestamp_secs()
         .target(env_logger::Target::Pipe(Box::new(logs::Tee::new(file))))
@@ -64,7 +65,7 @@ fn store_for(cfg: &Config) -> Arc<dyn CredentialStore> {
 /// Entry point for the binary.
 pub fn run() {
     let cfg = Config::from_env_args();
-    init_logging();
+    init_logging(cfg.gsx_record.is_none() && cfg.gsx_gate_test.is_none());
     if cfg.remove_msfs_entry {
         remove_msfs_entries();
         return;

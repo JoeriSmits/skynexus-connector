@@ -1,6 +1,8 @@
 //! What got done at this gate, and when. GSX shows a service as completed
 //! for only 10 s and then as available again, so the moment is kept here:
 //! Boarding, Refueling and Catering, for the measured READY in SkyNexus. The
+//! So is when the aircraft was de-iced, and with which fluid; that goes on
+//! over the push. The
 //! runner owns it, so a dropped socket, a restarted GSX or a visit to the
 //! menus of MSFS keeps it; an MSFS that crashed does not.
 
@@ -9,6 +11,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::block::GsxDeice;
 use super::msg::active;
 use super::state::GsxState;
 
@@ -25,6 +28,7 @@ const DEBOARDING: &str = "Deboarding";
 const REFUELING: &str = "Refueling";
 const CATERING: &str = "Catering";
 const DEPARTURE: &str = "Departure";
+const DEICE: &str = "DeIce";
 
 #[derive(Debug, Default)]
 pub struct Latch {
@@ -35,10 +39,18 @@ pub struct Latch {
     /// full; None when GSX never gave it.
     pax_full: Option<bool>,
     cargo_full: Option<bool>,
+    deiced: Option<(GsxDeice, Instant)>,
+    /// The fluid the sim had while the de-icing that runs was performed.
+    fluid: Option<u8>,
     airport: Option<String>,
     gate: Option<String>,
     aircraft: Option<String>,
     no_airport_since: Option<Instant>,
+}
+
+/// GSX raw states in which a service is being performed, not only requested.
+fn performs(state: u8) -> bool {
+    matches!(state, 5 | 7)
 }
 
 /// Takes over a value that is known; true when it was another one before.
@@ -56,36 +68,51 @@ impl Latch {
         self.done.iter().map(|(id, (at, _))| (*id, *at)).collect()
     }
 
+    /// When the aircraft was de-iced, and with what.
+    pub fn deice(&self) -> Option<GsxDeice> {
+        self.deiced.as_ref().map(|(d, _)| d.clone())
+    }
+
     /// Forgets everything: MSFS is gone for good, or it is another account.
     pub fn reset(&mut self) {
         *self = Latch::default();
     }
 
     /// GSX stopped, or its socket dropped: the time without an airport only
-    /// counts while GSX runs.
+    /// counts while GSX runs. A de-icing that ran may not run any more when it
+    /// is back, and that is no completion.
     pub fn pause(&mut self) {
         self.no_airport_since = None;
+        if self.seen.get(DEICE).is_some_and(|s| performs(*s)) {
+            self.seen.remove(DEICE);
+        }
     }
 
     /// When something goes if nothing happens: all of it if no airport
     /// comes back, or a completion that gets too old.
     pub fn deadline(&self) -> Option<Instant> {
-        let oldest = self.done.values().map(|(_, t)| *t).min()? + KEEP_FOR;
+        let deiced = self.deiced.iter().map(|(_, t)| *t);
+        let oldest = self.done.values().map(|(_, t)| *t).chain(deiced).min()? + KEEP_FOR;
         let away = self.no_airport_since.map(|t| t + NO_AIRPORT_FOR);
         Some(away.map_or(oldest, |a| a.min(oldest)))
     }
 
     /// Takes the state of a GSX that runs, after every message and at
-    /// [`Latch::deadline`]. `epoch_ms` is the time now.
-    pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64) {
+    /// [`Latch::deadline`]. `epoch_ms` is the time now, `fluid` the de-icing
+    /// fluid the sim has.
+    pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64, fluid: Option<u8>) {
         // All three are looked at, also when the first already moved.
-        let elsewhere = [
+        let [airport, gate, aircraft] = [
             moved(&mut self.airport, st.airport()),
             moved(&mut self.gate, st.gate()),
             moved(&mut self.aircraft, st.aircraft()),
         ];
-        if elsewhere.contains(&true) {
+        if airport || gate || aircraft {
             self.done.clear();
+        }
+        // Not the gate: it goes with the push, and de-icing has stands.
+        if airport || aircraft {
+            self.deiced = None;
         }
         if st.airport().is_some() {
             self.no_airport_since = None;
@@ -93,8 +120,11 @@ impl Latch {
             let since = *self.no_airport_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= NO_AIRPORT_FOR {
                 self.done.clear();
+                self.deiced = None;
             }
         }
+        self.deiced
+            .take_if(|(_, t)| now.saturating_duration_since(*t) >= KEEP_FOR);
         self.done
             .retain(|_, (_, t)| now.saturating_duration_since(*t) < KEEP_FOR);
         // Deboarding first: it ends the turnaround before. Departure last: it
@@ -106,6 +136,10 @@ impl Latch {
             let leaves = matches!(s.state, 5..=7) && !matches!(before, 5..=7);
             if (id == DEBOARDING && starts) || (id == DEPARTURE && leaves) {
                 self.done.clear();
+            }
+            // Not on requested either: GSX flickers between that and available.
+            if id == BOARDING && performs(s.state) && !performs(before) {
+                self.deiced = None;
             }
             if id == BOARDING {
                 if active(s.state) && !active(before) {
@@ -127,6 +161,21 @@ impl Latch {
                 self.done.insert(id, (epoch_ms, now));
             }
         }
+        self.see_deice(st, now, epoch_ms, fluid);
+    }
+
+    /// GSX may show its end as completed, or only as available again.
+    fn see_deice(&mut self, st: &GsxState, now: Instant, epoch_ms: u64, fluid: Option<u8>) {
+        let Some(s) = st.service(DEICE) else { return };
+        let before = self.seen.insert(DEICE, s.state).unwrap_or(0);
+        if performs(s.state) {
+            self.fluid = fluid.or(self.fluid.filter(|_| performs(before)));
+        }
+        let completed = s.state == 6 && before != 6;
+        if completed || (s.state == 1 && performs(before)) {
+            let kind = fluid.or(self.fluid.filter(|_| performs(before)));
+            self.deiced = Some((GsxDeice { at: epoch_ms, kind }, now));
+        }
     }
 }
 
@@ -143,6 +192,7 @@ mod tests {
         st: GsxState,
         t0: Instant,
         now: u64,
+        fluid: Option<u8>,
     }
 
     impl T {
@@ -152,6 +202,7 @@ mod tests {
                 st: GsxState::default(),
                 t0: Instant::now(),
                 now: 0,
+                fluid: None,
             };
             t.put(&fixtures::board().handler_data());
             t
@@ -159,7 +210,7 @@ mod tests {
 
         fn look(&mut self) {
             let now = self.t0 + Duration::from_secs(self.now);
-            self.latch.observe(&self.st, now, self.now * 1000);
+            self.latch.observe(&self.st, now, self.now * 1000, self.fluid);
         }
 
         fn put(&mut self, m: &Value) {
@@ -397,6 +448,171 @@ mod tests {
         t.gate(|v| v["gate"] = json!(null));
         t.gate(|_| ());
         assert_eq!(t.at("Boarding", 1), ["Boarding", "Catering", "Refueling"]);
+    }
+
+    /// De-iced with type 4, at the gate, after a full turnaround.
+    fn deiced() -> T {
+        let mut t = T::full();
+        t.fluid = Some(4);
+        for s in [4, 5, 6, 1] {
+            t.at("DeIce", s);
+        }
+        assert!(t.latch.deice().is_some());
+        t
+    }
+
+    fn deice(at: u64, kind: Option<u8>) -> Option<GsxDeice> {
+        Some(GsxDeice { at: at * 1000, kind })
+    }
+
+    #[test]
+    fn de_icing_is_done_at_completed_or_when_it_falls_back_to_available() {
+        for (states, want) in [
+            (vec![4, 5, 6], true),
+            (vec![5, 7, 6], true),
+            (vec![6], true),
+            (vec![5, 1], true),
+            (vec![7, 1], true),
+            (vec![4, 1], false),
+            (vec![5, 2], false),
+            (vec![5, 3], false),
+            (vec![4, 5, 7], false),
+            (vec![1, 4], false),
+            (vec![0, 1], false),
+        ] {
+            let mut t = T::new();
+            t.fluid = Some(2);
+            for s in &states {
+                t.at("DeIce", *s);
+            }
+            let got = t.latch.deice();
+            assert_eq!(got, deice(t.now, Some(2)).filter(|_| want), "{states:?}");
+        }
+        // The moment it was first completed, also after it is available again.
+        let mut t = T::new();
+        t.at("DeIce", 5);
+        t.at("DeIce", 6);
+        let at = t.now;
+        for s in [6, 6, 1, 1] {
+            t.at("DeIce", s);
+            assert_eq!(t.latch.deice(), deice(at, None));
+        }
+        // Again is another time.
+        t.at("DeIce", 5);
+        t.at("DeIce", 6);
+        assert_eq!(t.latch.deice(), deice(t.now, None));
+        assert!(t.keys().is_empty(), "it is no service of the turnaround");
+    }
+
+    #[test]
+    fn the_fluid_is_that_of_then_or_of_the_de_icing_that_ran() {
+        let of = |steps: &[(u8, Option<u8>)]| {
+            let mut t = T::new();
+            for (s, fluid) in steps {
+                t.fluid = *fluid;
+                t.at("DeIce", *s);
+            }
+            t.latch.deice().unwrap().kind
+        };
+        assert_eq!(of(&[(5, Some(1)), (6, Some(4))]), Some(4));
+        assert_eq!(
+            of(&[(5, Some(3)), (5, None), (6, None)]),
+            Some(3),
+            "set back with the end"
+        );
+        assert_eq!(of(&[(4, Some(3)), (5, None), (6, None)]), None, "of the one before");
+        assert_eq!(of(&[(5, Some(3)), (6, Some(3)), (1, None), (5, None), (6, None)]), None);
+        assert_eq!(of(&[(5, Some(2)), (4, None), (6, None)]), None);
+    }
+
+    #[test]
+    fn de_iced_stays_over_the_push_and_goes_with_a_new_boarding() {
+        for s in [4, 5, 6, 7] {
+            let mut t = deiced();
+            let want = t.latch.deice();
+            t.at("Departure", s);
+            assert_eq!(t.latch.deice(), want, "{s}");
+            t.gate(|v| v["gate"] = json!(null));
+            assert_eq!(t.latch.deice(), want, "away from the gate");
+            t.gate(|v| v["gate"]["uiGateName"] = json!(" Deice pad 3 "));
+            assert_eq!(t.latch.deice(), want);
+        }
+        let mut t = deiced();
+        let want = t.latch.deice();
+        for s in [6, 1, 4, 1, 4] {
+            t.at("Boarding", s);
+            assert_eq!(t.latch.deice(), want, "{s}");
+        }
+        t.at("Boarding", 5);
+        assert_eq!(t.latch.deice(), None);
+        let mut t = deiced();
+        t.at("Boarding", 7);
+        assert_eq!(t.latch.deice(), None, "its start was not seen");
+        // While boarding runs it is not a new one.
+        let mut t = T::new();
+        t.at("Boarding", 5);
+        t.at("DeIce", 6);
+        t.at("Boarding", 7);
+        t.at("Boarding", 5);
+        assert!(t.latch.deice().is_some());
+    }
+
+    #[test]
+    fn de_iced_goes_with_the_airport_the_aircraft_msfs_and_after_three_hours() {
+        let mut t = deiced();
+        t.gate(|v| v["airport"]["icao"] = json!("EDDF"));
+        assert_eq!(t.latch.deice(), None);
+        let mut t = deiced();
+        t.gate(|v| v["aircraft"]["icaoType"] = json!("B738"));
+        assert_eq!(t.latch.deice(), None);
+        let mut t = deiced();
+        t.at("Departure", 5);
+        let at = t.latch.deice().unwrap().at / 1000;
+        assert_eq!(t.latch.deadline(), Some(t.t0 + Duration::from_secs(at + 3 * 3_600)));
+        t.gate(|v| v["airport"] = json!(null));
+        let gone = t.now;
+        assert_eq!(t.latch.deadline(), Some(t.t0 + Duration::from_secs(gone + 60)));
+        t.now = gone + 59;
+        t.look();
+        assert!(t.latch.deice().is_some(), "GSX loses the airport for a moment");
+        t.now = gone + 60;
+        t.look();
+        assert_eq!((t.latch.deice(), t.latch.deadline()), (None, None));
+        let mut t = deiced();
+        let at = t.latch.deice().unwrap().at / 1000;
+        t.now = at + 3 * 3_600 - 1;
+        t.look();
+        assert!(t.latch.deice().is_some());
+        t.now += 1;
+        t.look();
+        assert_eq!(t.latch.deice(), None);
+        let mut t = deiced();
+        t.latch.reset();
+        assert_eq!(t.latch.deice(), None);
+    }
+
+    #[test]
+    fn a_gsx_that_restarts_while_it_de_ices_did_not_complete_it() {
+        for s in [5, 7] {
+            let mut t = T::new();
+            t.at("DeIce", s);
+            t.latch.pause();
+            t.at("DeIce", 1);
+            assert_eq!(t.latch.deice(), None, "{s}");
+        }
+        // But one that is completed when it is back, is.
+        let mut t = T::new();
+        t.at("DeIce", 5);
+        t.latch.pause();
+        t.at("DeIce", 6);
+        assert_eq!(t.latch.deice(), deice(t.now, None));
+        let want = t.latch.deice();
+        t.latch.pause();
+        t.at("DeIce", 6);
+        assert_eq!(t.latch.deice(), want, "the same completion");
+        t.latch.pause();
+        t.at("DeIce", 1);
+        assert_eq!(t.latch.deice(), want);
     }
 
     #[test]

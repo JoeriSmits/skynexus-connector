@@ -68,6 +68,9 @@ pub struct SimExtras {
     pub pax_total: Option<u32>,
     /// How far GSX's cargo boarding is, 0..100. Not in its Remote API.
     pub cargo_pct: Option<u8>,
+    /// The de-icing fluid the pilot asked GSX for, 1 to 4. None when it is
+    /// anything else: an L:var nobody set reads 0.
+    pub deicing_type: Option<u8>,
 }
 
 #[derive(Debug, Clone)]

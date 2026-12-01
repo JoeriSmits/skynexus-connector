@@ -974,6 +974,44 @@ async fn another_plan_rides_on_the_block_and_the_log_has_only_what_differs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn de_icing_is_on_the_block_with_the_fluid_of_the_sim_and_outlives_the_socket() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    let deice = |s: u8| json!({"v":1,"type":"patch","path":"/services","value":[{"id":"DeIce","stateRaw":s}]});
+    r.send(&deice(5)).await;
+    assert_eq!(r.block().get("deice"), None);
+    r.pass(60).await;
+    r.extras.send_replace(SimExtras {
+        deicing_type: Some(4),
+        ..SimExtras::default()
+    });
+    r.settle().await;
+    r.send(&deice(6)).await;
+    let want = json!({"at":EPOCH_MS + r.now(),"type":4});
+    assert_eq!(r.block()["deice"], want);
+    r.pass(10).await;
+    r.send(&deice(1)).await;
+    r.extras.send_replace(SimExtras::default());
+    r.settle().await;
+    assert_eq!(r.block()["deice"], want);
+    r.close().await;
+    r.accept_within(4).await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(60_000));
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["deice"], want);
+    let log = fixtures::logged();
+    let lines: Vec<&String> = log.iter().filter(|l| l.contains("de-iced")).collect();
+    assert_eq!(lines, ["gsx: de-iced, fluid type 4"]);
+    // It goes by itself after three hours, with no message at all.
+    advance(Duration::from_secs(3 * 3_600)).await;
+    r.settle().await;
+    r.until("not de-iced", |r| r.block().get("deice").is_none()).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dropped_socket_is_redialled_and_keeps_what_got_done() {
     let f = fixtures::board();
     let mut r = boarded(1_000_000).await;

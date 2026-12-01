@@ -206,15 +206,18 @@ pub fn decode_title(d: &[u8]) -> Option<String> {
 
 /// GSX Pro's L:vars, in a definition of their own so that a failure here
 /// never touches own-ship reading: couatl started, passengers boarding in
-/// total, passengers, cargo boarding percent. L:vars are added by name with
-/// the `L:` prefix (SU12+).
-pub const GSX_DATUMS: [Datum; 4] = [
+/// total, passengers, cargo boarding percent, de-icing fluid. L:vars are added
+/// by name with the `L:` prefix (SU12+).
+pub const GSX_DATUMS: [Datum; 5] = [
     f64d("L:FSDT_GSX_COUATL_STARTED", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS_BOARDING_TOTAL", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS", "number", 0.0),
     f64d("L:FSDT_GSX_BOARDING_CARGO_PERCENT", "number", 0.0),
+    // Last, so that a sim that refuses it leaves the others where they are.
+    f64d("L:FSDT_GSX_DEICING_TYPE", "number", 0.0),
 ];
-pub const GSX_DATA_LEN: usize = GSX_DATUMS.len() * 8;
+/// Without the de-icing fluid, which may be missing.
+pub const GSX_DATA_LEN: usize = (GSX_DATUMS.len() - 1) * 8;
 
 /// A GSX L:var block. Counts are rounded and clamped, the percentage to
 /// 100; NaN or negative reads as 0. All None when the block is too short.
@@ -235,6 +238,7 @@ pub fn decode_gsx(d: &[u8]) -> SimExtras {
         pax_board: count(8),
         pax_total: count(16),
         cargo_pct: count(24).map(|p| p.min(100) as u8),
+        deicing_type: count(32).filter(|t| (1..=4).contains(t)).map(|t| t as u8),
     }
 }
 
@@ -448,6 +452,7 @@ pub(crate) mod tests {
             pax_board: Some(board),
             pax_total: Some(total),
             cargo_pct: Some(pct),
+            deicing_type: None,
         };
         let d = bytes([1.0, 12.4, -3.0, 34.6]);
         assert_eq!(decode_gsx(&d), want(true, 12, 0, 35));
@@ -461,6 +466,26 @@ pub(crate) mod tests {
             want(false, 0, 0, 0)
         );
         assert_eq!(decode_gsx(&d[..24]), SimExtras::default(), "too short");
+        assert_eq!(decode_gsx(&d[..31]), SimExtras::default());
+        // The fluid: 1 to 4, unset reads 0, and a short block has none.
+        for (v, fluid) in [
+            (0.0, None),
+            (1.0, Some(1)),
+            (2.0, Some(2)),
+            (4.0, Some(4)),
+            (5.0, None),
+            (-1.0, None),
+            (f64::NAN, None),
+        ] {
+            let mut d = d.clone();
+            d.extend_from_slice(&f64::to_le_bytes(v));
+            let with = SimExtras {
+                deicing_type: fluid,
+                ..want(true, 12, 0, 35)
+            };
+            assert_eq!(decode_gsx(&d), with, "{v}");
+            assert_eq!(decode_gsx(&d[..39]), want(true, 12, 0, 35), "half of it");
+        }
     }
 
     #[test]
@@ -503,6 +528,8 @@ pub(crate) mod tests {
         assert_eq!(len(&OWN_DATUMS), OWN_DATA_LEN);
         assert_eq!(len(&TRAFFIC_DATUMS), TRAFFIC_DATA_LEN);
         assert_eq!(len(&TITLE_DATUMS), TITLE_DATA_LEN);
+        assert_eq!(len(&GSX_DATUMS), GSX_DATA_LEN + 8);
+        assert_eq!(GSX_DATUMS[4].name, "L:FSDT_GSX_DEICING_TYPE");
     }
 
     fn title_block(title: &str) -> Vec<u8> {

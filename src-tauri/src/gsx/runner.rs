@@ -544,8 +544,18 @@ impl Session {
             return;
         }
         let (now, epoch_ms) = (Instant::now(), (self.cfg.clock)());
-        lock(&self.cfg.latch).observe(&self.state, now, epoch_ms);
-        for id in lock(&self.cfg.waits).observe(&self.state, now, epoch_ms) {
+        {
+            let fluid = self.cfg.extras.borrow().deicing_type;
+            let mut latch = lock(&self.cfg.latch);
+            let before = latch.deice();
+            latch.observe(&self.state, now, epoch_ms, fluid);
+            if let Some(d) = latch.deice().filter(|d| before.as_ref() != Some(d)) {
+                let fluid = d.kind.map_or("unknown".into(), |k| k.to_string());
+                log::info!("gsx: de-iced, fluid type {fluid}");
+            }
+        }
+        let new = lock(&self.cfg.waits).observe(&self.state, now, epoch_ms);
+        for id in new {
             log::info!("gsx: {id} waits for the pilot");
         }
     }
@@ -568,9 +578,15 @@ impl Session {
         }
         let now = Instant::now();
         self.observe();
-        let kept = Kept {
-            done: lock(&self.cfg.latch).done(),
-            waits: lock(&self.cfg.waits).now(),
+        // One lock at a time: two in one expression would both be held.
+        let waits = lock(&self.cfg.waits).now();
+        let kept = {
+            let latch = lock(&self.cfg.latch);
+            Kept {
+                done: latch.done(),
+                waits,
+                deice: latch.deice(),
+            }
         };
         let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &kept);
         if let Some(line) = self.timeline.line(&block, now) {

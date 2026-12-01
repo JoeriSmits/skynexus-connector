@@ -98,11 +98,22 @@ pub struct GsxWait {
     pub at: u64,
 }
 
+/// That the aircraft was de-iced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GsxDeice {
+    /// Epoch ms, when it was completed.
+    pub at: u64,
+    /// The fluid, 1 to 4, when the sim had it.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<u8>,
+}
+
 /// What the runner keeps of GSX for longer than GSX says it.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
     pub done: Done,
     pub waits: Vec<GsxWait>,
+    pub deice: Option<GsxDeice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +146,8 @@ pub struct GsxBlock {
     /// Why GSX does not take the SimBrief plan, in its own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_err: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deice: Option<GsxDeice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +242,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept
         last,
         wait: kept.waits.clone(),
         plan_err: state.simbrief().and_then(|s| s.error.clone()),
+        deice: kept.deice.clone(),
     };
     trim(&mut b);
     b
@@ -437,6 +451,7 @@ mod tests {
             last: None,
             wait: vec![],
             plan_err: None,
+            deice: None,
         }
     }
 
@@ -458,6 +473,10 @@ mod tests {
         let kept = Kept {
             done: Done::from([("Catering", 1_796_000_444_305)]),
             waits: vec![wait("Boarding", "open AFT Cargo", 1_796_000_444_306)],
+            deice: Some(GsxDeice {
+                at: 1_796_000_444_307,
+                kind: Some(4),
+            }),
         };
         let other = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B";
         let sb = json!({"status":"error","error":other,"gen":1});
@@ -474,6 +493,7 @@ mod tests {
             "last":{"id":"c1","ok":false,"code":null},
             "wait":[{"id":"Boarding","t":"open AFT Cargo","at":1_796_000_444_306u64}],
             "planErr":"SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B",
+            "deice":{"at":1_796_000_444_307u64,"type":4},
         });
         assert_eq!(rest, want, "no ver, no progress text");
     }
@@ -573,14 +593,28 @@ mod tests {
             ok: false,
             code: Some("c".repeat(32)),
         };
-        let kept = Kept {
-            done,
-            ..Kept::default()
-        };
-        let b = block(&st, &ex, Some(last), &kept);
-        assert!(size(&b) <= BLOCK_MAX_BYTES, "{}", size(&b));
-        assert_eq!(b.svc.len(), 12);
-        assert!(b.cargo_pct.is_some() && b.gate_type.is_some() && b.last.is_some());
+        // Every field at its longest, in letters of one, two and three bytes.
+        for (letter, plan_err, waits) in [("e", true, 3), ("\u{e4}", false, 3), ("\u{20ac}", false, 3)] {
+            let text = |n: usize| letter.repeat(n);
+            let deice = Some(GsxDeice {
+                at: u64::MAX,
+                kind: Some(4),
+            });
+            let kept = Kept {
+                done: done.clone(),
+                waits: (0..3).map(|_| wait("OperateJetways", &text(48), u64::MAX)).collect(),
+                deice,
+            };
+            let sb = json!({"status":"error","error":text(120)});
+            put(&mut st, &json!({"type":"patch","path":"/simbrief","value":sb}));
+            let b = block(&st, &ex, Some(last.clone()), &kept);
+            assert!(size(&b) <= BLOCK_MAX_BYTES, "{}", size(&b));
+            assert_eq!(b.svc.len(), 12);
+            let got = (b.plan_err.is_some(), b.wait.len());
+            assert_eq!(got, (plan_err, waits), "{letter}: {}", size(&b));
+            assert_eq!((b.deice.is_some(), b.done.len()), (true, 3));
+            assert!(b.cargo_pct.is_some() && b.gate_type.is_some() && b.last.is_some());
+        }
     }
 
     #[test]

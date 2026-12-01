@@ -985,6 +985,84 @@ async fn a_wait_after_a_long_drop_is_a_new_one() {
     assert_eq!(r.block()["wait"][0]["at"], EPOCH_MS + r.now());
 }
 
+fn message(text: &str) -> Value {
+    json!({"v":1,"type":"patch","path":"/message","value":{"text":text,"visible":!text.is_empty()}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_gsx_asks_rides_on_the_block_for_a_minute_after_it_is_shown() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.send(&message("Boarding is completed")).await;
+    assert_eq!(r.block().get("msg"), None);
+    r.send(&message("Please set the brake")).await;
+    let want = |at: u64| json!({"t":"Please set the brake","at":EPOCH_MS + at});
+    let first = r.now();
+    assert_eq!(r.block()["msg"], want(first));
+    r.pass(6).await;
+    r.send(&message("")).await;
+    r.pass(59).await;
+    assert_eq!(r.block()["msg"], want(first));
+    r.pass(1).await;
+    assert_eq!(r.block().get("msg"), None, "with no message at all");
+
+    // It shows over a dropped socket, longer than a wait may be gone.
+    r.send(&message("Please set the brake")).await;
+    let first = r.now();
+    r.pass(10).await;
+    r.close().await;
+    r.pass(20).await;
+    while r.conns.try_recv().is_ok() {}
+    let mut snap = f.snapshot_at(60_000);
+    snap["message"] = message("Please set the brake")["value"].clone();
+    r.brain.lock().unwrap().snapshot = Some(snap.clone());
+    r.accept_within(40).await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["msg"], want(first));
+    let says = |log: Vec<String>| log.into_iter().filter(|l| l.contains("says")).collect::<Vec<_>>();
+    let line = |t: &str| format!("gsx: GSX says: \"{t}\"");
+    let (done, brake) = (line("Boarding is completed"), line("Please set the brake"));
+    assert_eq!(
+        says(fixtures::logged()),
+        [done, brake.clone(), brake.clone()],
+        "each showing once"
+    );
+
+    // Another airport ends it, and so does a GSX that stops.
+    let mut hd = f.handler_data();
+    hd["value"]["airport"]["icao"] = json!("XAAA");
+    r.send(&hd).await;
+    assert_eq!(r.block().get("msg"), None);
+    r.brain.lock().unwrap().snapshot = None;
+    for stop in [engine(false), hello(false)] {
+        r.send(&message("Please set the brake")).await;
+        assert!(r.block().get("msg").is_some());
+        r.send(&stop).await;
+        r.send(&engine(true)).await;
+        r.send(&services()).await;
+        assert_eq!(r.block().get("msg"), None);
+    }
+    // A socket to a GSX that does not run yet, too.
+    r.send(&message("Please set the brake")).await;
+    r.close().await;
+    r.again(2, false, &[engine(true), services()]).await;
+    assert_eq!(r.block().get("msg"), None);
+    // Another account has nothing of it.
+    r.send(&message("Please set the brake")).await;
+    r.credential.send_replace(Some("snc_2".into()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    snap.as_object_mut().unwrap().remove("message");
+    r.brain.lock().unwrap().snapshot = Some(snap);
+    r.accept().await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block().get("msg"), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_plan_rides_on_the_block_and_the_log_has_only_what_differs() {
     let mut r = boarded(60_000).await;

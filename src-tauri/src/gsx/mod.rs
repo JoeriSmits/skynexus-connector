@@ -1,6 +1,6 @@
 //! GSX Pro (Virtuali) integration: detection, the health post and the read
 //! loop (`runner`), GSX's messages and what is kept of them (`msg`,
-//! `state`), what got done (`latch`), what waits for the pilot (`waits`),
+//! `state`), what got done (`latch`), what waits for the pilot (`waits`), what GSX asks (`message`),
 //! whether the pilot chooses a gate (`hands`), the BGL names of a profile
 //! (`bgl`), the receipts (`receipt`), the frame block (`block`), the EFB's
 //! writes and how a gate is asked for (`commands`), the local log of a
@@ -16,6 +16,7 @@ pub mod detect;
 pub mod gate_test;
 pub mod hands;
 pub mod latch;
+pub mod message;
 pub mod msg;
 pub mod own_menu;
 pub mod port;

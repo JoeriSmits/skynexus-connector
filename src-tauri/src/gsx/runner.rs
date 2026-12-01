@@ -74,6 +74,7 @@ use super::commands::{
 use super::detect::{classify, GsxCode, Hello};
 use super::hands::{Hands, STANDS};
 use super::latch::Latch;
+use super::message::{Messages, Shown};
 use super::msg::Msg;
 use super::receipt::{Added, Bills, GsxBill, Receipt};
 use super::state::GsxState;
@@ -355,6 +356,7 @@ struct Reading {
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
     waits: Arc<Mutex<Waits>>,
+    messages: Arc<Mutex<Messages>>,
     bills: Arc<Mutex<Bills>>,
     hands: Arc<Mutex<Hands>>,
     clock: Clock,
@@ -386,6 +388,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         let now = Instant::now();
         lock(&self.cfg.waits).pause(now);
+        lock(&self.cfg.messages).pause(now);
         lock(&self.cfg.hands).disconnected(self.socket, now);
     }
 }
@@ -410,6 +413,8 @@ impl Session {
         s.socket = lock(&s.cfg.hands).connected(s.runs());
         if s.runs() {
             s.expect_data();
+        } else {
+            lock(&s.cfg.messages).stopped();
         }
         s
     }
@@ -436,6 +441,7 @@ impl Session {
             self.next_poll = None;
             lock(&self.cfg.latch).pause();
             lock(&self.cfg.waits).pause(Instant::now());
+            lock(&self.cfg.messages).stopped();
             lock(&self.cfg.hands).stopped();
         }
     }
@@ -459,6 +465,7 @@ impl Session {
             Msg::Update(mut u) => {
                 let menu = u.menu.take();
                 let receipt = u.receipt.take();
+                let message = u.message.take();
                 let (plan_sent, gate_sent) = (u.simbrief.is_some(), u.handler.is_some());
                 self.state.apply(u);
                 if plan_sent {
@@ -466,6 +473,10 @@ impl Session {
                 }
                 if gate_sent {
                     self.log_gate();
+                }
+                lock(&self.cfg.messages).at(self.state.airport());
+                if let Some(m) = message {
+                    self.on_message(m);
                 }
                 if let Some(r) = receipt {
                     self.on_receipt(r);
@@ -487,6 +498,16 @@ impl Session {
     /// Why GSX is not asked for a gate now, if so.
     fn hands_off(&self) -> Option<&'static str> {
         lock(&self.cfg.hands).off(Instant::now())
+    }
+
+    /// What GSX shows from now on, or nothing. Every text it shows is in the
+    /// log, also one that asks for nothing.
+    fn on_message(&self, m: Option<Shown>) {
+        let (now, epoch_ms) = (Instant::now(), (self.cfg.clock)());
+        let new = lock(&self.cfg.messages).observe(m, now, epoch_ms);
+        if let Some(text) = new {
+            log::info!("gsx: GSX says: \"{text}\"");
+        }
     }
 
     /// Keeps a receipt that is new. The log has what it is for and the
@@ -555,7 +576,11 @@ impl Session {
         let latch = lock(&self.cfg.latch).deadline().filter(|_| self.shows());
         let line = self.timeline.deadline().filter(|_| self.shows());
         let waits = lock(&self.cfg.waits).deadline().filter(|_| self.shows());
-        [self.next_poll, latch, line, waits].into_iter().flatten().min()
+        let message = lock(&self.cfg.messages).deadline().filter(|_| self.shows());
+        [self.next_poll, latch, line, waits, message]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn on_timer(&mut self) -> Ask {
@@ -613,12 +638,14 @@ impl Session {
         self.observe();
         // One lock at a time: two in one expression would both be held.
         let waits = lock(&self.cfg.waits).now();
+        let msg = lock(&self.cfg.messages).now(now);
         let kept = {
             let latch = lock(&self.cfg.latch);
             Kept {
                 done: latch.done(),
                 waits,
                 deice: latch.deice(),
+                msg,
             }
         };
         let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &kept);
@@ -1080,6 +1107,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
     let waits = Arc::new(Mutex::new(Waits::default()));
+    let messages = Arc::new(Mutex::new(Messages::default()));
     let bills = Arc::new(Mutex::new(Bills::default()));
     let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
     // The account the latch is of, and since when MSFS is away and lost.
@@ -1125,6 +1153,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         if gone_for_good || other_account {
             lock(&latch).reset();
             lock(&waits).reset();
+            lock(&messages).reset();
             lock(&bills).reset();
             *lock(&hands) = Hands::new(t.gate_stands);
             latch_of = credential.clone();
@@ -1169,6 +1198,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     out: out.clone(),
                                     latch: latch.clone(),
                                     waits: waits.clone(),
+                                    messages: messages.clone(),
                                     bills: bills.clone(),
                                     hands: hands.clone(),
                                     clock: cfg.clock.clone(),

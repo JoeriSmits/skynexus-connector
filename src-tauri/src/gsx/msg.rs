@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::bgl::BglList;
 use super::detect::Hello;
 use super::hands::GateNames;
+use super::message::{self, Shown};
 use super::receipt::{self, Receipt};
 
 /// The most of a menu page that is kept.
@@ -127,6 +128,8 @@ pub struct Update {
     pub simbrief: Change<Simbrief>,
     /// The entries of the menu page GSX shows; none when no menu is open.
     pub menu: Change<Vec<String>>,
+    /// The message GSX shows; none when it shows nothing.
+    pub message: Change<Shown>,
     /// A receipt GSX has; it is never removed.
     pub receipt: Option<Receipt>,
 }
@@ -200,12 +203,13 @@ fn snapshot(v: &Value) -> Msg {
         handler: v.get("handlerData").and_then(handler),
         simbrief: v.get("simbrief").and_then(simbrief),
         menu: v.get("menu").and_then(menu),
+        message: v.get("message").and_then(message::parse),
         receipt: v.get("receipt").and_then(receipt::parse),
     };
     if u.services.is_some() || u.handler.is_some() {
         return Msg::Update(u);
     }
-    if u.menu.is_none() && u.receipt.is_none() {
+    if u.menu.is_none() && u.receipt.is_none() && u.message.is_none() {
         return Msg::Other;
     }
     Msg::Update(Update { simbrief: None, ..u })
@@ -222,6 +226,7 @@ fn patch(v: &Value) -> Msg {
         "/handlerData" => u.handler = handler(value),
         "/simbrief" => u.simbrief = simbrief(value),
         "/menu" => u.menu = menu(value),
+        "/message" => u.message = message::parse(value),
         "/receipt" => u.receipt = receipt::parse(value),
         _ => {}
     }
@@ -698,6 +703,23 @@ mod tests {
         assert!(u.menu.is_some() && u.services.is_some());
         let only = update(json!({"type":"snapshot","menu":{"entries":["a"]},"simbrief":{"gen":1}}));
         assert_eq!((only.menu, only.simbrief), (Some(Some(vec!["a".into()])), None));
+    }
+
+    #[test]
+    fn a_message_comes_in_a_patch_or_a_snapshot() {
+        let v = json!({"text":"Please wait","visible":true});
+        let want = message::parse(&v);
+        assert!(matches!(want, Some(Some(_))));
+        let u = update(json!({"type":"patch","path":"/message","value":v}));
+        assert_eq!((&u.message, u.services, u.menu), (&want, None, None));
+        assert_eq!(update(json!({"type":"snapshot","message":v})).message, want);
+        let u = update(json!({"type":"snapshot","services":[],"message":v}));
+        assert_eq!((u.message, u.services), (want, Some(Some(vec![]))));
+        let off = json!({"text":"","visible":false});
+        let u = update(json!({"type":"patch","path":"/message","value":off}));
+        assert_eq!(u.message, Some(None));
+        let wrong = json!({"type":"patch","path":"/message","value":{"text":"Please wait"}});
+        assert_eq!(Msg::parse(&wrong), Msg::Other);
     }
 
     #[test]

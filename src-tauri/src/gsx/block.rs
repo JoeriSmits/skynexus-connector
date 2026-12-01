@@ -101,6 +101,15 @@ pub struct GsxWait {
     pub at: u64,
 }
 
+/// What GSX asks the pilot, in a message it shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GsxMsg {
+    /// GSX's own words.
+    pub t: String,
+    /// Epoch ms, when it was first seen.
+    pub at: u64,
+}
+
 /// That the aircraft was de-iced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GsxDeice {
@@ -117,6 +126,7 @@ pub struct Kept {
     pub done: Done,
     pub waits: Vec<GsxWait>,
     pub deice: Option<GsxDeice>,
+    pub msg: Option<GsxMsg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +161,10 @@ pub struct GsxBlock {
     pub plan_err: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deice: Option<GsxDeice>,
+    /// The last message that asks for something, for a minute after GSX
+    /// showed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<GsxMsg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,8 +211,8 @@ fn size(b: &GsxBlock) -> usize {
 /// Boarding's passengers come from its detail, else from the sim's L:vars
 /// while it runs; the cargo percent only exists as an L:var. GSX's progress
 /// text switches unit and is never used. A block over 1500 bytes is trimmed:
-/// the plan's error, waits from the last, cargo percent, gate type, services from the end (Boarding stays), then
-/// `last` and the gate.
+/// the plan's error, the message, waits from the last, cargo percent, gate
+/// type, services from the end (Boarding stays), then `last` and the gate.
 pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept: &Kept) -> GsxBlock {
     let mut svc: Vec<GsxSvc> = Vec::new();
     for s in state.services() {
@@ -250,6 +264,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept
         wait: kept.waits.clone(),
         plan_err: state.simbrief().and_then(|s| s.error.clone()),
         deice: kept.deice.clone(),
+        msg: kept.msg.clone(),
     };
     trim(&mut b);
     b
@@ -259,6 +274,9 @@ fn trim(b: &mut GsxBlock) {
     let over = |b: &GsxBlock| size(b) > BLOCK_MAX_BYTES;
     if over(b) {
         b.plan_err = None;
+    }
+    if over(b) {
+        b.msg = None;
     }
     while over(b) && b.wait.pop().is_some() {}
     if over(b) {
@@ -482,6 +500,7 @@ mod tests {
             wait: vec![],
             plan_err: None,
             deice: None,
+            msg: None,
         }
     }
 
@@ -507,6 +526,10 @@ mod tests {
                 at: 1_796_000_444_307,
                 kind: Some(4),
             }),
+            msg: Some(GsxMsg {
+                t: "Please set the parking brake".into(),
+                at: 1_796_000_444_308,
+            }),
         };
         let other = "SimBrief aircraft XX1A is not the one here";
         let sb = json!({"status":"error","error":other,"gen":1});
@@ -524,6 +547,7 @@ mod tests {
             "wait":[{"id":"Boarding","t":"open the nose hold","at":1_796_000_444_306u64}],
             "planErr":"SimBrief aircraft XX1A is not the one here",
             "deice":{"at":1_796_000_444_307u64,"type":4},
+            "msg":{"t":"Please set the parking brake","at":1_796_000_444_308u64},
         });
         assert_eq!(rest, want, "no ver, no progress text");
     }
@@ -624,7 +648,11 @@ mod tests {
             code: Some("c".repeat(32)),
         };
         // Every field at its longest, in letters of one, two and three bytes.
-        for (letter, plan_err, waits) in [("e", true, 3), ("\u{e4}", false, 3), ("\u{20ac}", false, 3)] {
+        for (letter, plan_err, msg, waits) in [
+            ("e", true, true, 3),
+            ("\u{e4}", false, false, 3),
+            ("\u{20ac}", false, false, 3),
+        ] {
             let text = |n: usize| letter.repeat(n);
             let deice = Some(GsxDeice {
                 at: u64::MAX,
@@ -634,14 +662,18 @@ mod tests {
                 done: done.clone(),
                 waits: (0..3).map(|_| wait("OperateJetways", &text(48), u64::MAX)).collect(),
                 deice,
+                msg: Some(GsxMsg {
+                    t: text(100),
+                    at: u64::MAX,
+                }),
             };
             let sb = json!({"status":"error","error":text(120)});
             put(&mut st, &json!({"type":"patch","path":"/simbrief","value":sb}));
             let b = block(&st, &ex, Some(last.clone()), &kept);
             assert!(size(&b) <= BLOCK_MAX_BYTES, "{}", size(&b));
             assert_eq!(b.svc.len(), 12);
-            let got = (b.plan_err.is_some(), b.wait.len());
-            assert_eq!(got, (plan_err, waits), "{letter}: {}", size(&b));
+            let got = (b.plan_err.is_some(), b.msg.is_some(), b.wait.len());
+            assert_eq!(got, (plan_err, msg, waits), "{letter}: {}", size(&b));
             assert_eq!((b.deice.is_some(), b.done.len()), (true, 3));
             assert!(b.cargo_pct.is_some() && b.gate_type.is_some() && b.last.is_some());
         }
@@ -678,15 +710,24 @@ mod tests {
         trim(&mut b);
         assert_eq!(b, over_by(0), "fits: untouched");
         // What the EFB misses least goes first: the plan's error, then the
-        // waits from the last, before anything else.
+        // message, then the waits from the last, before anything else.
+        let message = Some(GsxMsg {
+            t: "Please wait".into(),
+            at: 3,
+        });
         let with = |b: GsxBlock| GsxBlock {
             plan_err: Some("another plan".into()),
+            msg: message.clone(),
             wait: vec![wait("Boarding", "a", 1), wait("Boarding", "b", 2)],
             ..b
         };
         let of = |b: GsxBlock| size(&b) - size(&blk("A1"));
         let err = of(GsxBlock {
             plan_err: Some("another plan".into()),
+            ..blk("A1")
+        });
+        let msg = of(GsxBlock {
+            msg: message.clone(),
             ..blk("A1")
         });
         let both = of(GsxBlock {
@@ -704,22 +745,27 @@ mod tests {
             trim(&mut b);
             let rest = GsxBlock {
                 plan_err: None,
+                msg: None,
                 wait: vec![],
                 ..b.clone()
             };
             assert!(size(&b) <= BLOCK_MAX_BYTES);
-            (b.plan_err.is_some(), b.wait.len(), rest.cargo_pct.is_some())
+            let texts = (b.plan_err.is_some(), b.msg.is_some(), b.wait.len());
+            (texts, rest.cargo_pct.is_some())
         };
-        assert_eq!(trimmed(0), (true, 2, true));
-        assert_eq!(trimmed(1), (false, 2, true));
-        assert_eq!(trimmed(err), (false, 2, true));
-        assert_eq!(trimmed(err + 1), (false, 1, true));
-        assert_eq!(trimmed(err + last), (false, 1, true));
-        assert_eq!(trimmed(err + last + 1), (false, 0, true));
-        assert_eq!(trimmed(err + both), (false, 0, true));
+        assert_eq!(trimmed(0), ((true, true, 2), true));
+        assert_eq!(trimmed(1), ((false, true, 2), true));
+        assert_eq!(trimmed(err), ((false, true, 2), true));
+        assert_eq!(trimmed(err + 1), ((false, false, 2), true));
+        let err = err + msg;
+        assert_eq!(trimmed(err), ((false, false, 2), true));
+        assert_eq!(trimmed(err + 1), ((false, false, 1), true));
+        assert_eq!(trimmed(err + last), ((false, false, 1), true));
+        assert_eq!(trimmed(err + last + 1), ((false, false, 0), true));
+        assert_eq!(trimmed(err + both), ((false, false, 0), true));
         assert_eq!(
             trimmed(err + both + 1),
-            (false, 0, false),
+            ((false, false, 0), false),
             "then what went first before"
         );
 

@@ -127,6 +127,8 @@ pub fn garbage() -> Vec<Value> {
         json!({"type":"patch","path":"/menu","value":null}),
         json!({"type":"patch","path":"/receipt","value":null}),
         json!({"type":"patch","path":"/receipt","value":{"html":7}}),
+        json!({"type":"patch","path":"/message","value":"Please wait"}),
+        json!({"type":"patch","path":"/message","value":{"text":"Please wait","visible":"yes"}}),
         json!({"type":"snapshot"}),
         json!({"type":"snapshot","v":1,"ts":1}),
         json!({"type":"snapshot","services":"nope","handlerData":3}),

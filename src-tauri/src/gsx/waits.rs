@@ -42,7 +42,7 @@ struct Kept {
 
 /// The text without its numbers. The name of a door ("1L") is no number:
 /// the next door is another wait.
-fn without_numbers(t: &str) -> String {
+pub(super) fn without_numbers(t: &str) -> String {
     let word = |w: &str| {
         let number = w.contains(|c: char| c.is_ascii_digit()) && !w.contains(char::is_uppercase);
         let letter = |c: &char| !number || c.is_alphabetic();

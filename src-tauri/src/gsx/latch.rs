@@ -53,7 +53,7 @@ fn performs(state: u8) -> bool {
 }
 
 /// Takes over a value that is known; true when it was another one before.
-fn moved(kept: &mut Option<String>, now: Option<&str>) -> bool {
+pub(super) fn moved(kept: &mut Option<String>, now: Option<&str>) -> bool {
     let Some(now) = now.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };

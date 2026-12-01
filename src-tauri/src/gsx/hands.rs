@@ -8,7 +8,9 @@
 //! - From such a page on, at no gate, `gsx.gate` is refused at that airport.
 //! - A page that names the gate GSX answered ok to from us is no choice.
 //! - A page that comes before its airport's parkings is judged when they are
-//!   there. Of it only the lines that can name a gate are kept. A page of one
+//!   there. Of it only the lines that can name a gate are kept: those of an
+//!   airport until GSX has another one or none, those that came when it had
+//!   none until they matched the gates of one (or GSX stops). A page of one
 //!   airport never judges another.
 //! - On the way in GSX names the gates the aircraft passes. So it is at a
 //!   gate only once GSX named that one, and no other, for [`STANDS`].
@@ -27,6 +29,7 @@
 //!   only the page after every choice follows, whose entries are fixed texts,
 //!   state 4 when the pilot takes a follow-me car, and (late, with the next
 //!   `handlerData`, and for good) `lcs` and `preferredCodes` of that parking.
+//! - A gate of the arrival that is chosen while GSX still has the departure.
 //! - A choice made inside a gap it goes on after.
 //! - Whether GSX forgets what was chosen when it has no airport for a while
 //!   (a go-around, say). Nothing says so; here it is over after [`FLICK`].
@@ -51,8 +54,8 @@ const FLICK: Duration = Duration::from_secs(10);
 pub const STANDS: Duration = Duration::from_secs(20);
 /// Without GSX for no longer than this nothing was missed.
 const GAP: Duration = Duration::from_secs(30);
-/// Lines kept until the airport's parkings are known.
-const LINES_MAX: usize = 2_000;
+/// Lines kept. When there are more, hands are off until GSX stops.
+const LINES_MAX: usize = 5_000;
 
 /// Why hands are off, for the log.
 const CHOOSES: &str = "the pilot chooses a gate in GSX's menu";
@@ -174,9 +177,11 @@ pub struct Hands {
     gate: Option<(String, Instant)>,
     /// The page that is shown.
     page: Vec<String>,
-    /// Lines of pages that came before the parkings of their airport.
+    /// Lines of pages that came while GSX had no airport.
     lines: HashSet<String>,
-    /// There were more.
+    /// Those that came at this one, before its parkings.
+    here: HashSet<String>,
+    /// There were more than are kept.
     over: bool,
     /// The first data of a socket to a GSX that ran already is still to come.
     missed: bool,
@@ -202,6 +207,7 @@ impl Hands {
             gate: None,
             page: vec![],
             lines: HashSet::new(),
+            here: HashSet::new(),
             over: false,
             missed: false,
             unsure: None,
@@ -213,15 +219,12 @@ impl Hands {
 
     /// A new socket: to a GSX that ran already, or one that does not run.
     /// What to call [`Hands::disconnected`] with.
-    pub fn connected(&mut self, running: bool, now: Instant) -> u64 {
+    pub fn connected(&mut self, running: bool) -> u64 {
         self.socket += 1;
         if running {
             self.missed = true;
             self.page.clear();
             self.gate = None;
-            if !self.short_gap(now) {
-                self.forget_lines();
-            }
         } else {
             self.stopped();
         }
@@ -250,11 +253,6 @@ impl Hands {
         self.gone.is_some_and(|t| now.saturating_duration_since(t) <= GAP)
     }
 
-    fn forget_lines(&mut self) {
-        self.lines.clear();
-        self.over = false;
-    }
-
     /// GSX answered ok to this gate, asked for by us.
     pub fn answered_ok(&mut self, airport: &str, p: &Parking) {
         self.own = Some(Of::new(airport, names(p)));
@@ -275,7 +273,7 @@ impl Hands {
         let (before, airport) = (self.airport.take(), st.airport());
         let same = before.as_deref() == airport;
         if before.is_some() && !same {
-            self.forget_lines();
+            self.here.clear();
             self.page.clear();
         }
         follow(&mut self.off, airport, now);
@@ -313,21 +311,23 @@ impl Hands {
         if let Some(page) = menu {
             self.page = lines(page.as_deref().unwrap_or_default());
             if names.is_none() {
-                for l in self.page.iter().map(|l| undecimal(l)) {
-                    if self.lines.len() < LINES_MAX {
-                        self.lines.insert(l);
-                    } else {
-                        self.over |= !self.lines.contains(&l);
-                    }
-                }
+                let no_airport = self.airport.is_none() || self.missed;
+                let room = LINES_MAX.saturating_sub(self.lines.len() + self.here.len());
+                let lines = if no_airport { &mut self.lines } else { &mut self.here };
+                let new: HashSet<String> = self.page.iter().map(|l| undecimal(l)).collect();
+                let new: Vec<String> = new.difference(lines).cloned().collect();
+                self.over |= new.len() > room;
+                lines.extend(new.into_iter().take(room));
             }
         }
-        let chooses = names.is_some_and(|n| {
-            let seen = self.over || self.lines.iter().chain(&self.page).any(|l| self.chooses(l, n));
-            seen && !self.at_gate(now)
-        });
-        if names.is_some() {
-            self.forget_lines();
+        let mut chooses = false;
+        if let Some(n) = names.filter(|_| handler || menu.is_some()) {
+            let (mut lines, here) = (std::mem::take(&mut self.lines), std::mem::take(&mut self.here));
+            let before = lines.len();
+            lines.retain(|l| !self.chooses(l, n));
+            let seen = lines.len() < before || here.iter().chain(&self.page).any(|l| self.chooses(l, n));
+            self.lines = lines;
+            chooses = (self.over || seen) && !self.at_gate(now);
         }
         let why = match (chooses, unknown) {
             (true, _) => CHOOSES,
@@ -449,7 +449,7 @@ mod tests {
 
         fn connect(&mut self, running: bool) {
             self.st.clear();
-            self.socket = self.hands.connected(running, self.at());
+            self.socket = self.hands.connected(running);
         }
 
         fn drop(&mut self) {
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(t.hands.lines.len() < 10, "{}", t.hands.lines.len());
         t.hd(A, None);
         assert!(t.off());
-        assert!(t.hands.lines.is_empty());
+        assert!(!t.hands.lines.iter().any(|l| l.contains("Gate")), "judged once");
     }
 
     #[test]
@@ -1167,10 +1167,13 @@ mod tests {
         }
         t.page(&[]);
         assert_eq!(t.hands.lines.len(), LINES_MAX);
+        for at in [A, B] {
+            t.hd(at, None);
+            assert!(t.off(), "not known which, until GSX stops");
+        }
+        t.stop();
         t.hd(A, None);
-        assert!(t.off());
-        t.hd(B, None);
-        assert!(!t.off(), "that was all of it");
+        assert!(!t.off());
     }
 
     #[test]
@@ -1214,16 +1217,76 @@ mod tests {
     }
 
     #[test]
-    fn a_page_of_before_a_long_gap_does_not_count() {
-        for (gap, counts) in [(2_000, true), (60_000, false)] {
-            let mut t = T::new();
+    fn a_page_seen_at_no_airport_counts_until_one_it_matches_has_judged_it() {
+        let elsewhere = || {
+            let there = json!([{"uiGateName":"Stand 7"}]);
+            json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XCCC","parkings":there}}})
+        };
+        // After a gap, however long.
+        for gap in [2_000, 60_000, 6_000_000] {
+            let mut t = T::taxiing();
             t.hd(None, None);
             t.page(&GATES);
             t.page(&[]);
             t.redial(gap);
             t.hd(None, None);
+            assert_eq!(t.hd(B, None), Some(CHOOSES), "{gap}");
+            t.hd(None, None);
+            t.pass(60_000);
             t.hd(A, None);
-            assert_eq!(t.off(), counts, "{gap}");
+            assert!(!t.off(), "judged once, {gap}");
+        }
+        // Another airport on the way, with and without gates.
+        let bare = json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XCCC"}}});
+        for on_the_way in [elsewhere(), bare] {
+            let mut t = T::taxiing();
+            t.hd(None, None);
+            t.page(&GATES);
+            t.page(&[]);
+            assert_eq!(t.put(&on_the_way), None);
+            assert!(!t.off());
+            assert_eq!(t.hd(B, None), Some(CHOOSES));
+        }
+        // What it does not match stays, what it does is gone.
+        let mut t = T::taxiing();
+        t.hd(None, None);
+        t.page(&["Stand 7 - Medium", "Gate B1 - Medium"]);
+        t.page(&[]);
+        assert_eq!(t.hd(B, None), Some(CHOOSES));
+        assert!(t.put(&elsewhere()).is_some());
+        t.pass(60_000);
+        t.hd(None, None);
+        t.hd(B, None);
+        assert!(!t.off());
+        // Parked where it matches it is judged, too.
+        let mut t = T::new();
+        t.hands.stands = Duration::ZERO;
+        t.page(&GATES);
+        t.page(&[]);
+        assert_eq!(t.hd(A, Some("Gate B1")), None);
+        t.hd(A, None);
+        assert!(!t.off());
+        // A page before the first data of a socket has no airport either.
+        let mut t = T::taxiing();
+        t.redial(60_000);
+        t.page(&GATES);
+        t.page(&[]);
+        assert_eq!(t.hd(B, None), Some(CHOOSES));
+        // GSX that stops, or does not run, has none.
+        for running in [true, false] {
+            let mut t = T::taxiing();
+            t.hd(None, None);
+            t.page(&GATES);
+            t.page(&[]);
+            t.stop();
+            t.redial(1_000);
+            if !running {
+                t.drop();
+                t.connect(false);
+            }
+            t.hd(None, None);
+            t.hd(B, None);
+            assert!(!t.off());
         }
     }
 

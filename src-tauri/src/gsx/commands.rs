@@ -171,7 +171,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
         1 => {}
         _ => return Err(AMBIGUOUS),
     }
-    let Some(p) = all.iter().find(|p| p.is_called(gate)) else {
+    let Some((i, p)) = all.iter().enumerate().find(|(_, p)| p.is_called(gate)) else {
         return Err(UNKNOWN_GATE);
     };
     let others: Vec<&Parking> = all.iter().filter(|q| !std::ptr::eq(*q, p)).collect();
@@ -193,7 +193,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
         let derived = field != "uiGateName";
         if v.contains(['*', '?']) {
             out.unused.push((field, "a pattern"));
-        } else if bgl.names_another(v, p)
+        } else if bgl.names_another(v, i)
             || others
                 .iter()
                 .any(|q| answers_to(q, v, derived) || (derived && digits_mean(q, v)))
@@ -206,16 +206,23 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
             }
         }
     }
-    let says = bgl.of(p);
+    let says = bgl.of(i);
     match &says {
-        Says::Name(v) if p.bgl.is_none() => {
-            if others.iter().any(|q| answers_to(q, v, true) || bgl.of(q) == says) {
-                out.unused.push((BGL_LISTED, NOT_UNIQUE));
-            } else {
-                out.add(BGL_LISTED, json!(v));
+        Says::Nothing => out.unused.push((BGL_LISTED, "has nothing for it")),
+        Says::Unclear => out.unused.push((BGL_LISTED, "is not clear")),
+        Says::Names(_) if p.bgl.is_some() => out.unused.push((BGL_LISTED, "not needed")),
+        Says::Names(forms) => {
+            let mut none = None;
+            let same = (0..all.len()).any(|j| j != i && bgl.of(j) == says);
+            for v in forms {
+                if same || others.iter().any(|q| answers_to(q, v, true)) {
+                    none = Some((BGL_LISTED, NOT_UNIQUE));
+                } else {
+                    out.add(BGL_LISTED, json!(v));
+                }
             }
+            out.unused.extend(none);
         }
-        _ => out.unused.push((BGL_LISTED, ABSENT)),
     }
     match p.number {
         None | Some(0) => out.unused.push(("number", ABSENT)),
@@ -228,7 +235,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
     };
     let mut none = ABSENT;
     if let Some(g) = spaced {
-        let taken = says != Says::Nothing || bgl.may_have(&g.terminal, &g.number);
+        let taken = says != Says::Nothing || bgl.may_be_another(&g.terminal, &g.number, i, all);
         for v in g.forms() {
             if taken || others.iter().any(|q| answers_to(q, &v, true) || derives(q, &v)) {
                 none = NOT_UNIQUE;
@@ -554,7 +561,7 @@ mod tests {
     /// The same, with the profile's list.
     fn asks_by(gate: &str, list: Value, profile: Value) -> Result<Vec<(&'static str, Value)>, &'static str> {
         let all = gates(list);
-        let p = plan(gate, Some(&shown(&all)), &all, &BglList::parse(Some(&profile)))?;
+        let p = plan(gate, Some(&shown(&all)), &all, &BglList::parse(Some(&profile), &all))?;
         Ok(p.tries.into_iter().map(|t| (t.field, t.value)).collect())
     }
 
@@ -860,14 +867,14 @@ mod tests {
         let profile = json!({"22":{"35":entry("North | Gate # ")}});
         assert!(!values(asks_by("Gate K35", list.clone(), profile)).contains(&"gate k 35".into()));
         // In the place of the BGL name, which GSX itself says first.
-        let own = json!([{"uiGateName":"Gate 35","bglName":"Gate X","number":35}]);
+        let own = json!([{"uiGateName":"Gate 35","uiName":"Gate 35","bglName":"Gate X","number":35}]);
         let profile = json!({"22":{"35":entry("Gate #")}});
         let got: Vec<_> = asks_by("Gate 35", own, profile.clone()).unwrap();
         assert_eq!(
             got.iter().map(|g| g.0).collect::<Vec<_>>(),
             ["uiGateName", "bglName", "number"]
         );
-        let own = json!([{"uiGateName":"Gate 35","number":35}]);
+        let own = json!([{"uiGateName":"Gate 35","uiName":"Gate 35","number":35}]);
         let got: Vec<_> = asks_by("Gate 35", own, profile).unwrap();
         assert_eq!(
             got.iter().map(|g| g.0).collect::<Vec<_>>(),
@@ -878,7 +885,7 @@ mod tests {
     #[test]
     fn a_listed_name_another_parking_could_have_is_not_sent() {
         let one = |o: Value| {
-            let list = json!([{"uiGateName":"Gate 35"}, o]);
+            let list = json!([{"uiGateName":"Gate 35","uiName":"Gate 35"}, o]);
             let got = asks_by("Gate 35", list, json!({"22":{"35":entry("Gate #")}})).unwrap();
             got.iter().any(|(f, _)| *f == BGL_LISTED)
         };
@@ -898,7 +905,7 @@ mod tests {
     #[test]
     fn a_derived_name_goes_only_where_the_profile_leaves_room_for_it() {
         let goes = |profile: Value| {
-            let list = json!([{"uiGateName":"Gate K35"}]);
+            let list = json!([{"uiGateName":"Gate K35","uiName":"Gate K35"}]);
             let got = values(asks_by("Gate K35", list, profile.clone()));
             let listed = got.iter().filter(|v| v.contains("l 35")).count();
             assert_eq!(listed, 0, "{profile}");
@@ -929,7 +936,13 @@ mod tests {
             assert!(!goes(taken.clone()), "{taken}");
         }
         // With letters behind the number, the list may have it without them.
-        let with = |profile: Value| asks_by("Gate K35A", json!([{"uiGateName":"Gate K35A"}]), profile);
+        let with = |profile: Value| {
+            asks_by(
+                "Gate K35A",
+                json!([{"uiGateName":"Gate K35A","uiName":"Gate K35A"}]),
+                profile,
+            )
+        };
         assert_eq!(values(with(json!(null))).len(), 3);
         assert_eq!(values(with(json!({"22":{"35":entry("Gate 7")}}))).len(), 1);
         // Two letters are none of the list's.
@@ -943,15 +956,235 @@ mod tests {
 
     #[test]
     fn a_name_that_is_the_bgl_name_of_another_gate_is_not_sent() {
-        let list = json!([{"uiGateName":" Gate K 35 ","uiName":"East | Gate K 35"},{"uiGateName":"Gate 35"}]);
+        let list = json!([{"uiGateName":" Gate K 35 ","uiName":"East | Gate K 35"},{"uiGateName":"Gate 35","uiName":"Gate 35"}]);
         let profile = json!({"22":{"35":entry("Gate #")},"23":{"35":entry("East | Gate K #")}});
         let got = asks_by("Gate K 35", list.clone(), profile).unwrap();
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), ["uiName", BGL_LISTED]);
         let got = asks_by("Gate K 35", list, json!({"22":{"35":entry("East | Gate K #")}})).unwrap();
         assert_eq!(got.iter().filter(|g| g.0 == "uiGateName").count(), 2, "its own");
-        let list = json!([{"uiGateName":"Gate 1","bglName":"Gate K 35"}]);
+        let list = json!([{"uiGateName":"Gate 1","bglName":"Gate K 35"},{"uiGateName":"Gate 35","uiName":"Gate 35"}]);
         let got = asks_by("Gate 1", list, json!({"22":{"35":entry("Gate 35")}})).unwrap();
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), ["uiGateName"]);
+    }
+
+    /// A parking with this area and name, as GSX has it.
+    fn named(area: &str, gate: &str) -> Value {
+        json!({"uiGateName":format!(" {gate} "),"uiName":format!("{area} | {gate} ")})
+    }
+
+    /// The BGL names GSX is asked by: those of the profile, and derived ones.
+    fn bgl_names(gate: &str, list: &Value, profile: &Value) -> Vec<String> {
+        let got = asks_by(gate, list.clone(), profile.clone()).unwrap_or_default();
+        let of = |f: &str| f == BGL_LISTED || f == BGL_DERIVED;
+        got.into_iter()
+            .filter(|(f, _)| of(f))
+            .map(|(_, v)| v.as_str().unwrap().into())
+            .collect()
+    }
+
+    fn tried_by(gate: &str, list: &Value, profile: &Value) -> Vec<&'static str> {
+        let mut got: Vec<_> = asks_by(gate, list.clone(), profile.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        got.dedup();
+        got
+    }
+
+    #[test]
+    fn a_profile_as_the_guide_writes_it_holds_no_gate_back() {
+        let list = json!([
+            named("Terminal 1", "Gate 3"),
+            named("Terminal 1", "Gate 4"),
+            named("Terminal 1", "Gate 4A")
+        ]);
+        let t = entry("Terminal 1|Gate #§");
+        for profile in [
+            json!({"10":{"None":t}}),
+            json!({"10":{"3":t,"4":t}}),
+            json!({"10":{"3":entry("Terminal 1|Gate #"),"4":t}}),
+            json!({"0":{"None":t}}),
+            json!({"10":{"None":entry("function")}}),
+            json!({"10":{"3":entry("function"),"4":entry("function")}}),
+            json!({"10":{"3":["AlternativeStopPositions"]}}),
+        ] {
+            for gate in ["Gate 3", "Gate 4", "Gate 4A"] {
+                assert_eq!(
+                    tried_by(gate, &list, &profile),
+                    ["uiGateName", "uiName"],
+                    "{gate} {profile}"
+                );
+            }
+        }
+        // A letter the sim has, in its own name: the gate itself.
+        let list = json!([named("T", "Gate K 3"), named("T", "Gate K 4"), named("T", "Gate K 4A")]);
+        for profile in [
+            json!({"22":{"3":entry("function"),"4":entry("function")}}),
+            json!({"22":{"None":entry("function")}}),
+            json!({"22":{"3":entry("T|Gate K # #")}}),
+            json!({"22":{"3":entry("T|Another")}}),
+        ] {
+            for gate in ["Gate K 3", "Gate K 4", "Gate K 4A"] {
+                assert_eq!(
+                    tried_by(gate, &list, &profile)[..2],
+                    ["uiGateName", "uiName"],
+                    "{gate} {profile}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_of_a_whole_letter_names_its_gates() {
+        let list = json!([
+            named("Terminal 1", "Gate 1"),
+            named("Terminal 1", "Gate 2A"),
+            named("Terminal 1", "Heavy Gate 54 (A380-specific)"),
+            named("Terminal 1", "Gate 54"),
+            named("Terminal 2", "Gate 7"),
+            named("Terminal 3", "Gate 8"),
+        ]);
+        let heavy = entry("Terminal 1|Heavy Gate # (A380-specific)");
+        let profile = json!({
+            "12": {"None": entry("Terminal 1|Gate #§"), "54": heavy},
+            "13": {"None": entry("Terminal 2|Gate #§")},
+        });
+        for (gate, want) in [
+            ("Gate 1", vec!["Gate A 1"]),
+            ("Gate 2A", vec!["Gate A 2A", "Gate A 2 A"]),
+            ("Heavy Gate 54 (A380-specific)", vec!["Gate A 54"]),
+            // The exception is not named by the rule.
+            ("Gate 54", vec![]),
+            ("Gate 7", vec!["Gate B 7"]),
+            ("Gate 8", vec![]),
+        ] {
+            assert_eq!(bgl_names(gate, &list, &profile), want, "{gate}");
+        }
+        // An entry with a suffix letter, too.
+        let one = json!({"12":{"2":entry("Terminal 1|Gate #§")}});
+        assert_eq!(bgl_names("Gate 2A", &list, &one), ["Gate A 2A", "Gate A 2 A"]);
+        // Two letters in one terminal: not known which.
+        let both = json!({"12":{"None":entry("Terminal 1|Gate #")},"13":{"None":entry("Terminal 1|Gate #")}});
+        assert_eq!(bgl_names("Gate 1", &list, &both), [""; 0]);
+        // Without an area only the name behind it is another.
+        let bare = json!({"12":{"None":entry("Gate #")}});
+        assert_eq!(bgl_names("Gate 7", &list, &bare), ["Gate A 7"]);
+        // No number: which of them it is, is not known.
+        let same = json!({"12":{"None":entry("Terminal 1|Gate 1")}});
+        assert_eq!(bgl_names("Gate 1", &list, &same), [""; 0]);
+        // Numbers are written as GSX writes them.
+        let zero = json!([named("Terminal 1", "Gate 01"), named("Terminal 1", "Gate 99999999999")]);
+        assert_eq!(bgl_names("Gate 01", &zero, &profile), [""; 0]);
+        assert_eq!(bgl_names("Gate 99999999999", &zero, &profile), [""; 0]);
+    }
+
+    #[test]
+    fn a_rule_is_a_source_under_the_same_checks() {
+        // Where the letter is, "Gate K35" is the sim's L 35 by the rule of L.
+        let list = json!([named("North", "Gate 35"), named("East", "Gate K35")]);
+        let profile = json!({"22":{"None":entry("North|Gate #§")},"23":{"None":entry("East|Gate K#§")}});
+        assert_eq!(bgl_names("Gate K35", &list, &profile), ["Gate L 35"]);
+        assert_eq!(bgl_names("Gate 35", &list, &profile), ["Gate K 35"]);
+        // Only the other's rule is known: what it gives is taken.
+        let profile = json!({"22":{"None":entry("North|Gate #§")}});
+        assert_eq!(bgl_names("Gate K35", &list, &profile), [""; 0]);
+        // Nor is a name sent that a rule gives to another gate.
+        let list = json!([named("North", "Gate 35"), named("East", "Gate K 35")]);
+        assert_eq!(tried_by("Gate K 35", &list, &profile), ["uiName"]);
+        // Another parking answers to it.
+        let list = json!([named("North", "Gate 35"), {"uiGateName":"South Gate K 35"}]);
+        assert_eq!(bgl_names("Gate 35", &list, &profile), [""; 0]);
+    }
+
+    #[test]
+    fn a_rule_that_is_not_understood_blocks_what_another_could_be() {
+        let k35 = || named("East", "Gate K35");
+        for rule in [
+            entry("function"),
+            json!(["f"]),
+            json!("x"),
+            entry("No Such|Gate #§"),
+            entry("T|# #"),
+        ] {
+            let profile = json!({"22":{"None":rule}});
+            let names = |others: Vec<Value>| {
+                let mut list = vec![k35()];
+                list.extend(others);
+                bgl_names("Gate K35", &json!(list), &profile)
+            };
+            assert_eq!(names(vec![]), ["Gate K 35"], "{rule}");
+            assert_eq!(names(vec![named("North", "Gate 36")]), ["Gate K 35"], "{rule}");
+            for other in [
+                named("North", "Gate 35"),
+                named("North", "Stand 35B"),
+                json!({"uiGateName":"Stand X","number":35}),
+                json!({"uiGateName":"Cargo"}),
+            ] {
+                assert_eq!(names(vec![other.clone()]), [""; 0], "{rule} {other}");
+            }
+            // Another letter has nothing to do with it.
+            let list = json!([named("East", "Gate L35"), named("North", "Gate 35")]);
+            assert_eq!(bgl_names("Gate L35", &list, &profile), ["Gate L 35"], "{rule}");
+        }
+        // One of which the profile knows the name is not it.
+        let list = json!([k35(), named("North", "Gate 35")]);
+        let profile = json!({"22":{"None":entry("function")},"23":{"35":entry("North|Gate #")}});
+        assert_eq!(bgl_names("Gate K35", &list, &profile), ["Gate K 35"]);
+        // An entry is for that gate, whatever it is called.
+        let profile = json!({"22":{"35":entry("function")}});
+        assert_eq!(bgl_names("Gate K35", &list, &profile), [""; 0]);
+    }
+
+    #[test]
+    fn a_parking_without_its_whole_name_is_not_found_in_the_profile() {
+        let list = json!([{"uiGateName":"Gate 35"},{"uiGateName":"Gate K36"}]);
+        let profile = json!({"22":{"35":entry("North|Gate #")},"23":{"36":entry("Gate K#")}});
+        assert_eq!(bgl_names("Gate 35", &list, &profile), [""; 0]);
+        assert_eq!(bgl_names("Gate K36", &list, &profile), ["Gate K 36"], "derived");
+    }
+
+    #[test]
+    fn the_spaces_around_the_bar_do_not_count() {
+        for t in ["North|Gate #", " North  |Gate  # ", "North| Gate #", "North |Gate #"] {
+            for ui in ["North|Gate 35", "North | Gate 35 ", " North| Gate  35"] {
+                let list = json!([{"uiGateName":"Gate 35","uiName":ui}]);
+                let got = bgl_names("Gate 35", &list, &json!({"22":{"35":entry(t)}}));
+                assert_eq!(got, ["Gate K 35"], "{t} {ui}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_says_whether_the_profile_has_nothing_or_is_not_clear() {
+        let why = |list: Value, profile: Value| {
+            let all = gates(list);
+            let p = plan(
+                "Gate 1",
+                Some(&shown(&all)),
+                &all,
+                &BglList::parse(Some(&profile), &all),
+            )
+            .unwrap();
+            p.unused.into_iter().find(|(f, _)| *f == BGL_LISTED).map(|(_, w)| w)
+        };
+        let list = || json!([named("T", "Gate 1")]);
+        assert_eq!(why(list(), json!(null)), Some("has nothing for it"));
+        assert_eq!(
+            why(list(), json!({"12":{"2":entry("T|Gate #")}})),
+            Some("has nothing for it")
+        );
+        let both = json!({"12":{"None":entry("T|Gate #")},"13":{"None":entry("T|Gate #")}});
+        assert_eq!(why(list(), both), Some("is not clear"));
+        assert_eq!(
+            why(list(), json!({"10":{"None":entry("T|Gate #")}})),
+            Some("is not clear")
+        );
+        assert_eq!(why(list(), json!({"12":{"1":entry("T|Gate #")}})), None);
+        let own = json!([{"uiGateName":"Gate 1","uiName":"T | Gate 1","bglName":"Gate X"}]);
+        assert_eq!(why(own, json!({"12":{"1":entry("T|Gate #")}})), Some("not needed"));
+        let twice = json!([named("T", "Gate 1"), {"uiGateName":"Gate A 1"}]);
+        assert_eq!(why(twice, json!({"12":{"1":entry("T|Gate #")}})), Some(NOT_UNIQUE));
     }
 
     #[test]
@@ -1001,7 +1234,7 @@ mod tests {
         let want = [
             ("uiName", "absent"),
             ("bglName", "absent"),
-            ("bglName from customizedParkings", "absent"),
+            ("bglName from customizedParkings", "has nothing for it"),
             ("number", "not unique"),
             ("bglName from uiGateName", "absent"),
         ];

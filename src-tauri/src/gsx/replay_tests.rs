@@ -1349,7 +1349,7 @@ async fn the_log_says_which_identifiers_there_were_and_why_gsx_was_not_asked() {
     r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
     r.last_is("c1", true, None).await;
     let want =
-        "gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: 284 parkings; bglName absent; bglName from customizedParkings absent; number absent".to_string();
+        "gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: 284 parkings; bglName absent; bglName from customizedParkings has nothing for it; number absent".to_string();
     assert_eq!(fixtures::logged()[0], want);
     for (gate, code) in [("Gate 16", "ambiguous"), ("Gate XX", "unknown_gate")] {
         r.cmd("c2", "gsx.gate", json!({ "gate": gate })).await;
@@ -1889,6 +1889,26 @@ async fn a_whole_flight_on_which_the_pilot_chooses_is_not() {
     r.send(&page(&[])).await;
     r.send(&taxiing(NEXT)).await;
     lands(&mut r, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gate_chosen_in_cruise_is_not_forgotten_on_the_way() {
+    // A long gap, and another airport GSX names.
+    for redial in [true, false] {
+        let mut r = in_cruise().await;
+        r.send(&gate_list()).await;
+        r.send(&page(&[])).await;
+        if redial {
+            r.redial(120, &at(None, None)).await;
+        } else {
+            let other = json!({"icao":"XCCC","parkings":[{"uiGateName":"Stand 7"}]});
+            r.send(&json!({"v":1,"type":"patch","path":"/handlerData","value":{"airport":other}}))
+                .await;
+            r.pass(60).await;
+        }
+        r.send(&taxiing(NEXT)).await;
+        lands(&mut r, false).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

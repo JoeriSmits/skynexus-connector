@@ -307,9 +307,9 @@ fn handler(v: &Value) -> Change<Box<Handler>> {
     let parkings: Vec<Parking> = parkings.into_iter().flatten().filter_map(parking).collect();
     Some(Some(Box::new(Handler {
         airport: text(at("/airport/icao")),
+        bgl: BglList::parse(at("/airport/customizedParkings"), &parkings),
         names: GateNames::of(&parkings),
         parkings,
-        bgl: BglList::parse(at("/airport/customizedParkings")),
         gate: text(at("/gate/uiGateName")),
         gate_type: text(at("/gate/uiType")),
         aircraft: text(at("/aircraft/icaoType")),
@@ -351,8 +351,11 @@ mod tests {
             let u = update(json!({"type":"patch","path":"/handlerData","value":{"airport":airport}}));
             u.handler.unwrap().unwrap().bgl
         };
-        assert_eq!(of(json!({"customizedParkings":list})), BglList::parse(Some(&list)));
-        assert_ne!(BglList::parse(Some(&list)), BglList::default());
+        let p = json!([{"uiName":"North | Gate 35 "}]);
+        let all = vec![parking(&p[0]).unwrap()];
+        let got = of(json!({"customizedParkings":list,"parkings":p}));
+        assert_eq!(got, BglList::parse(Some(&list), &all));
+        assert_ne!(got, BglList::default());
         assert_eq!(of(json!({"icao":"XAAA"})), BglList::default());
     }
 

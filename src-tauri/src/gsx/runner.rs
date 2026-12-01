@@ -388,7 +388,7 @@ impl Session {
             socket: 0,
         };
         lock(&s.cfg.latch).pause();
-        s.socket = lock(&s.cfg.hands).connected(s.runs(), Instant::now());
+        s.socket = lock(&s.cfg.hands).connected(s.runs());
         if s.runs() {
             s.expect_data();
         }

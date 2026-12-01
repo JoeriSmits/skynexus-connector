@@ -400,11 +400,12 @@ impl Builders {
             if self.open.len() > MAX_OPEN {
                 self.open.remove(0);
             }
-            self.running[i].at = key.at;
+
             self.running[i].key = Some(key);
         }
         let r = &self.running[i];
-        let wants = (r.at, r.is.cents, r.is.cur.clone());
+        let at = r.key.as_ref().map_or(r.at, |k| k.at);
+        let wants = (at, r.is.cents, r.is.cur.clone());
         match self.logged.get_mut(&r.is.k) {
             Some(l) => l.wants = wants,
             None => {
@@ -432,8 +433,7 @@ impl Builders {
         };
         let told = due.map(tell).collect();
         self.logged.retain(|_, l| {
-            l.due().is_some()
-                || now.saturating_duration_since(l.at) < LOG_EVERY
+            now.saturating_duration_since(l.at) < LOG_EVERY
                 || self
                     .running
                     .iter()
@@ -1612,6 +1612,7 @@ mod tests {
         t.billing(json!({"builders":[builder(GH, 1.0)],"fxSnapshot":fx("EUR", 1.0)}));
         assert_eq!(t.told, [gh(100), gh(100)]);
         t.now += 100;
+        t.look();
         t.look();
         assert_eq!(t.told.len(), 2, "what did not change is in it once");
         // The receipt has a line of its own.

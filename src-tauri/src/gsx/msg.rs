@@ -558,6 +558,7 @@ mod tests {
         assert_eq!(of(both), ["open 1L", "open 2L"]);
         for none in [
             json!({"waitConditions":null,"waitingFor":["a truck to leave"]}),
+            json!({"waitingFor":["a truck to leave"]}),
             json!({"waitConditions":[]}),
             json!({"waitConditions":"open 1L"}),
             json!({"waitConditions":{"0":"open 1L"}}),

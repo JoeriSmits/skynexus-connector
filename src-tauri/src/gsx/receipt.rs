@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::billing::{Builders, Told};
+use super::billing::{Builders, Takes, Told};
 use super::block::icao;
 use super::msg::clean;
 use super::state::GsxState;
@@ -592,9 +592,13 @@ impl Bills {
         if !remember(&mut self.seen, key) {
             return Added::Same;
         }
-        if let Some(i) = self.builders.receipt(&r.kind, &apt, &self.list) {
-            (self.list[i].amt, self.list[i].cur) = (amt, r.currency);
-            return Added::New;
+        match self.builders.receipt(&r.kind, &apt, &self.list) {
+            Takes::The(i) => {
+                (self.list[i].amt, self.list[i].cur) = (amt, r.currency);
+                return Added::New;
+            }
+            Takes::Gone => return Added::New,
+            Takes::NoPlace => {}
         }
         let bill = GsxBill {
             at,

@@ -23,6 +23,8 @@ use super::state::GsxState;
 const MAX_BUILDERS: usize = 16;
 const MAX_OPERATORS: usize = 16;
 const MAX_LINE: usize = 64;
+/// The bills kept to know the receipt of one by.
+const MAX_OPEN: usize = 64;
 /// The most the EFB takes, in hundredths.
 const MAX_CENTS: f64 = 1e9;
 /// GSX takes the operators away for a moment and gives them again.
@@ -30,7 +32,7 @@ const OPERATORS_GAP: Duration = Duration::from_secs(5);
 /// A bill that grows is in the log this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-const DOLLAR: &str = "$";
+const DOLLAR: &str = "USD";
 
 /// What each operator does ("handling", "catering"), and its name.
 pub type Operators = BTreeMap<String, String>;
@@ -43,7 +45,7 @@ pub struct Builder {
     pub name: String,
     /// The subtotal as GSX has it, in millionths of a dollar.
     pub micro: u64,
-    /// The subtotal in `cur`, in hundredths; 0 when there is none to send.
+    /// The subtotal in `cur` (a code), in hundredths; 0 when there is none to send.
     pub cents: u64,
     pub cur: String,
     /// What its first line is about.
@@ -102,18 +104,8 @@ fn rate(fx: Option<&Value>) -> Option<(String, f64)> {
     }
     let local = text("localCurrency").filter(|c| is_code(c));
     let rate = of("fxRate").and_then(Value::as_f64).filter(|r| *r > 0.0);
-    let local = local.zip(rate).map(|(cur, rate)| (sign(cur).to_string(), rate));
+    let local = local.zip(rate).map(|(cur, rate)| (cur.to_string(), rate));
     Some(local.unwrap_or((DOLLAR.into(), 1.0)))
-}
-
-/// A currency as GSX's receipts have it.
-fn sign(code: &str) -> &str {
-    match code {
-        "EUR" => "€",
-        "GBP" => "£",
-        "USD" => DOLLAR,
-        code => code,
-    }
 }
 
 /// The payload of `/operators`.
@@ -177,6 +169,17 @@ struct Running {
     told: Option<(u64, Instant)>,
 }
 
+/// Which bill a receipt takes the place of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// None.
+    NoPlace,
+    /// The one with this index.
+    The(usize),
+    /// One that does not go out any more.
+    Gone,
+}
+
 /// An amount for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
@@ -191,7 +194,7 @@ impl Running {
         let unchanged = (b.micro, &b.line) == (self.is.micro, &self.is.line);
         match self.turn {
             Turn::This => true,
-            Turn::Before => unchanged || (b.micro > self.is.micro && b.line == self.is.line),
+            Turn::Before => b.line == self.is.line,
             Turn::Elsewhere => unchanged,
         }
     }
@@ -217,7 +220,7 @@ impl Running {
 #[derive(Debug, Default)]
 pub struct Builders {
     running: Vec<Running>,
-    /// The bills no receipt took the place of.
+    /// The last bills no receipt took the place of.
     open: Vec<Key>,
     /// What there was a receipt for in this turnaround without a bill, and
     /// where.
@@ -241,7 +244,7 @@ impl Builders {
         let mut told = vec![];
         for r in &mut self.running {
             let b = all.iter().find(|b| b.k == r.is.k);
-            if r.here && b.is_none_or(|b| !r.goes_on(b)) {
+            if b.is_none_or(|b| !r.goes_on(b)) {
                 told.extend(r.ends(now));
             }
         }
@@ -311,7 +314,9 @@ impl Builders {
                 },
             );
             self.open.push(key.clone());
-            self.open.retain(|k| bills.iter().any(|b| k.is(b)));
+            if self.open.len() > MAX_OPEN {
+                self.open.remove(0);
+            }
             self.running[i].key = Some(key);
         }
         let r = &mut self.running[i];
@@ -319,9 +324,9 @@ impl Builders {
         r.told.is_none_or(due).then(|| r.tell(now))
     }
 
-    /// A receipt of `kind` at `apt`: the bill it takes the place of, by its
-    /// index. Without one there is none to come either.
-    pub fn receipt(&mut self, kind: &str, apt: &str, bills: &[GsxBill]) -> Option<usize> {
+    /// A receipt of `kind` at `apt`: the bill it takes the place of. Without
+    /// one there is none to come either.
+    pub fn receipt(&mut self, kind: &str, apt: &str, bills: &[GsxBill]) -> Takes {
         let kind = words(kind);
         let of = |k: &Key| words(&k.k) == kind && k.apt == apt;
         let Some(i) = self.open.iter().rposition(of) else {
@@ -329,22 +334,19 @@ impl Builders {
             if !self.receipts.contains(&what) {
                 self.receipts.push(what);
             }
-            return None;
+            return Takes::NoPlace;
         };
         let key = self.open.remove(i);
         for r in self.running.iter_mut().filter(|r| r.key.as_ref() == Some(&key)) {
             r.receipt = true;
         }
-        bills.iter().position(|b| key.is(b))
+        let at = bills.iter().position(|b| key.is(b));
+        at.map_or(Takes::Gone, Takes::The)
     }
 
     /// GSX stopped: what it was making up is done.
     pub fn stopped(&mut self, now: Instant) -> Vec<Told> {
-        self.running
-            .iter_mut()
-            .filter(|r| r.here)
-            .filter_map(|r| r.ends(now))
-            .collect()
+        self.running.iter_mut().filter_map(|r| r.ends(now)).collect()
     }
 
     /// A boarding or deboarding that is asked for after one ended is another
@@ -426,7 +428,7 @@ mod tests {
             name: "Cabin Cleaning".into(),
             micro: 20_000_000,
             cents: 1_500,
-            cur: "€".into(),
+            cur: "EUR".into(),
             line: Some("a line".into()),
         };
         assert_eq!(got, want);
@@ -458,11 +460,11 @@ mod tests {
             let b = one(builder("a", 10.0), fx);
             (b.cur, b.cents)
         };
-        let usd = || ("$".to_string(), 1_000);
+        let usd = || ("USD".to_string(), 1_000);
         for (code, cur) in [
-            ("EUR", "€"),
-            ("GBP", "£"),
-            ("USD", "$"),
+            ("EUR", "EUR"),
+            ("GBP", "GBP"),
+            ("USD", "USD"),
             ("SEK", "SEK"),
             (" CHF ", "CHF"),
         ] {
@@ -489,7 +491,7 @@ mod tests {
         }
         let canonical = |c: Value| of(json!({"localCurrency":"EUR","fxRate":0.5,"canonicalCurrency":c}));
         for dollars in [json!(null), json!("USD"), json!(" USD "), json!("")] {
-            assert_eq!(canonical(dollars.clone()), ("€".to_string(), 500), "{dollars}");
+            assert_eq!(canonical(dollars.clone()), ("EUR".to_string(), 500), "{dollars}");
         }
         for other in [json!("EUR"), json!("usd"), json!(1), json!({})] {
             assert_eq!(canonical(other.clone()), (String::new(), 0), "{other}");
@@ -651,8 +653,7 @@ mod tests {
         let mut t = T::new();
         assert!(t.billing(json!({"timers":[{"amount":0}]})).is_empty());
         t.makes(&[(GH, 12.5)]);
-        let want =
-            |amt: f64| json!([{"at":AT + 2,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"$","amt":amt}]);
+        let want = |amt: f64| json!([{"at":AT + 2,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"USD","amt":amt}]);
         assert_eq!(json!(t.bills.list()), want(12.5));
         t.makes(&[(GH, 12.5)]);
         assert_eq!(json!(t.bills.list()), want(12.5));
@@ -681,10 +682,40 @@ mod tests {
         assert_eq!(t.makes(&[("Fuel", 0.0)]), [(1, 2.0)]);
         let mut v = json!({"builders":[builder("Fuel", 9.0)],"fxSnapshot":fx("EUR", 0.5)});
         assert_eq!(t.billing(v.clone()), [(1, 4.5)]);
-        assert_eq!(t.bills.list()[0].cur, "€");
+        assert_eq!(t.bills.list()[0].cur, "EUR");
         v["fxSnapshot"]["canonicalCurrency"] = json!("GBP");
         v["builders"][0]["subtotal"] = json!(11.0);
         assert_eq!(t.billing(v), [(1, 4.5)]);
+        // The log has the last amount that was one.
+        t.told.clear();
+        t.gone();
+        assert_eq!(t.told, [("FUEL".to_string(), 450)]);
+        // Before there is a bill what it was does not count.
+        let mut t = T::new();
+        t.airport(None);
+        t.makes(&[("Fuel", 3.0)]);
+        t.makes(&[("Fuel", 0.0)]);
+        t.airport(Some("XAAA"));
+        assert!(t.sent().is_empty());
+    }
+
+    #[test]
+    fn in_a_turnaround_no_change_of_amount_currency_or_rate_is_a_new_bill() {
+        let mut t = T::new();
+        for (usd, line, cur, rate) in [
+            (10.0, "a", "EUR", 0.5),
+            (10.0, "a", "EUR", 0.6),
+            (10.0, "a", "SEK", 9.0),
+            (4.0, "a", "", 0.0),
+            (40.0, "b", "EUR", 0.5),
+        ] {
+            let b = json!({"friendly":GH,"subtotal":usd,"lines":[{"description":line}]});
+            assert_eq!(t.billing(json!({"builders":[b],"fxSnapshot":fx(cur, rate)})).len(), 1);
+            assert_eq!(t.sent()[0].0, 1);
+            let want = if rate == 0.0 { "USD" } else { cur };
+            assert_eq!(t.bills.list()[0].cur, want);
+        }
+        assert_eq!(t.sent(), [(1, 20.0)]);
     }
 
     #[test]
@@ -751,7 +782,7 @@ mod tests {
     #[test]
     fn a_boarding_or_deboarding_after_one_ended_starts_a_new_bill() {
         // What they were and what is asked for, and whether it is another one.
-        let steps: [(&[(u8, u8)], bool); 16] = [
+        let steps: [(&[(u8, u8)], bool); 18] = [
             (&[(1, 4), (1, 5), (1, 6), (1, 1), (4, 1)], true),
             (&[(4, 1), (5, 1), (6, 1), (1, 1), (1, 4)], true),
             (&[(4, 1), (5, 1), (6, 1), (1, 1), (4, 1)], true),
@@ -772,6 +803,9 @@ mod tests {
             (&[(5, 1), (1, 1), (0, 0), (1, 1)], false),
             // The other one was asked for already.
             (&[(5, 4), (6, 4), (6, 5)], false),
+            (&[(5, 4), (6, 4), (6, 4)], false),
+            // Unreadable for a moment is no end.
+            (&[(5, 1), (0, 1), (5, 1), (5, 4)], false),
         ];
         for (steps, another) in steps {
             let mut t = T::new();
@@ -839,8 +873,11 @@ mod tests {
         let mut t = anew();
         assert_eq!(t.billing(line(10.0, "a")), [(1, 10.0)]);
         assert_eq!(t.billing(line(15.0, "a")), [(1, 15.0)]);
-        // One that has begun since: less, or about something else.
-        assert_eq!(anew().billing(line(4.0, "a")), [(1, 10.0), (2, 4.0)]);
+        assert_eq!(anew().billing(line(4.0, "a")), [(1, 4.0)]);
+        let mut v = line(12.0, "a");
+        v["fxSnapshot"] = fx("EUR", 0.5);
+        assert_eq!(anew().billing(v), [(1, 6.0)]);
+        // One that is about something else has begun since.
         assert_eq!(anew().billing(line(15.0, "b")), [(1, 10.0), (2, 15.0)]);
         // Once it has gone the next one is a new one.
         let mut t = anew();
@@ -1002,10 +1039,15 @@ mod tests {
         t.makes(&[(GH, 2.0)]);
         assert_eq!(t.bills.list(), list);
         t.receipt(GH, "B-1", 5_000);
-        assert_eq!(t.bills.list().len(), 8);
+        assert_eq!(t.bills.list(), list, "nor by its receipt: the EFB has its bill");
+        for i in 0..200 {
+            t.airport(Some(["XBBB", "XAAA"][i % 2]));
+            t.gone();
+            t.makes(&[(GH, 1.0 + i as f64)]);
+        }
         assert!(
-            t.bills.list().iter().all(|b| b.k != "GROUND HANDLING"),
-            "nor by its receipt"
+            t.sent().len() == 8 && !format!("{:?}", t.bills).contains("at: 1000000000001,"),
+            "bounded"
         );
     }
 
@@ -1034,7 +1076,9 @@ mod tests {
             t.services(b, d);
         }
         t.told.clear();
-        t.makes(&[(GH, 2.0)]);
+        let mut other = builder(GH, 2.0);
+        other["lines"][0]["description"] = json!("another");
+        t.billing(json!({"builders":[other]}));
         assert_eq!(t.told, [gh(7_200), gh(200)]);
         // The receipt has a line of its own.
         t.makes(&[(GH, 3.0)]);

@@ -1253,8 +1253,8 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.send(&ops).await;
     r.send(&billing(20.0, 0)).await;
     let first = r.now();
-    let of = |at: u64, amt: f64| json!({"at":EPOCH_MS + at,"apt":"EHAM","k":"GROUND HANDLING","op":"Acme Ground","cur":"€","amt":amt});
-    assert_eq!(bills(&r), json!([of(first, 10.0)]));
+    let of = |at: u64, cur: &str, amt: f64| json!({"at":EPOCH_MS + at,"apt":"EHAM","k":"GROUND HANDLING","op":"Acme Ground","cur":cur,"amt":amt});
+    assert_eq!(bills(&r), json!([of(first, "EUR", 10.0)]));
     // Every second the same again is no news.
     let (mut em, std0) = (Emitter::default(), std::time::Instant::now());
     let mut seen = r.out.clone();
@@ -1282,11 +1282,11 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.raw(Message::text(hello(true).to_string()));
     r.until("a block", |r| r.feed().is_some()).await;
     r.settle().await;
-    assert_eq!(bills(&r), json!([of(first, 16.0)]));
+    assert_eq!(bills(&r), json!([of(first, "EUR", 16.0)]));
     // It goes, and its receipt takes its place.
     r.send(&json!({"v":1,"type":"patch","path":"/billing","value":null}))
         .await;
-    assert_eq!(bills(&r), json!([of(first, 16.0)]));
+    assert_eq!(bills(&r), json!([of(first, "EUR", 16.0)]));
     let mut paid = receipt("GSX-20260102T030405Z-EHAM", "€19.36");
     let html = paid["value"]["html"]
         .as_str()
@@ -1294,12 +1294,12 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
         .replace("CATERING", "GROUND HANDLING");
     paid["value"]["html"] = json!(html);
     r.send(&paid).await;
-    assert_eq!(bills(&r), json!([of(first, 19.36)]));
+    assert_eq!(bills(&r), json!([of(first, "€", 19.36)]));
     let log = fixtures::logged();
     let lines: Vec<&String> = log.iter().filter(|l| l.contains("HANDLING")).collect();
     let want = [
-        "gsx: bill \"GROUND HANDLING\", 10.00 \"€\"",
-        "gsx: bill \"GROUND HANDLING\", 16.00 \"€\"",
+        "gsx: bill \"GROUND HANDLING\", 10.00 \"EUR\"",
+        "gsx: bill \"GROUND HANDLING\", 16.00 \"EUR\"",
         "gsx: receipt \"GROUND HANDLING\", 19.36 \"€\"",
     ];
     assert_eq!(lines, want);
@@ -1316,7 +1316,7 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.brain.lock().unwrap().snapshot = None;
     r.send(&engine(false)).await;
     assert_eq!(
-        fixtures::logged().iter().filter(|l| l.contains("2.00 \"€\"")).count(),
+        fixtures::logged().iter().filter(|l| l.contains("2.00 \"EUR\"")).count(),
         1
     );
     r.send(&engine(true)).await;
@@ -1334,8 +1334,7 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.raw(Message::text(hello(true).to_string()));
     r.until("a block", |r| r.feed().is_some()).await;
     r.settle().await;
-    let only =
-        json!({"at":EPOCH_MS + r.now(),"apt":"EHAM","k":"GROUND HANDLING","op":"Ground Handling","cur":"€","amt":16.0});
+    let only = json!({"at":EPOCH_MS + r.now(),"apt":"EHAM","k":"GROUND HANDLING","op":"Ground Handling","cur":"EUR","amt":16.0});
     assert_eq!(bills(&r), json!([only]));
 }
 

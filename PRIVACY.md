@@ -25,6 +25,7 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 - The device credential, in Windows Credential Manager or the macOS Keychain.
 - Logs in `%LOCALAPPDATA%\nl.skynexus.connector\logs` (Windows) or `~/Library/Logs/nl.skynexus.connector` (macOS). They hold no credential, ticket, pairing code or position, and they are never uploaded; you share `diagnostics.txt` yourself if you want help.
 - Its settings, and on Windows one entry in MSFS's `exe.xml` add-on list ("Start with MSFS").
+- `running.txt` next to the logs while it runs: its version and start time, so the next start can log that a run ended without closing. Never uploaded.
 
 ## How to stop it
 

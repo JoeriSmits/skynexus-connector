@@ -944,6 +944,21 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_wait_after_a_long_drop_is_a_new_one() {
+    let mut r = boarded(60_000).await;
+    r.send(&boards(&["open AFT Cargo"])).await;
+    let hd = fixtures::board().handler_data();
+    r.redial(20, &hd).await;
+    r.send(&boards(&["open AFT Cargo"])).await;
+    assert_eq!(r.block()["wait"][0]["at"], EPOCH_MS + r.now());
+    // The whole gap counts, also the part without the services.
+    r.redial(0, &hd).await;
+    r.pass(6).await;
+    r.send(&boards(&["open AFT Cargo"])).await;
+    assert_eq!(r.block()["wait"][0]["at"], EPOCH_MS + r.now());
+}
+
+#[tokio::test(start_paused = true)]
 async fn another_plan_rides_on_the_block_and_the_log_has_only_what_differs() {
     let mut r = boarded(60_000).await;
     fixtures::capture_log();

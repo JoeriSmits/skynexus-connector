@@ -601,7 +601,9 @@ mod tests {
             "16,88 Euros",
             "WXYZ 5",
             "€16.88 incl. 2.93 VAT",
-            "€1234567,123,456.00",
+            "€1234,567.00",
+            "€1,23,4,567.00",
+            "€1,234'567.00",
         ] {
             assert_eq!(total_of(text), None, "{text}");
         }
@@ -616,6 +618,7 @@ mod tests {
             got(&format!("{html}<tr><td>TOTAL:</td><td>€6.00</td></tr>")).milli,
             6_000
         );
+        assert!(unread("<tr><th>Total</th></tr><tr><td>€5.00</td></tr>"));
         // Cells in between that are no amount.
         let html = "<tr><td>Total</td><td>2 trucks</td><td>€5.00</td><td>$6.00</td></tr>";
         assert_eq!(got(html).milli, 5_000);

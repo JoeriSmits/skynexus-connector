@@ -79,7 +79,7 @@ use super::message::{Messages, Shown};
 use super::msg::Msg;
 use super::receipt::{Added, Bills, GsxBill, Receipt};
 use super::state::GsxState;
-use super::timeline::Timeline;
+use super::timeline::{Moments, Timeline};
 use super::waits::{Said, Waits};
 use crate::api::{ApiClient, ApiError};
 use crate::config::{credential_fingerprint, load_gsx_posted, save_gsx_posted, GsxPosted};
@@ -220,6 +220,13 @@ impl SimLink {
     }
 }
 
+/// What the aircraft weighs in the sim, in kg.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Weight {
+    pub gross: Option<f64>,
+    pub fuel: Option<f64>,
+}
+
 pub struct GsxRunnerCfg {
     /// The connector credential; None while signed out.
     pub credential: watch::Receiver<Option<String>>,
@@ -231,6 +238,8 @@ pub struct GsxRunnerCfg {
     pub sim: watch::Receiver<SimLink>,
     /// Whether the aircraft is on the ground, for the log; None without frames.
     pub on_ground: watch::Receiver<Option<bool>>,
+    /// What the aircraft weighs, for the log; nothing without frames.
+    pub weight: watch::Receiver<Weight>,
     /// GSX L:vars from MSFS.
     pub extras: watch::Receiver<SimExtras>,
     pub probe: GsxProbe,
@@ -353,6 +362,7 @@ fn what_differs(error: &str) -> &'static str {
 /// What the runner gives every read loop.
 struct Reading {
     on_ground: watch::Receiver<Option<bool>>,
+    weight: watch::Receiver<Weight>,
     extras: watch::Receiver<SimExtras>,
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
@@ -371,6 +381,7 @@ struct Session {
     state: GsxState,
     last: Option<CmdResult>,
     timeline: Timeline,
+    moments: Moments,
     /// The gate the log last said GSX has.
     gate: Option<String>,
     /// What the log last said of GSX's SimBrief plan.
@@ -402,6 +413,7 @@ impl Session {
             state: GsxState::default(),
             last: None,
             timeline: Timeline::default(),
+            moments: Moments::default(),
             gate: None,
             simbrief: None,
             plan_err: None,
@@ -439,6 +451,7 @@ impl Session {
             self.expect_data();
         } else {
             self.state.clear();
+            self.moments = Moments::default();
             self.next_poll = None;
             lock(&self.cfg.latch).pause();
             lock(&self.cfg.waits).pause(Instant::now());
@@ -596,7 +609,7 @@ impl Session {
     }
 
     /// Lets what is kept of GSX see the state.
-    fn observe(&self) {
+    fn observe(&mut self) {
         if !self.shows() {
             return;
         }
@@ -617,6 +630,11 @@ impl Session {
                 Said::New { id, t } => log::info!("gsx: {id} waits for the pilot: \"{t}\""),
                 Said::Over { id, secs } => log::info!("gsx: {id} no longer waits ({secs} s)"),
             }
+        }
+        for what in self.moments.observe(&self.state) {
+            let kg = |w: Option<f64>| w.map_or("unknown".into(), |w| format!("{w:.0} kg"));
+            let Weight { gross, fuel } = *self.cfg.weight.borrow();
+            log::info!("gsx: {what}, gross weight {}, fuel {}", kg(gross), kg(fuel));
         }
         let told = lock(&self.cfg.bills).observe(&self.state, now, epoch_ms);
         self.log_bills(told);
@@ -1206,6 +1224,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                 let (running_tx, running) = watch::channel(running);
                                 let reading = Reading {
                                     on_ground: cfg.on_ground.clone(),
+                                    weight: cfg.weight.clone(),
                                     extras: cfg.extras.clone(),
                                     out: out.clone(),
                                     latch: latch.clone(),
@@ -1630,6 +1649,7 @@ mod tests {
             tray: tray_rx,
             sim: sim_rx,
             on_ground: watch::channel(None).1,
+            weight: watch::channel(Weight::default()).1,
             extras: extras_rx,
             probe: GsxProbe {
                 installed: Arc::new(move || installed),

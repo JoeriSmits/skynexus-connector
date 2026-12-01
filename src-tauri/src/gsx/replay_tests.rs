@@ -25,7 +25,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::block::Emitter;
 use super::fixtures::{self, fold, Fixture, EPOCH_MS};
-use super::runner::{frame_json, run, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink};
+use super::runner::{frame_json, run, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink, Weight};
 use crate::api::ApiClient;
 use crate::frame::{Frame, Own, SimKind};
 use crate::sim::{SimExtras, SimState};
@@ -142,6 +142,7 @@ struct Rig {
     sim: watch::Sender<SimLink>,
     extras: watch::Sender<SimExtras>,
     on_ground: watch::Sender<Option<bool>>,
+    weight: watch::Sender<Weight>,
     cmds: mpsc::Sender<(Instant, Value)>,
     app: MockServer,
     /// When it dialled, in virtual seconds.
@@ -199,6 +200,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         ..SimExtras::default()
     });
     let (on_ground, on_ground_rx) = watch::channel(Some(true));
+    let (weight, weight_rx) = watch::channel(Weight::default());
     let (cmds, cmds_rx) = mpsc::channel(16);
     let t0 = Instant::now();
     let dials = Arc::new(Mutex::new(Vec::new()));
@@ -209,6 +211,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         tray: tray_rx,
         sim: sim_rx,
         on_ground: on_ground_rx,
+        weight: weight_rx,
         extras: extras_rx,
         probe: GsxProbe {
             installed: Arc::new(|| true),
@@ -232,6 +235,7 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
         sim,
         extras,
         on_ground,
+        weight,
         cmds,
         app,
         dials,
@@ -1318,6 +1322,42 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     let only =
         json!({"at":EPOCH_MS + r.now(),"apt":"EHAM","k":"GROUND HANDLING","op":"Ground Handling","cur":"€","amt":16.0});
     assert_eq!(bills(&r), json!([only]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_has_the_weights_when_boarding_completes_and_the_push_starts() {
+    let f = fixtures::board();
+    let mut r = boarded(1_370_000).await;
+    fixtures::capture_log();
+    let lines = || {
+        let all = fixtures::logged().into_iter();
+        all.filter(|l| l.contains("weight")).collect::<Vec<_>>()
+    };
+    let weigh = |gross, fuel| Weight { gross, fuel };
+    r.weight.send_replace(weigh(Some(61_234.0), Some(7_890.4)));
+    r.patches(&f, 1_370_000, 1_400_000).await;
+    let loaded = "gsx: Boarding completed, gross weight 61234 kg, fuel 7890 kg";
+    assert_eq!(lines(), [loaded]);
+    r.weight.send_replace(weigh(None, Some(0.0)));
+    r.patches(&f, 1_400_000, 1_530_000).await;
+    let push = "gsx: the push starts, gross weight unknown, fuel 0 kg";
+    assert_eq!(lines(), [loaded, push]);
+    // Nothing of a GSX that stopped goes on in the next one.
+    r.brain.lock().unwrap().snapshot = None;
+    r.send(&json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Boarding","stateRaw":5}]}))
+        .await;
+    r.send(&engine(false)).await;
+    r.send(&engine(true)).await;
+    r.send(&json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Boarding","stateRaw":6}]}))
+        .await;
+    assert_eq!(lines().len(), 2);
+    // Nothing while it does not run, either.
+    r.send(&engine(false)).await;
+    for s in [5, 6] {
+        r.send(&json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Boarding","stateRaw":s}]}))
+            .await;
+    }
+    assert_eq!(lines().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

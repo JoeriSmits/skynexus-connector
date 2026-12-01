@@ -1,13 +1,17 @@
 //! A turnaround in the local log: one line per change, at most one per
 //! second, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, so
 //! the READY estimate can be tuned on what GSX really did. Service ids and
-//! counts only: no names, no callsign, and nothing leaves this PC.
+//! counts only: no names, no callsign, and nothing leaves this PC. Also the
+//! moments the aircraft is weighed for the log: loaded, and at the push.
 
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::block::GsxBlock;
+use super::latch::performs;
+use super::msg::active;
+use super::state::GsxState;
 
 const EVERY: Duration = Duration::from_secs(1);
 
@@ -18,6 +22,34 @@ pub struct Timeline {
     last_at: Option<Instant>,
     /// A change waits for the second to pass.
     waiting: bool,
+}
+
+/// Sees boarding complete and the push start, on one connection: what it did
+/// not see begin is no news.
+#[derive(Debug, Default)]
+pub struct Moments {
+    boarding: Option<u8>,
+    departure: Option<u8>,
+}
+
+impl Moments {
+    /// Takes the state after every message; what just happened.
+    pub fn observe(&mut self, st: &GsxState) -> Vec<&'static str> {
+        let state = |id: &str| st.service(id).map(|s| s.state).filter(|s| *s > 0);
+        let mut out = vec![];
+        if let Some(s) = state("Boarding") {
+            if self.boarding.replace(s).is_some_and(active) && s == 6 {
+                out.push("Boarding completed");
+            }
+        }
+        if let Some(s) = state("Departure") {
+            let before = self.departure.replace(s);
+            if before.is_some_and(|b| !performs(b) && b != 6) && performs(s) {
+                out.push("the push starts");
+            }
+        }
+        out
+    }
 }
 
 /// `5 pax 4/11 cargo 1/2 pct 35`: the counts are Boarding's.
@@ -130,5 +162,35 @@ mod tests {
         b.cargo_pct = Some(35);
         let line = Timeline::default().line(&b, Instant::now());
         assert_eq!(line.as_deref(), Some("gsx timeline Boarding 5 cargo 1/2 pct 35"));
+    }
+
+    #[test]
+    fn boarding_that_completes_and_the_push_that_starts_are_moments() {
+        use serde_json::json;
+        let of = |id: &str, states: &[u8]| {
+            let mut m = Moments::default();
+            let mut seen = vec![];
+            for s in states {
+                let mut st = GsxState::default();
+                let v = json!({"type":"patch","path":"/services","value":[{"id":id,"stateRaw":s}]});
+                let Msg::Update(u) = Msg::parse(&v) else { panic!() };
+                st.apply(u);
+                seen.push(m.observe(&st).len());
+                // A list without it changes nothing.
+                assert!(m.observe(&GsxState::default()).is_empty());
+            }
+            seen
+        };
+        assert_eq!(of("Boarding", &[1, 4, 5, 6, 6, 1]), [0, 0, 0, 1, 0, 0]);
+        assert_eq!(of("Boarding", &[7, 6, 5, 6]), [0, 1, 0, 1]);
+        assert_eq!(of("Boarding", &[4, 6]), [0, 1]);
+        assert_eq!(of("Boarding", &[6, 1]), [0, 0], "not seen to begin");
+        assert_eq!(of("Boarding", &[5, 1, 6, 0, 6]), [0; 5], "not performing before");
+        assert_eq!(of("Boarding", &[5, 0, 6]), [0, 0, 1], "unreadable in between");
+        assert_eq!(of("Departure", &[1, 4, 5, 5, 7, 6, 7]), [0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(of("Departure", &[4, 7]), [0, 1]);
+        assert_eq!(of("Departure", &[5, 5]), [0, 0], "not seen to begin");
+        assert_eq!(of("Departure", &[4, 6, 5]), [0, 0, 0]);
+        assert_eq!(of("Deboarding", &[5, 6]), [0, 0]);
     }
 }

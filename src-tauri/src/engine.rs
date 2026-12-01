@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::credentials::CredentialStore;
 use crate::frame::{Frame, SimKind};
 use crate::gsx::block::Emitter;
-use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink};
+use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink, Weight};
 use crate::pairing::{self, PairEvent, PollTiming};
 use crate::relay::{FrameSlot, Relay, RelayExit, RelayState, RelayTiming};
 use crate::sim::{self, SimState, Source};
@@ -152,6 +152,8 @@ pub struct Engine {
     sim_link: watch::Sender<SimLink>,
     /// `own.onGround` of the last frame; None without a flight.
     on_ground: watch::Sender<Option<bool>>,
+    /// What the aircraft weighs in the last frame; nothing without a flight.
+    weight: watch::Sender<Weight>,
     /// `(features.gsx, features.gsxRead)` of every ticket; None until the
     /// first ticket, so GSX is neither read nor posted before one.
     gsx_features: watch::Sender<Option<(bool, bool)>>,
@@ -199,6 +201,7 @@ impl Engine {
             sim_extras: watch::channel(sim::SimExtras::default()).0,
             sim_link: watch::channel(SimLink::default()).0,
             on_ground: watch::channel(None).0,
+            weight: watch::channel(Weight::default()).0,
             gsx_features: watch::channel(None).0,
             read_gsx: watch::channel(true).0,
             gsx: watch::channel(None).0,
@@ -305,6 +308,7 @@ impl Engine {
         let sim_extras = self.sim_extras.clone();
         let sim_link = self.sim_link.clone();
         let (on_ground, no_ground) = (self.on_ground.clone(), self.on_ground.clone());
+        let (weight, no_weight) = (self.weight.clone(), self.weight.clone());
         let gsx = self.gsx.subscribe();
         let relay = self.relay_state.subscribe();
         let mut gsx_emitter = Emitter::default();
@@ -319,6 +323,8 @@ impl Engine {
                         let tl = tl.borrow().clone();
                         let ground = Some(f.own.on_ground);
                         on_ground.send_if_modified(|cur| std::mem::replace(cur, ground) != ground);
+                        let (gross, fuel) = (f.own.gw_kg, f.own.fuel_kg);
+                        weight.send_replace(Weight { gross, fuel });
                         // Only frames that reach the relay spend the GSX emitter: one built while
                         // the relay is down may be replaced in the slot before it is sent.
                         let sending = !offline && *relay.borrow() == RelayState::Connected;
@@ -349,6 +355,7 @@ impl Engine {
                         if !connected {
                             frames.send_replace(None);
                             no_ground.send_replace(None);
+                            no_weight.send_if_modified(|cur| std::mem::take(cur) != Weight::default());
                         }
                         sim_link.send_if_modified(|cur| {
                             let next = cur.after(&s, tokio::time::Instant::now());
@@ -438,6 +445,7 @@ impl Engine {
             tray: self.read_gsx.subscribe(),
             sim: self.sim_link.subscribe(),
             on_ground: self.on_ground.subscribe(),
+            weight: self.weight.subscribe(),
             extras: self.sim_extras.subscribe(),
             probe,
             posted_file,
@@ -710,7 +718,7 @@ mod tests {
             trk: 249.0,
             vs_fpm: 0.0,
             on_ground: true,
-            fuel_kg: None,
+            fuel_kg: Some(4_000.0),
             gw_kg: None,
             callsign: None,
             tl: None,
@@ -745,6 +753,7 @@ mod tests {
         );
         let mut frames = engine.frames.subscribe();
         let mut on_ground = engine.on_ground.subscribe();
+        let mut weight = engine.weight.subscribe();
         engine.start();
         let mut rx = engine.status();
         rt.block_on(async {
@@ -764,6 +773,8 @@ mod tests {
         assert!(engine.frames.borrow().is_none(), "no stale frame left for a reconnect");
         assert!(on_ground.has_changed().unwrap(), "a frame said so");
         assert_eq!(*on_ground.borrow_and_update(), None, "and it is gone with the sim");
+        assert!(weight.has_changed().unwrap(), "likewise");
+        assert_eq!(*weight.borrow_and_update(), Weight::default());
         engine.shutdown();
     }
 

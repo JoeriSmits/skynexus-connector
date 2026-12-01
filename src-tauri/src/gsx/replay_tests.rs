@@ -464,6 +464,7 @@ fn own() -> Frame {
         vs_fpm: 0.0,
         on_ground: true,
         fuel_kg: None,
+        gw_kg: None,
         callsign: None,
         tl: None,
     };

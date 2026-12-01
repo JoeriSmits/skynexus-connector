@@ -375,6 +375,7 @@ mod tests {
             vs_fpm: 0.0,
             on_ground: false,
             fuel_kg: None,
+            gw_kg: None,
             callsign: None,
             tl: None,
         }
@@ -446,6 +447,29 @@ mod tests {
             p.due(s(5000)).unwrap().own.fuel_kg,
             Some(7992.0),
             "the heartbeat carries the latest fuel"
+        );
+    }
+
+    #[test]
+    fn boarding_alone_keeps_a_parked_aircraft_on_the_heartbeat() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Pacer::new(Duration::from_secs(1));
+        let parked = |kg: Option<f64>| {
+            let mut f = frame(50.0, None);
+            f.own.gw_kg = kg;
+            f
+        };
+        p.ingest(parked(None), t0);
+        assert_eq!(p.due(t0).unwrap().own.gw_kg, None);
+        for ms in [1000, 2000, 3000, 4000] {
+            p.ingest(parked(Some(60_000.4 + ms as f64)), s(ms));
+            assert!(p.due(s(ms)).is_none(), "weight alone does not send at {ms}");
+        }
+        assert_eq!(
+            p.due(s(5000)).unwrap().own.gw_kg,
+            Some(64_000.0),
+            "the heartbeat has the latest"
         );
     }
 

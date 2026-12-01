@@ -97,6 +97,7 @@ impl OwnRaw {
             vs_fpm: self.vs_fpm.unwrap_or(0.0),
             on_ground,
             fuel_kg: self.fuel_kg,
+            gw_kg: None,
             callsign: None,
             tl: None,
         })

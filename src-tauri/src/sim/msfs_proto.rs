@@ -122,6 +122,8 @@ pub const DEF_TITLE: u32 = 3;
 pub const REQ_TITLE: u32 = 5;
 pub const DEF_GSX: u32 = 4;
 pub const REQ_GSX: u32 = 6;
+pub const DEF_WEIGHT: u32 = 5;
+pub const REQ_WEIGHT: u32 = 7;
 
 /// Traffic radius in metres (the API maximum is 200 000).
 pub const TRAFFIC_RADIUS_M: u32 = 80_000;
@@ -242,6 +244,20 @@ pub fn decode_gsx(d: &[u8]) -> SimExtras {
     }
 }
 
+/// The weight of the whole aircraft, in a definition of its own: the blocks
+/// above stay as they are, and a sim that refuses it costs nothing else.
+pub const WEIGHT_DATUMS: [Datum; 1] = [f64d("TOTAL WEIGHT", "pounds", 0.0)];
+pub const WEIGHT_DATA_LEN: usize = 8;
+
+/// Seconds between the answers of the slow requests (GSX's L:vars, the
+/// weight), as SimConnect's interval: this many are left out in between.
+pub const SLOW_INTERVAL: u32 = 4;
+
+/// A weight block in kilograms.
+pub fn decode_weight(d: &[u8]) -> Option<f64> {
+    f64_at(d, 0).map(|lb| lb * LB_TO_KG).filter(|kg| kg.is_finite())
+}
+
 fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
@@ -335,6 +351,8 @@ pub fn decode_own(d: &[u8]) -> Option<Own> {
         vs_fpm: v(6)?,
         on_ground: v(7)? >= 0.5,
         fuel_kg: Some(v(9)? * LB_TO_KG),
+        // Comes on its own ([`decode_weight`]).
+        gw_kg: None,
         callsign: str_at(d, 10 * 8, 32),
         tl: None,
     })
@@ -489,6 +507,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_weight_has_a_block_of_its_own_and_leaves_the_others_alone() {
+        let lb = 141_800.0_f64;
+        let m = object_message(
+            RECV_ID_SIMOBJECT_DATA,
+            REQ_WEIGHT,
+            OBJECT_ID_USER,
+            DEF_WEIGHT,
+            1,
+            1,
+            &lb.to_le_bytes(),
+        );
+        let od = parse_object_data(&m).unwrap();
+        assert_eq!((od.request_id, od.define_id), (REQ_WEIGHT, DEF_WEIGHT));
+        assert!(
+            (decode_weight(od.data).unwrap() - 64_319.4).abs() < 0.1,
+            "pounds become kilograms"
+        );
+        assert_eq!(decode_weight(&od.data[..7]), None, "short block");
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(decode_weight(&bad.to_le_bytes()), None);
+        }
+        // Another block is never taken for it, nor it for another.
+        assert!(decode_own(od.data).is_none());
+        assert_eq!(decode_gsx(od.data), SimExtras::default());
+        let mut defs = [DEF_OWN, DEF_TRAFFIC, DEF_TITLE, DEF_GSX, DEF_WEIGHT];
+        let mut reqs = [
+            REQ_OWN,
+            REQ_TRAFFIC_AIRCRAFT,
+            REQ_TRAFFIC_HELICOPTER,
+            REQ_SIM_STATE,
+            REQ_TITLE,
+            REQ_GSX,
+            REQ_WEIGHT,
+        ];
+        defs.sort();
+        reqs.sort();
+        assert!(defs.windows(2).all(|w| w[0] < w[1]) && reqs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!((OWN_DATA_LEN, TRAFFIC_DATA_LEN, GSX_DATA_LEN), (112, 88, 32));
+        assert_eq!(decode_own(&own_block(50.0, 8.0, 0.0, "")).unwrap().gw_kg, None);
+    }
+
+    #[test]
     fn simconnect_is_only_resolved_beside_an_absolute_exe() {
         // temp_dir() is absolute on every platform (C:\... on Windows, /... elsewhere).
         let dir = std::env::temp_dir().join("SkyNexus Connector");
@@ -528,6 +588,7 @@ pub(crate) mod tests {
         assert_eq!(len(&OWN_DATUMS), OWN_DATA_LEN);
         assert_eq!(len(&TRAFFIC_DATUMS), TRAFFIC_DATA_LEN);
         assert_eq!(len(&TITLE_DATUMS), TITLE_DATA_LEN);
+        assert_eq!(len(&WEIGHT_DATUMS), WEIGHT_DATA_LEN);
         assert_eq!(len(&GSX_DATUMS), GSX_DATA_LEN + 8);
         assert_eq!(GSX_DATUMS[4].name, "L:FSDT_GSX_DEICING_TYPE");
     }

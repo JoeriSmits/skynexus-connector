@@ -16,6 +16,10 @@ const MENU_TEXT: usize = 160;
 /// The most texts of one service that waits for the pilot, and of each.
 const WAITS: usize = 4;
 const WAIT_TEXT: usize = 48;
+/// The most of what GSX says of a SimBrief plan it does not take.
+const PLAN_TEXT: usize = 120;
+/// No news: every turnaround starts with it.
+const NO_PLAN: &str = "No SimBrief plan loaded";
 
 /// `None`: the message did not carry it. `Some(None)`: GSX removed it
 /// (`null`). `Some(Some(_))`: its new value, the whole payload.
@@ -107,6 +111,8 @@ pub struct Handler {
 pub struct Simbrief {
     pub status: Option<String>,
     pub gen: Option<u64>,
+    /// Why GSX does not take the plan, while that is its status.
+    pub error: Option<String>,
 }
 
 /// What a snapshot or a patch changes.
@@ -359,9 +365,13 @@ fn simbrief(v: &Value) -> Change<Simbrief> {
         return Some(None);
     }
     v.as_object()?;
+    let status = text(v.get("status"));
+    let error = v.get("error").and_then(Value::as_str);
+    let error = error.filter(|e| status.as_deref() == Some("error") && e.trim() != NO_PLAN);
     Some(Some(Simbrief {
-        status: text(v.get("status")),
+        error: error.and_then(|e| clean(e, PLAN_TEXT)),
         gen: v.get("gen").and_then(Value::as_u64),
+        status,
     }))
 }
 
@@ -545,6 +555,35 @@ mod tests {
             got[1..3].iter().all(|t| t.encode_utf16().count() == WAIT_TEXT),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn a_plan_gsx_does_not_take_says_why() {
+        let of = |v: Value| {
+            let u = update(json!({"type":"patch","path":"/simbrief","value":v}));
+            u.simbrief.unwrap().unwrap().error
+        };
+        let err = |e: Value| of(json!({"status":"error","error":e,"gen":1}));
+        let other = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B / YY3C";
+        assert_eq!(err(json!(format!(" {other} "))).as_deref(), Some(other));
+        for none in [
+            json!("No SimBrief plan loaded"),
+            json!(" No SimBrief plan loaded "),
+            json!(""),
+            json!("two\nlines"),
+            json!(null),
+            json!(7),
+            json!({"text":other}),
+        ] {
+            assert_eq!(err(none.clone()), None, "{none}");
+        }
+        for status in [json!("ok"), json!("loading"), json!("ERROR"), json!(null), json!(1)] {
+            assert_eq!(of(json!({"status":status,"error":other})), None, "{status}");
+        }
+        assert_eq!(of(json!({"error":other})), None, "no status");
+        assert_eq!(err(json!("\u{e9}".repeat(120))).unwrap().chars().count(), 120);
+        assert_eq!(err(json!("\u{e9}".repeat(5_000))).unwrap().chars().count(), 120);
+        assert_eq!(err(json!("\u{1F6EB}".repeat(90))).unwrap().encode_utf16().count(), 120);
     }
 
     #[test]

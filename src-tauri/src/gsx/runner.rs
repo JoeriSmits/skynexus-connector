@@ -74,7 +74,7 @@ use super::commands::{
 use super::detect::{classify, GsxCode, Hello};
 use super::hands::{Hands, STANDS};
 use super::latch::Latch;
-use super::msg::{Msg, Simbrief};
+use super::msg::Msg;
 use super::state::GsxState;
 use super::timeline::Timeline;
 use super::waits::Waits;
@@ -337,6 +337,15 @@ enum Ask {
     End,
 }
 
+/// What GSX's words about the plan are about.
+fn what_differs(error: &str) -> &'static str {
+    match error {
+        e if e.starts_with("SimBrief aircraft") => "aircraft",
+        e if e.contains("flight plan from") => "airports",
+        _ => "other",
+    }
+}
+
 /// What the runner gives every read loop.
 struct Reading {
     on_ground: watch::Receiver<Option<bool>>,
@@ -359,7 +368,9 @@ struct Session {
     /// The gate the log last said GSX has.
     gate: Option<String>,
     /// What the log last said of GSX's SimBrief plan.
-    simbrief: Option<Simbrief>,
+    simbrief: Option<(Option<String>, Option<u64>)>,
+    /// The last of its errors in the log.
+    plan_err: Option<String>,
     /// Airports whose gate list is too big, already in the log.
     too_big: HashSet<String>,
     polls_left: u8,
@@ -386,6 +397,7 @@ impl Session {
             timeline: Timeline::default(),
             gate: None,
             simbrief: None,
+            plan_err: None,
             too_big: HashSet::new(),
             polls_left: 0,
             next_poll: None,
@@ -480,21 +492,27 @@ impl Session {
         }
     }
 
-    /// GSX's SimBrief plan in the log, when it changed.
+    /// GSX's SimBrief plan in the log, when it changed. Of why GSX does not
+    /// take it only what differs: the text names a flight.
     fn log_simbrief(&mut self) {
-        let now = self.state.simbrief();
-        if self.simbrief.as_ref() == now {
+        let error = self.state.simbrief().and_then(|s| s.error.clone());
+        if error.is_some() && error != self.plan_err {
+            log::info!("gsx: another plan ({})", what_differs(error.as_deref().unwrap_or("")));
+            self.plan_err = error;
+        }
+        let now = self.state.simbrief().map(|s| (s.status.clone(), s.gen));
+        if self.simbrief == now {
             return;
         }
-        match now {
-            Some(s) => {
-                let gen = s.gen.map_or("-".into(), |g| g.to_string());
-                let status = brief(&json!(s.status), LOG_VALUE);
+        match &now {
+            Some((status, gen)) => {
+                let gen = gen.map_or("-".into(), |g| g.to_string());
+                let status = brief(&json!(status), LOG_VALUE);
                 log::info!("gsx: simbrief gen {gen}, status {status}");
             }
             None => log::info!("gsx: simbrief gone"),
         }
-        self.simbrief = now.cloned();
+        self.simbrief = now;
     }
 
     /// There is a block to send.

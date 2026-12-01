@@ -132,6 +132,9 @@ pub struct GsxBlock {
     /// The oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait: Vec<GsxWait>,
+    /// Why GSX does not take the SimBrief plan, in its own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_err: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +177,7 @@ fn size(b: &GsxBlock) -> usize {
 /// Boarding's passengers come from its detail, else from the sim's L:vars
 /// while it runs; the cargo percent only exists as an L:var. GSX's progress
 /// text switches unit and is never used. A block over 1500 bytes is trimmed:
-/// waits from the last, cargo percent, gate type, services from the end (Boarding stays), then
+/// the plan's error, waits from the last, cargo percent, gate type, services from the end (Boarding stays), then
 /// `last` and the gate.
 pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept: &Kept) -> GsxBlock {
     let mut svc: Vec<GsxSvc> = Vec::new();
@@ -225,6 +228,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept
         done: kept.done.iter().map(|(id, at)| (id.to_string(), *at)).collect(),
         last,
         wait: kept.waits.clone(),
+        plan_err: state.simbrief().and_then(|s| s.error.clone()),
     };
     trim(&mut b);
     b
@@ -232,6 +236,9 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept
 
 fn trim(b: &mut GsxBlock) {
     let over = |b: &GsxBlock| size(b) > BLOCK_MAX_BYTES;
+    if over(b) {
+        b.plan_err = None;
+    }
     while over(b) && b.wait.pop().is_some() {}
     if over(b) {
         b.cargo_pct = None;
@@ -429,6 +436,7 @@ mod tests {
             done: BTreeMap::new(),
             last: None,
             wait: vec![],
+            plan_err: None,
         }
     }
 
@@ -451,6 +459,9 @@ mod tests {
             done: Done::from([("Catering", 1_796_000_444_305)]),
             waits: vec![wait("Boarding", "open AFT Cargo", 1_796_000_444_306)],
         };
+        let other = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B";
+        let sb = json!({"status":"error","error":other,"gen":1});
+        put(&mut st, &json!({"type":"patch","path":"/simbrief","value":sb}));
         let v: Value = serde_json::to_value(block(&st, &ex, Some(last), &kept)).unwrap();
         assert_eq!(v["svc"].as_array().unwrap().len(), 12);
         assert_eq!(v["svc"][3], json!({"id":"Boarding","s":5,"c":false}));
@@ -462,6 +473,7 @@ mod tests {
             "done":{"Catering":1_796_000_444_305u64},
             "last":{"id":"c1","ok":false,"code":null},
             "wait":[{"id":"Boarding","t":"open AFT Cargo","at":1_796_000_444_306u64}],
+            "planErr":"SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B",
         });
         assert_eq!(rest, want, "no ver, no progress text");
     }
@@ -601,6 +613,52 @@ mod tests {
         let mut b = over_by(0);
         trim(&mut b);
         assert_eq!(b, over_by(0), "fits: untouched");
+        // What the EFB misses least goes first: the plan's error, then the
+        // waits from the last, before anything else.
+        let with = |b: GsxBlock| GsxBlock {
+            plan_err: Some("another plan".into()),
+            wait: vec![wait("Boarding", "a", 1), wait("Boarding", "b", 2)],
+            ..b
+        };
+        let of = |b: GsxBlock| size(&b) - size(&blk("A1"));
+        let err = of(GsxBlock {
+            plan_err: Some("another plan".into()),
+            ..blk("A1")
+        });
+        let both = of(GsxBlock {
+            wait: with(blk("A1")).wait,
+            ..blk("A1")
+        });
+        let last = both
+            - of(GsxBlock {
+                wait: vec![wait("Boarding", "a", 1)],
+                ..blk("A1")
+            });
+        let trimmed = |n: usize| {
+            let base = size(&with(full(12, 0)));
+            let mut b = with(full(12, BLOCK_MAX_BYTES - base + n));
+            trim(&mut b);
+            let rest = GsxBlock {
+                plan_err: None,
+                wait: vec![],
+                ..b.clone()
+            };
+            assert!(size(&b) <= BLOCK_MAX_BYTES);
+            (b.plan_err.is_some(), b.wait.len(), rest.cargo_pct.is_some())
+        };
+        assert_eq!(trimmed(0), (true, 2, true));
+        assert_eq!(trimmed(1), (false, 2, true));
+        assert_eq!(trimmed(err), (false, 2, true));
+        assert_eq!(trimmed(err + 1), (false, 1, true));
+        assert_eq!(trimmed(err + last), (false, 1, true));
+        assert_eq!(trimmed(err + last + 1), (false, 0, true));
+        assert_eq!(trimmed(err + both), (false, 0, true));
+        assert_eq!(
+            trimmed(err + both + 1),
+            (false, 0, false),
+            "then what went first before"
+        );
+
         let mut b = over_by(1);
         trim(&mut b);
         assert!(

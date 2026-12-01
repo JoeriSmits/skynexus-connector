@@ -882,6 +882,97 @@ async fn a_gsx_that_comes_back_shows_nothing_of_before() {
     }
 }
 
+/// `/services` with Boarding performing, waiting for `texts`.
+fn boards(texts: &[&str]) -> Value {
+    json!({"v":1,"type":"patch","path":"/services","value":[
+        {"id":"Boarding","stateRaw":5,"detail":{"waitConditions":texts,"waitingFor":["a truck to leave"]}}]})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_a_restart() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.send(&boards(&["open AFT Cargo"])).await;
+    let want = |at: u64| json!([{"id":"Boarding","t":"open AFT Cargo","at":EPOCH_MS + at}]);
+    let first = r.now();
+    assert_eq!(r.block()["wait"], want(first));
+    r.pass(30).await;
+    r.send(&boards(&[])).await;
+    assert_eq!(r.block().get("wait"), None);
+    r.pass(4).await;
+    r.send(&boards(&["open AFT Cargo"])).await;
+    assert_eq!(r.block()["wait"], want(first));
+
+    // The socket drops and is back after 2 s.
+    r.pass(30).await;
+    r.close().await;
+    r.accept_within(4).await;
+    let mut snap = f.snapshot_at(60_000);
+    snap["services"] = boards(&["open AFT Cargo"])["value"].clone();
+    r.brain.lock().unwrap().snapshot = Some(snap);
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["wait"], want(first));
+    let lines = |log: Vec<String>| log.iter().filter(|l| l.contains("waits")).count();
+    assert_eq!(lines(fixtures::logged()), 1, "one line, without what it says");
+    assert!(fixtures::logged().contains(&"gsx: Boarding waits for the pilot".to_string()));
+    assert!(!fixtures::logged().join(" ").contains("AFT"));
+
+    // GSX restarts: what it waits for after that is new.
+    r.brain.lock().unwrap().snapshot = None;
+    r.send(&engine(false)).await;
+    r.pass(30).await;
+    r.send(&engine(true)).await;
+    r.send(&boards(&["open AFT Cargo"])).await;
+    assert_eq!(r.block()["wait"], want(r.now()));
+    assert_eq!(lines(fixtures::logged()), 2);
+    // Another account starts with nothing, however short the gap.
+    r.pass(10).await;
+    let mut snap = f.snapshot_at(60_000);
+    snap["services"] = boards(&["open AFT Cargo"])["value"].clone();
+    r.brain.lock().unwrap().snapshot = Some(snap);
+    r.credential.send_replace(Some("snc_2".into()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.accept().await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["wait"], want(r.now()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_plan_rides_on_the_block_and_the_log_has_only_what_differs() {
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    let sb = |e: &str| json!({"v":1,"type":"patch","path":"/simbrief","value":{"status":"error","error":e,"gen":0}});
+    let aircraft = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B / YY3C";
+    let airports = "The loaded flight plan from XAAA doesn't match the one on SimBrief, from XBBB to XCCC";
+    r.send(&sb(aircraft)).await;
+    assert_eq!(r.block()["planErr"], aircraft);
+    r.send(&sb("No SimBrief plan loaded")).await;
+    assert_eq!(r.block().get("planErr"), None);
+    r.send(&sb(aircraft)).await;
+    r.send(&sb(airports)).await;
+    assert_eq!(r.block()["planErr"], airports);
+    r.send(&sb("anything else")).await;
+    assert_eq!(r.block()["planErr"], "anything else");
+    let mut ok = sb("anything else");
+    ok["value"]["status"] = json!("ok");
+    r.send(&ok).await;
+    assert_eq!(r.block().get("planErr"), None);
+    let log = fixtures::logged();
+    let lines: Vec<&String> = log.iter().filter(|l| l.contains("another plan")).collect();
+    let of = |what: &str| format!("gsx: another plan ({what})");
+    assert_eq!(lines, [&of("aircraft"), &of("airports"), &of("other")]);
+    let all = log.join(" ");
+    assert!(
+        !all.contains("XX1A") && !all.contains("XAAA") && !all.contains("anything"),
+        "{all}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_dropped_socket_is_redialled_and_keeps_what_got_done() {
     let f = fixtures::board();

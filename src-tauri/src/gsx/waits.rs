@@ -47,7 +47,7 @@ impl Waits {
     /// the time now. The services that wait for something new, for the log.
     pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64) -> Vec<&'static str> {
         let waits = |id: &'static str| {
-            let of = st.service(id).filter(|s| active(s.state));
+            let of = st.service(id).filter(|s| active(s.state) || s.state == 6);
             of.into_iter().flat_map(move |s| s.waits.iter().map(move |t| (id, t)))
         };
         let said: Vec<(&'static str, &String)> = SERVICE_IDS.into_iter().flat_map(waits).collect();
@@ -258,11 +258,22 @@ mod tests {
         for state in 0..=7 {
             let mut t = T::new();
             t.at(0, json!([svc("Refueling", state, &["open the panel"])]));
-            assert_eq!(!t.said().is_empty(), matches!(state, 4 | 5 | 7), "{state}");
+            // 6 too: Boarding can stand in completed over a door.
+            assert_eq!(!t.said().is_empty(), matches!(state, 4..=7), "{state}");
         }
         let mut t = T::new();
         t.at(0, json!([svc("Pushback", 5, &["x"])]));
         assert!(t.said().is_empty());
+        let mut t = T::new();
+        t.boards(0, &["open 1L"]);
+        t.at(60_000, json!([svc("Boarding", 6, &["open 1L"])]));
+        assert_eq!(
+            t.said(),
+            one("open 1L", 0),
+            "from performing to completed it is one wait"
+        );
+        t.at(61_000, json!([svc("Boarding", 6, &[])]));
+        assert!(t.said().is_empty(), "completed without one");
     }
 
     #[test]

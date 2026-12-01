@@ -15,7 +15,7 @@ pub struct GsxState {
     simbrief: Option<Simbrief>,
     /// None until GSX said something of it.
     billing: Option<Vec<Builder>>,
-    operators: Option<Operators>,
+    operators: Option<Box<Operators>>,
 }
 
 impl GsxState {
@@ -96,7 +96,7 @@ impl GsxState {
     }
 
     pub fn operators(&self) -> Option<&Operators> {
-        self.operators.as_ref()
+        self.operators.as_deref()
     }
 
     pub fn simbrief(&self) -> Option<&Simbrief> {

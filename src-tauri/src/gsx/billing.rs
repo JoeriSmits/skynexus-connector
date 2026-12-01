@@ -117,13 +117,13 @@ fn sign(code: &str) -> &str {
 }
 
 /// The payload of `/operators`.
-pub fn operators(v: &Value) -> Change<Operators> {
+pub fn operators(v: &Value) -> Change<Box<Operators>> {
     if v.is_null() {
         return Some(None);
     }
     let all = v.as_object()?.iter();
     let named = all.filter_map(|(k, v)| Some((words(k), clean(v.as_str()?, MAX_OPERATOR)?)));
-    Some(Some(named.take(MAX_OPERATORS).collect()))
+    Some(Some(Box::new(named.take(MAX_OPERATORS).collect())))
 }
 
 fn single_spaced(s: &str) -> String {
@@ -544,7 +544,7 @@ mod tests {
             ("X", "a".repeat(MAX_OPERATOR)),
         ];
         let want: Operators = want.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        assert_eq!(got, want);
+        assert_eq!(*got, want);
     }
 
     /// GSX at an airport, with a clock in seconds.

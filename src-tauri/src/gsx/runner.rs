@@ -526,7 +526,7 @@ impl Session {
 
     /// What GSX shows from now on, or nothing. Every text it shows is in the
     /// log, also one that asks for nothing.
-    fn on_message(&self, m: Option<Shown>) {
+    fn on_message(&self, m: Option<Box<Shown>>) {
         let (now, epoch_ms) = (Instant::now(), (self.cfg.clock)());
         let new = lock(&self.cfg.messages).observe(m, now, epoch_ms);
         if let Some(text) = new {

@@ -30,13 +30,14 @@ pub struct Shown {
 }
 
 /// The payload of `/message`: `Some(None)` when GSX shows nothing.
-pub fn parse(v: &Value) -> Change<Shown> {
-    if v.is_null() || v.get("visible")?.as_bool()? == false {
+pub fn parse(v: &Value) -> Change<Box<Shown>> {
+    if v.is_null() || !v.get("visible")?.as_bool()? {
         return Some(None);
     }
     let all = v.get("text")?.as_str()?.replace(char::is_control, " ");
     let all = all.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(clean(&all, TEXT).map(|text| Shown { text, asks: asks(&all) }))
+    let shown = |text| Box::new(Shown { text, asks: asks(&all) });
+    Some(clean(&all, TEXT).map(shown))
 }
 
 fn asks(text: &str) -> bool {
@@ -70,7 +71,7 @@ fn same(a: &str, b: &str) -> bool {
 impl Messages {
     /// What GSX shows from now on. Its text when that is a new showing, for
     /// the log: not again when only a number in it counts down.
-    pub fn observe(&mut self, now_shown: Option<Shown>, now: Instant, epoch_ms: u64) -> Option<String> {
+    pub fn observe(&mut self, now_shown: Option<Box<Shown>>, now: Instant, epoch_ms: u64) -> Option<String> {
         let before = std::mem::replace(&mut self.shown, now_shown.as_ref().map(|s| s.text.clone()));
         let asks = now_shown.as_ref().filter(|s| s.asks);
         match (&mut self.last, asks) {
@@ -143,7 +144,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn shown(text: &str) -> Option<Shown> {
+    fn shown(text: &str) -> Option<Box<Shown>> {
         parse(&json!({"text":text,"visible":true})).unwrap()
     }
 

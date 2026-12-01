@@ -131,9 +131,9 @@ pub struct Update {
     pub menu: Change<Vec<String>>,
     /// The bills GSX is making, and the operators.
     pub billing: Change<Vec<Builder>>,
-    pub operators: Change<Operators>,
+    pub operators: Change<Box<Operators>>,
     /// The message GSX shows; none when it shows nothing.
-    pub message: Change<Shown>,
+    pub message: Change<Box<Shown>>,
     /// A receipt GSX has; it is never removed.
     pub receipt: Option<Receipt>,
 }

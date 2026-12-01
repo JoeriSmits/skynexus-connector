@@ -124,6 +124,8 @@ pub const DEF_GSX: u32 = 4;
 pub const REQ_GSX: u32 = 6;
 pub const DEF_WEIGHT: u32 = 5;
 pub const REQ_WEIGHT: u32 = 7;
+pub const DEF_DEICING: u32 = 6;
+pub const REQ_DEICING: u32 = 8;
 
 /// Traffic radius in metres (the API maximum is 200 000).
 pub const TRAFFIC_RADIUS_M: u32 = 80_000;
@@ -208,18 +210,15 @@ pub fn decode_title(d: &[u8]) -> Option<String> {
 
 /// GSX Pro's L:vars, in a definition of their own so that a failure here
 /// never touches own-ship reading: couatl started, passengers boarding in
-/// total, passengers, cargo boarding percent, de-icing fluid. L:vars are added
-/// by name with the `L:` prefix (SU12+).
-pub const GSX_DATUMS: [Datum; 5] = [
+/// total, passengers, cargo boarding percent. L:vars are added by name with
+/// the `L:` prefix (SU12+).
+pub const GSX_DATUMS: [Datum; 4] = [
     f64d("L:FSDT_GSX_COUATL_STARTED", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS_BOARDING_TOTAL", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS", "number", 0.0),
     f64d("L:FSDT_GSX_BOARDING_CARGO_PERCENT", "number", 0.0),
-    // Last, so that a sim that refuses it leaves the others where they are.
-    f64d("L:FSDT_GSX_DEICING_TYPE", "number", 0.0),
 ];
-/// Without the de-icing fluid, which may be missing.
-pub const GSX_DATA_LEN: usize = (GSX_DATUMS.len() - 1) * 8;
+pub const GSX_DATA_LEN: usize = GSX_DATUMS.len() * 8;
 
 /// A GSX L:var block. Counts are rounded and clamped, the percentage to
 /// 100; NaN or negative reads as 0. All None when the block is too short.
@@ -240,8 +239,21 @@ pub fn decode_gsx(d: &[u8]) -> SimExtras {
         pax_board: count(8),
         pax_total: count(16),
         cargo_pct: count(24).map(|p| p.min(100) as u8),
-        deicing_type: count(32).filter(|t| (1..=4).contains(t)).map(|t| t as u8),
+        // Comes on its own ([`decode_deicing`]).
+        deicing_type: None,
     }
+}
+
+/// The de-icing fluid, in a definition of its own: a sim drops a datum it
+/// refuses from the block, and with this one behind the four above a block
+/// without one of those would have their size.
+pub const DEICING_DATUMS: [Datum; 1] = [f64d("L:FSDT_GSX_DEICING_TYPE", "number", 0.0)];
+pub const DEICING_DATA_LEN: usize = 8;
+
+/// The fluid from a de-icing block, 1 to 4; None for anything else.
+pub fn decode_deicing(d: &[u8]) -> Option<u8> {
+    let v = f64_at(d, 0)?.round();
+    (1.0..=4.0).contains(&v).then_some(v as u8)
 }
 
 /// The weight of the whole aircraft, in a definition of its own: the blocks
@@ -484,26 +496,33 @@ pub(crate) mod tests {
             want(false, 0, 0, 0)
         );
         assert_eq!(decode_gsx(&d[..24]), SimExtras::default(), "too short");
-        assert_eq!(decode_gsx(&d[..31]), SimExtras::default());
-        // The fluid: 1 to 4, unset reads 0, and a short block has none.
+        // One of the four refused: the block is short, and none of it is read.
+        assert_eq!(
+            decode_gsx(&bytes([1.0, 2.0, 3.0, 4.0])[..GSX_DATA_LEN - 8]),
+            SimExtras::default()
+        );
+        let names: Vec<&str> = GSX_DATUMS.iter().map(|d| d.name).collect();
+        assert!(!names.contains(&DEICING_DATUMS[0].name), "it would fill the gap");
+    }
+
+    #[test]
+    fn the_fluid_is_1_to_4_and_an_l_var_nobody_set_is_none() {
         for (v, fluid) in [
             (0.0, None),
+            (0.4, None),
             (1.0, Some(1)),
             (2.0, Some(2)),
+            (3.0, Some(3)),
             (4.0, Some(4)),
             (5.0, None),
             (-1.0, None),
             (f64::NAN, None),
+            (f64::INFINITY, None),
         ] {
-            let mut d = d.clone();
-            d.extend_from_slice(&f64::to_le_bytes(v));
-            let with = SimExtras {
-                deicing_type: fluid,
-                ..want(true, 12, 0, 35)
-            };
-            assert_eq!(decode_gsx(&d), with, "{v}");
-            assert_eq!(decode_gsx(&d[..39]), want(true, 12, 0, 35), "half of it");
+            assert_eq!(decode_deicing(&f64::to_le_bytes(v)), fluid, "{v}");
         }
+        assert_eq!(decode_deicing(&f64::to_le_bytes(4.0)[..7]), None, "short block");
+        assert_eq!(decode_deicing(&[]), None, "refused");
     }
 
     #[test]
@@ -531,7 +550,7 @@ pub(crate) mod tests {
         // Another block is never taken for it, nor it for another.
         assert!(decode_own(od.data).is_none());
         assert_eq!(decode_gsx(od.data), SimExtras::default());
-        let mut defs = [DEF_OWN, DEF_TRAFFIC, DEF_TITLE, DEF_GSX, DEF_WEIGHT];
+        let mut defs = [DEF_OWN, DEF_TRAFFIC, DEF_TITLE, DEF_GSX, DEF_WEIGHT, DEF_DEICING];
         let mut reqs = [
             REQ_OWN,
             REQ_TRAFFIC_AIRCRAFT,
@@ -540,6 +559,7 @@ pub(crate) mod tests {
             REQ_TITLE,
             REQ_GSX,
             REQ_WEIGHT,
+            REQ_DEICING,
         ];
         defs.sort();
         reqs.sort();
@@ -589,8 +609,8 @@ pub(crate) mod tests {
         assert_eq!(len(&TRAFFIC_DATUMS), TRAFFIC_DATA_LEN);
         assert_eq!(len(&TITLE_DATUMS), TITLE_DATA_LEN);
         assert_eq!(len(&WEIGHT_DATUMS), WEIGHT_DATA_LEN);
-        assert_eq!(len(&GSX_DATUMS), GSX_DATA_LEN + 8);
-        assert_eq!(GSX_DATUMS[4].name, "L:FSDT_GSX_DEICING_TYPE");
+        assert_eq!(len(&GSX_DATUMS), GSX_DATA_LEN);
+        assert_eq!(len(&DEICING_DATUMS), DEICING_DATA_LEN);
     }
 
     fn title_block(title: &str) -> Vec<u8> {

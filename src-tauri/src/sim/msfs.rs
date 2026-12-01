@@ -23,7 +23,8 @@
 //!   per second with the changed-only flag (one answer per aircraft loaded),
 //!   for the TechLog presence check.
 //! - GSX L:vars: their own definition, every 5 s, for the GSX integration.
-//!   If the definition is refused the extras stay `None`.
+//!   If the definition is refused the extras stay `None`. The de-icing fluid
+//!   has another one, so neither can shift or lose the other.
 //! - The aircraft's weight: its own definition, every 5 s; it rides on the
 //!   frames and never makes one. If it is refused there is none.
 //! - Flight or menu: `RequestSystemState("Sim")` every 2 s. In the menus and
@@ -108,6 +109,10 @@ pub struct MsfsSim {
     gw_kg: Option<f64>,
     /// As `gsx_defined`, of the weight.
     weight_defined: bool,
+    /// The fluid GSX was asked for; None outside a flight and until it was read.
+    deicing_type: Option<u8>,
+    /// As `gsx_defined`, of the de-icing fluid.
+    deicing_defined: bool,
     /// The last "Sim" system state: None until MSFS first answers.
     in_flight: Option<bool>,
     next_traffic_request: Instant,
@@ -262,6 +267,8 @@ impl MsfsSim {
             gsx_defined: false,
             gw_kg: None,
             weight_defined: false,
+            deicing_type: None,
+            deicing_defined: false,
             in_flight: None,
             next_traffic_request: Instant::now(),
             last_answer: Instant::now(),
@@ -274,6 +281,7 @@ impl MsfsSim {
         sim.request_title()?;
         sim.gsx_defined = sim.define_optional(DEF_GSX, &GSX_DATUMS);
         sim.weight_defined = sim.define_optional(DEF_WEIGHT, &WEIGHT_DATUMS);
+        sim.deicing_defined = sim.define_optional(DEF_DEICING, &DEICING_DATUMS);
         sim.request_slow();
         Ok(sim)
     }
@@ -289,7 +297,7 @@ impl MsfsSim {
         }
     }
 
-    /// Requests the GSX L:vars and the weight every 5 s (the definitions are
+    /// Requests the GSX L:vars, the fluid and the weight every 5 s (the definitions are
     /// made once, in `open`). Any failure only leaves the extras or the weight
     /// None; own-ship reading is unaffected.
     fn request_slow(&mut self) {
@@ -298,6 +306,9 @@ impl MsfsSim {
         }
         if self.weight_defined {
             self.request_every_5_s(REQ_WEIGHT, DEF_WEIGHT);
+        }
+        if self.deicing_defined {
+            self.request_every_5_s(REQ_DEICING, DEF_DEICING);
         }
     }
 
@@ -454,7 +465,10 @@ impl Sim for MsfsSim {
         if !self.flying() {
             return SimExtras::default();
         }
-        self.extras.clone()
+        SimExtras {
+            deicing_type: self.deicing_type,
+            ..self.extras.clone()
+        }
     }
 
     fn poll(&mut self) -> Result<Option<Frame>, SimError> {
@@ -495,6 +509,9 @@ impl Sim for MsfsSim {
                         }
                         if od.request_id == REQ_GSX && self.gsx_defined {
                             self.extras = decode_gsx(od.data);
+                        }
+                        if od.request_id == REQ_DEICING && self.deicing_defined {
+                            self.deicing_type = decode_deicing(od.data);
                         }
                         if od.request_id == REQ_WEIGHT && self.weight_defined {
                             let gw_kg = decode_weight(od.data);
@@ -537,6 +554,7 @@ impl Sim for MsfsSim {
                                 self.own = None;
                                 self.title = None;
                                 self.gw_kg = None;
+                                self.deicing_type = None;
                                 self.traffic = TrafficAssembler::default();
                             }
                             self.in_flight = Some(flying);

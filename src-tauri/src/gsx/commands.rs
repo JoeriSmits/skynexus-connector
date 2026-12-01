@@ -13,7 +13,8 @@
 //! asked by one identifier of the gate after the other ([`plan`]), the next
 //! only when it did not find the one before (`not_found`): `uiGateName` as
 //! GSX has it (padded) and trimmed, `uiName` the same two ways, `bglName`,
-//! `number`. An identifier that GSX could take for another parking too is
+//! `number`, and a BGL name derived from `uiGateName` when GSX does not say
+//! one ([`derived_bgl`]). An identifier that GSX could take for another parking too is
 //! left out. GSX's own codes are passed on: `not_found`, `ambiguous`,
 //! `already_parked`, `already_selected`, `services_active`,
 //! `assigned_to_other`, `no_airport`, `bad_args`, `gsx_not_running`.
@@ -43,6 +44,8 @@ pub const UNKNOWN_GATE: &str = "unknown_gate";
 pub const AMBIGUOUS: &str = "ambiguous";
 /// GSX said ok, but to another gate than the one asked for.
 pub const WRONG_GATE: &str = "wrong_gate";
+/// The field of a BGL name that GSX did not say, [`derived_bgl`].
+const BGL_DERIVED: &str = "bglName from uiGateName";
 const RELOAD_SIMBRIEF: &str = "RELOAD_SIMBRIEF";
 /// GSX's code for a gate it does not know by that name.
 pub const NOT_FOUND: &str = "not_found";
@@ -199,10 +202,58 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
         Some(n) if others.iter().any(|q| may_have_number(q, n)) => out.unused.push(("number", NOT_UNIQUE)),
         Some(n) => out.add("number", json!(n)),
     }
+    let forms = match (&p.bgl, p.gate_name.as_deref()) {
+        (None, Some(n)) => derived_bgl(n),
+        _ => vec![],
+    };
+    let mut none = ABSENT;
+    for v in &forms {
+        if others.iter().any(|q| answers_to(q, v, true) || derives(q, v)) {
+            none = NOT_UNIQUE;
+        } else if v.contains(['*', '?']) {
+            none = "a pattern";
+        } else {
+            out.add(BGL_DERIVED, json!(v));
+        }
+    }
+    if !out.tries.iter().any(|t| t.field == BGL_DERIVED) {
+        out.unused.push((BGL_DERIVED, none));
+    }
     if out.tries.is_empty() {
         return Err(AMBIGUOUS);
     }
     Ok(out)
+}
+
+/// The BGL name a gate with terminal letters may have: "Gate H 2" of
+/// "Gate H2". GSX knows its parkings by that name first, but at an airport
+/// with a profile it need not say it (seen at EHAM: of "Gate H2" only
+/// "Gate H 2" was found). With a letter behind the number that letter may
+/// stand apart, too. None for a name of another shape.
+pub fn derived_bgl(gate_name: &str) -> Vec<String> {
+    let mut words: Vec<&str> = gate_name.split_whitespace().collect();
+    let Some(last) = words.pop() else { return vec![] };
+    let letters = |s: &str| s.chars().take_while(char::is_ascii_alphabetic).count();
+    let (terminal, rest) = last.split_at(letters(last));
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let (number, suffix) = rest.split_at(digits);
+    let shape = (1..=2).contains(&terminal.len()) && !number.is_empty() && suffix.len() <= 2;
+    let word = words.iter().any(|w| w.chars().any(char::is_alphabetic));
+    if !shape || !word || letters(suffix) != suffix.len() {
+        return vec![];
+    }
+    let before = words.join(" ");
+    let mut out = vec![format!("{before} {terminal} {number}{suffix}")];
+    if !suffix.is_empty() {
+        out.push(format!("{before} {terminal} {number} {suffix}"));
+    }
+    out
+}
+
+/// Whether the derived BGL name `v` is also one of `p`, or the end of one.
+fn derives(p: &Parking, v: &str) -> bool {
+    let of = p.gate_name.as_deref().map(derived_bgl).unwrap_or_default();
+    of.iter().any(|d| d.to_lowercase().ends_with(&v.to_lowercase()))
 }
 
 /// Whether GSX could take `p` when it is asked for the text `v`: by one of
@@ -633,6 +684,115 @@ mod tests {
         assert_eq!(judge(&took(json!({"uiGateName":"Gate 17"})), "16"), Judged::Other);
     }
 
+    /// What is asked by a derived BGL name for `gate` next to these parkings.
+    fn derived(gate: &str, others: Value) -> Vec<String> {
+        let mut list = vec![json!({ "uiGateName": gate })];
+        list.extend(others.as_array().unwrap().clone());
+        let got = asks(gate.trim(), json!(list)).unwrap_or_default();
+        let of = got.into_iter().filter(|(f, _)| *f == BGL_DERIVED);
+        of.map(|(_, v)| v.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn the_bgl_name_is_derived_from_the_gate_name() {
+        for (name, want) in [
+            (" Gate H2 ", vec!["Gate H 2"]),
+            ("Gate H2A", vec!["Gate H 2A", "Gate H 2 A"]),
+            ("Gate AB12", vec!["Gate AB 12"]),
+            ("Gate h2", vec!["Gate h 2"]),
+            ("Gate Small  D04", vec!["Gate Small D 04"]),
+            ("Stand C7LR", vec!["Stand C 7LR", "Stand C 7 LR"]),
+            // No such shape.
+            ("Gate 16", vec![]),
+            ("Gate 16A", vec![]),
+            ("Gate H 2", vec![]),
+            ("H2", vec![]),
+            ("Gate ABC2", vec![]),
+            ("Gate H2ABC", vec![]),
+            ("Gate H2-3", vec![]),
+            ("Gate H2 left", vec![]),
+            ("Gate H", vec![]),
+            ("GateH2", vec![]),
+            ("7 H2", vec![]),
+            ("Gate \u{c9}2", vec![]),
+        ] {
+            assert_eq!(derived(name, json!([])), want, "{name}");
+        }
+        // Last, and only when GSX does not say its BGL name.
+        let list = json!([{"uiGateName":" Gate H2 ","uiName":"H-Pier | Gate H2 ","number":2}]);
+        let got = asks("Gate H2", list).unwrap();
+        assert_eq!(got.last(), Some(&("bglName from uiGateName", json!("Gate H 2"))));
+        assert_eq!(got.len(), 6);
+        let list = json!([{"uiGateName":"Gate H2","bglName":"Gate X"}]);
+        assert!(asks("Gate H2", list).unwrap().iter().all(|(f, _)| *f != BGL_DERIVED));
+        // A pattern is never sent, however it came about.
+        assert_eq!(derived("Ga?e H2", json!([{"uiGateName":"x"}])).len(), 0);
+    }
+
+    #[test]
+    fn a_derived_name_another_parking_could_have_is_not_sent() {
+        let one = |o: Value| derived("Gate H2", json!([o]));
+        for o in [
+            json!({"uiGateName":"Gate H 2"}),
+            json!({"uiName":"gate h 2"}),
+            json!({"bglName":"GATE H 2"}),
+            json!({"bglName":"Gate H","number":2}),
+            json!({"uiGateName":"South Gate H 2"}),
+            // The same derived name, also of one that says another BGL name.
+            json!({"uiGateName":"Gate h2"}),
+            json!({"uiGateName":"gate  H2"}),
+            json!({"uiGateName":"GATE H2","bglName":"x"}),
+            json!({"uiGateName":"South Gate H2"}),
+        ] {
+            assert_eq!(one(o.clone()), [""; 0], "{o}");
+        }
+        for o in [
+            json!({"uiGateName":"Gate H12"}),
+            json!({"uiGateName":"Gate H2A"}),
+            json!({"uiGateName":"Gate G2"}),
+            json!({"uiGateName":"Gate HH2"}),
+            json!({"uiGateName":"Gate 2"}),
+            json!({"uiGateName":"Parking H2"}),
+        ] {
+            assert_eq!(one(o.clone()), ["Gate H 2"], "{o}");
+        }
+        // Only what is not unique goes.
+        let o = json!([{"uiGateName":"Gate H 2 A"}]);
+        assert_eq!(derived("Gate H2A", o), ["Gate H 2A"]);
+        let all = gates(json!([{"uiGateName":"Gate H2"},{"uiGateName":"Gate H 2"}]));
+        let p = plan("Gate H2", Some(&shown(&all)), &all).unwrap();
+        assert_eq!(p.unused.last(), Some(&(BGL_DERIVED, NOT_UNIQUE)));
+        let all = gates(json!([{"uiGateName":"Gate 2"}]));
+        let p = plan("Gate 2", Some(&shown(&all)), &all).unwrap();
+        assert_eq!(p.unused.last(), Some(&(BGL_DERIVED, ABSENT)));
+    }
+
+    #[test]
+    fn every_derived_name_of_the_recording_is_of_one_parking() {
+        let list = fixtures::board().handler_data()["value"]["airport"]["parkings"].take();
+        let all = gates(list);
+        let names = shown(&all);
+        let mut seen = std::collections::HashSet::new();
+        for n in &names {
+            let Ok(p) = plan(n, Some(&names), &all) else { continue };
+            for t in p.tries.iter().filter(|t| t.field == BGL_DERIVED) {
+                assert!(seen.insert(t.value.as_str().unwrap().to_lowercase()), "{t:?}");
+            }
+        }
+        assert!(seen.len() > 150, "{}", seen.len());
+        assert!(seen.contains("gate h 2"));
+    }
+
+    #[test]
+    fn the_gate_gsx_names_after_a_derived_name_is_judged() {
+        let g = |n: u8| {
+            json!({"bglName":format!("Gate H {n}"),"gate":format!(" Gate H{n} "),"number":n,
+                "uiName":format!("H-Pier | Gate H{n} ")})
+        };
+        assert_eq!(judge(&took(g(2)), "Gate H2"), Judged::Same);
+        assert_eq!(judge(&took(g(3)), "Gate H2"), Judged::Other);
+    }
+
     #[test]
     fn a_wildcard_is_never_sent() {
         for name in ["Gate *", "Gate 1?", "*"] {
@@ -649,10 +809,13 @@ mod tests {
             {"uiGateName":"Gate 17","uiName":"x","bglName":"y","number":16},
         ]));
         let p = plan("Gate 16", Some(&shown(&all)), &all).unwrap();
-        assert_eq!(
-            p.unused,
-            [("uiName", "absent"), ("bglName", "absent"), ("number", "not unique")]
-        );
+        let want = [
+            ("uiName", "absent"),
+            ("bglName", "absent"),
+            ("number", "not unique"),
+            ("bglName from uiGateName", "absent"),
+        ];
+        assert_eq!(p.unused, want);
     }
 
     #[test]
@@ -665,7 +828,7 @@ mod tests {
                 continue;
             };
             asked += 1;
-            for t in plan.tries {
+            for t in plan.tries.into_iter().filter(|t| t.field != BGL_DERIVED) {
                 let v = t.value.as_str().unwrap().trim().to_string();
                 let has = |q: &&Parking| {
                     [&q.gate_name, &q.name]

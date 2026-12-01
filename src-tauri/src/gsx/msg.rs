@@ -6,7 +6,9 @@
 
 use serde_json::Value;
 
+use super::bgl::BglList;
 use super::detect::Hello;
+use super::hands::GateNames;
 
 /// The most of a menu page that is kept.
 const MENU_ENTRIES: usize = 64;
@@ -85,6 +87,10 @@ pub struct Handler {
     /// Every parking that can be told from nothing, so that a value only one
     /// of them has is known to be unique.
     pub parkings: Vec<Parking>,
+    /// What the airport's profile says of their BGL names.
+    pub bgl: BglList,
+    /// What menu pages call them.
+    pub names: GateNames,
     pub gate: Option<String>,
     pub gate_type: Option<String>,
     /// The aircraft's ICAO type.
@@ -101,7 +107,7 @@ pub struct Simbrief {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Update {
     pub services: Change<Vec<Service>>,
-    pub handler: Change<Handler>,
+    pub handler: Change<Box<Handler>>,
     pub simbrief: Change<Simbrief>,
     /// The entries of the menu page GSX shows; none when no menu is open.
     pub menu: Change<Vec<String>>,
@@ -291,20 +297,23 @@ pub fn parking(v: &Value) -> Option<Parking> {
     (p != Parking::default()).then_some(p)
 }
 
-fn handler(v: &Value) -> Change<Handler> {
+fn handler(v: &Value) -> Change<Box<Handler>> {
     if v.is_null() {
         return Some(None);
     }
     v.as_object()?;
     let at = |p: &str| v.pointer(p);
     let parkings = at("/airport/parkings").and_then(Value::as_array);
-    Some(Some(Handler {
+    let parkings: Vec<Parking> = parkings.into_iter().flatten().filter_map(parking).collect();
+    Some(Some(Box::new(Handler {
         airport: text(at("/airport/icao")),
-        parkings: parkings.into_iter().flatten().filter_map(parking).collect(),
+        names: GateNames::of(&parkings),
+        parkings,
+        bgl: BglList::parse(at("/airport/customizedParkings")),
         gate: text(at("/gate/uiGateName")),
         gate_type: text(at("/gate/uiType")),
         aircraft: text(at("/aircraft/icaoType")),
-    }))
+    })))
 }
 
 fn simbrief(v: &Value) -> Change<Simbrief> {
@@ -333,6 +342,18 @@ mod tests {
     fn one(svc: Value) -> Service {
         let u = update(json!({"type":"patch","path":"/services","value":[svc]}));
         u.services.unwrap().unwrap().remove(0)
+    }
+
+    #[test]
+    fn the_profiles_names_come_with_the_handler_data() {
+        let list = json!({"22":{"35":[{"group":1,"template":"North | Gate # "}]}});
+        let of = |airport: Value| {
+            let u = update(json!({"type":"patch","path":"/handlerData","value":{"airport":airport}}));
+            u.handler.unwrap().unwrap().bgl
+        };
+        assert_eq!(of(json!({"customizedParkings":list})), BglList::parse(Some(&list)));
+        assert_ne!(BglList::parse(Some(&list)), BglList::default());
+        assert_eq!(of(json!({"icao":"XAAA"})), BglList::default());
     }
 
     #[test]

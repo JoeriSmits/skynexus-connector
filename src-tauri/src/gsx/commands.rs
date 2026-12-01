@@ -12,9 +12,11 @@
 //! picked in GSX is not overridden, and services are never revoked. GSX is
 //! asked by one identifier of the gate after the other ([`plan`]), the next
 //! only when it did not find the one before (`not_found`): `uiGateName` as
-//! GSX has it (padded) and trimmed, `uiName` the same two ways, `bglName`,
-//! `number`, and a BGL name derived from `uiGateName` when GSX does not say
-//! one ([`derived_bgl`]). An identifier that GSX could take for another parking too is
+//! GSX has it (padded) and trimmed, `uiName` the same two ways, `bglName` or,
+//! when GSX does not say one, that of the airport's profile ([`BglList`]),
+//! `number`, and a BGL name derived from `uiGateName` ([`Spaced`]) when the
+//! profile says nothing of the gate and does not have that name already. An
+//! identifier that GSX could take for another parking too is
 //! left out. GSX's own codes are passed on: `not_found`, `ambiguous`,
 //! `already_parked`, `already_selected`, `services_active`,
 //! `assigned_to_other`, `no_airport`, `bad_args`, `gsx_not_running`.
@@ -26,6 +28,7 @@
 
 use serde_json::{json, Value};
 
+use super::bgl::{BglList, Says};
 use super::block::CmdResult;
 use super::client::{CommandError, CommandResult, GsxClient};
 use super::msg::Parking;
@@ -47,8 +50,10 @@ pub const AMBIGUOUS: &str = "ambiguous";
 pub const ALREADY_SELECTED: &str = "already_selected";
 /// GSX said ok, but to another gate than the one asked for.
 pub const WRONG_GATE: &str = "wrong_gate";
-/// The field of a BGL name that GSX did not say, [`derived_bgl`].
+/// The field of a BGL name that nothing said, [`Spaced`].
 const BGL_DERIVED: &str = "bglName from uiGateName";
+/// The field of a BGL name that the airport's profile says ([`BglList`]).
+const BGL_LISTED: &str = "bglName from customizedParkings";
 const RELOAD_SIMBRIEF: &str = "RELOAD_SIMBRIEF";
 /// GSX's code for a gate it does not know by that name.
 pub const NOT_FOUND: &str = "not_found";
@@ -156,10 +161,11 @@ impl Plan {
 /// The ways to ask GSX for `gate`, which must be exactly one of `shown` (the
 /// trimmed gate list the block carries, [`super::block::parkings`]): none of
 /// them is `Err(unknown_gate)`, more than one `Err(ambiguous)`. `all` are
-/// GSX's parkings as it sent them. A value that could also be another of them
-/// is not used, nor one GSX would read as a pattern; nothing left to ask by
-/// is `Err(ambiguous)` too.
-pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Plan, &'static str> {
+/// GSX's parkings as it sent them, and `bgl` what the airport's profile says
+/// of them. A value that could also be another of them is not used, nor one
+/// GSX would read as a pattern; nothing left to ask by is `Err(ambiguous)`
+/// too.
+pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList) -> Result<Plan, &'static str> {
     match shown.map_or(0, |n| n.iter().filter(|n| *n == gate).count()) {
         0 => return Err(UNKNOWN_GATE),
         1 => {}
@@ -187,9 +193,10 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
         let derived = field != "uiGateName";
         if v.contains(['*', '?']) {
             out.unused.push((field, "a pattern"));
-        } else if others
-            .iter()
-            .any(|q| answers_to(q, v, derived) || (derived && digits_mean(q, v)))
+        } else if bgl.names_another(v, p)
+            || others
+                .iter()
+                .any(|q| answers_to(q, v, derived) || (derived && digits_mean(q, v)))
         {
             out.unused.push((field, NOT_UNIQUE));
         } else {
@@ -199,23 +206,37 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
             }
         }
     }
+    let says = bgl.of(p);
+    match &says {
+        Says::Name(v) if p.bgl.is_none() => {
+            if others.iter().any(|q| answers_to(q, v, true) || bgl.of(q) == says) {
+                out.unused.push((BGL_LISTED, NOT_UNIQUE));
+            } else {
+                out.add(BGL_LISTED, json!(v));
+            }
+        }
+        _ => out.unused.push((BGL_LISTED, ABSENT)),
+    }
     match p.number {
         None | Some(0) => out.unused.push(("number", ABSENT)),
         Some(n) if others.iter().any(|q| may_have_number(q, n)) => out.unused.push(("number", NOT_UNIQUE)),
         Some(n) => out.add("number", json!(n)),
     }
-    let forms = match (&p.bgl, p.gate_name.as_deref()) {
-        (None, Some(n)) => derived_bgl(n),
-        _ => vec![],
+    let spaced = match (&p.bgl, &says, p.gate_name.as_deref()) {
+        (None, Says::Unclear | Says::Nothing, Some(n)) => Spaced::parse(n),
+        _ => None,
     };
     let mut none = ABSENT;
-    for v in &forms {
-        if others.iter().any(|q| answers_to(q, v, true) || derives(q, v)) {
-            none = NOT_UNIQUE;
-        } else if v.contains(['*', '?']) {
-            none = "a pattern";
-        } else {
-            out.add(BGL_DERIVED, json!(v));
+    if let Some(g) = spaced {
+        let taken = says != Says::Nothing || bgl.may_have(&g.terminal, &g.number);
+        for v in g.forms() {
+            if taken || others.iter().any(|q| answers_to(q, &v, true) || derives(q, &v)) {
+                none = NOT_UNIQUE;
+            } else if v.contains(['*', '?']) {
+                none = "a pattern";
+            } else {
+                out.add(BGL_DERIVED, json!(v));
+            }
         }
     }
     if !out.tries.iter().any(|t| t.field == BGL_DERIVED) {
@@ -227,35 +248,57 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
     Ok(out)
 }
 
-/// The BGL name a gate with terminal letters may have: "Gate H 2" of
-/// "Gate H2". GSX knows its parkings by that name first, but at an airport
-/// with a profile it need not say it (seen at EHAM: of "Gate H2" only
-/// "Gate H 2" was found). With a letter behind the number that letter may
-/// stand apart, too. None for a name of another shape.
-pub fn derived_bgl(gate_name: &str) -> Vec<String> {
-    let mut words: Vec<&str> = gate_name.split_whitespace().collect();
-    let Some(last) = words.pop() else { return vec![] };
-    let letters = |s: &str| s.chars().take_while(char::is_ascii_alphabetic).count();
-    let (terminal, rest) = last.split_at(letters(last));
-    let digits = rest.chars().take_while(char::is_ascii_digit).count();
-    let (number, suffix) = rest.split_at(digits);
-    let shape = (1..=2).contains(&terminal.len()) && !number.is_empty() && suffix.len() <= 2;
-    let word = words.iter().any(|w| w.chars().any(char::is_alphabetic));
-    if !shape || !word || letters(suffix) != suffix.len() {
-        return vec![];
+/// A gate name with terminal letters: "Gate H2", in its parts.
+struct Spaced {
+    before: String,
+    terminal: String,
+    number: String,
+    suffix: String,
+}
+
+impl Spaced {
+    /// None for a name of another shape.
+    fn parse(gate_name: &str) -> Option<Spaced> {
+        let mut words: Vec<&str> = gate_name.split_whitespace().collect();
+        let last = words.pop()?;
+        let letters = |s: &str| s.chars().take_while(char::is_ascii_alphabetic).count();
+        let (terminal, rest) = last.split_at(letters(last));
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let (number, suffix) = rest.split_at(digits);
+        let shape = (1..=2).contains(&terminal.len()) && !number.is_empty() && suffix.len() <= 2;
+        let word = words.iter().any(|w| w.chars().any(char::is_alphabetic));
+        let fits = shape && word && letters(suffix) == suffix.len();
+        fits.then(|| Spaced {
+            before: words.join(" "),
+            terminal: terminal.into(),
+            number: number.into(),
+            suffix: suffix.into(),
+        })
     }
-    let before = words.join(" ");
-    let mut out = vec![format!("{before} {terminal} {number}{suffix}")];
-    if !suffix.is_empty() {
-        out.push(format!("{before} {terminal} {number} {suffix}"));
+
+    /// The BGL name such a gate may have: "Gate H 2". GSX knows its parkings
+    /// by that name first, but at an airport with a profile it need not say
+    /// it (seen once: of "Gate H2" only "Gate H 2" was found). With a letter
+    /// behind the number that letter may stand apart, too.
+    fn forms(&self) -> Vec<String> {
+        let (g, s) = (
+            format!("{} {} {}", self.before, self.terminal, self.number),
+            &self.suffix,
+        );
+        let mut out = vec![format!("{g}{s}")];
+        if !s.is_empty() {
+            out.push(format!("{g} {s}"));
+        }
+        out
     }
-    out
 }
 
 /// Whether the derived BGL name `v` is also one of `p`, or the end of one.
 fn derives(p: &Parking, v: &str) -> bool {
-    let of = p.gate_name.as_deref().map(derived_bgl).unwrap_or_default();
-    of.iter().any(|d| d.to_lowercase().ends_with(&v.to_lowercase()))
+    let of = p.gate_name.as_deref().and_then(Spaced::parse);
+    of.iter()
+        .flat_map(Spaced::forms)
+        .any(|d| d.to_lowercase().ends_with(&v.to_lowercase()))
 }
 
 /// Whether GSX could take `p` when it is asked for the text `v`: by one of
@@ -505,8 +548,13 @@ mod tests {
 
     /// What GSX is asked by for `gate`, or why it is not asked.
     fn asks(gate: &str, list: Value) -> Result<Vec<(&'static str, Value)>, &'static str> {
+        asks_by(gate, list, json!(null))
+    }
+
+    /// The same, with the profile's list.
+    fn asks_by(gate: &str, list: Value, profile: Value) -> Result<Vec<(&'static str, Value)>, &'static str> {
         let all = gates(list);
-        let p = plan(gate, Some(&shown(&all)), &all)?;
+        let p = plan(gate, Some(&shown(&all)), &all, &BglList::parse(Some(&profile)))?;
         Ok(p.tries.into_iter().map(|t| (t.field, t.value)).collect())
     }
 
@@ -517,7 +565,11 @@ mod tests {
         for g in ["d 8", "D8", "D 8 ", "Gate 14"] {
             assert_eq!(asks(g, list.clone()), Err(UNKNOWN_GATE), "{g}");
         }
-        assert_eq!(plan("D 8", None, &gates(list)), Err(UNKNOWN_GATE), "no list yet");
+        assert_eq!(
+            plan("D 8", None, &gates(list), &BglList::default()),
+            Err(UNKNOWN_GATE),
+            "no list yet"
+        );
     }
 
     #[test]
@@ -610,7 +662,10 @@ mod tests {
     fn asked_of(list: Vec<Value>) -> usize {
         let all = gates(json!(list));
         let names = shown(&all);
-        names.iter().filter(|n| plan(n, Some(&names), &all).is_ok()).count()
+        names
+            .iter()
+            .filter(|n| plan(n, Some(&names), &all, &BglList::default()).is_ok())
+            .count()
     }
 
     #[test]
@@ -721,7 +776,7 @@ mod tests {
             assert_eq!(derived(name, json!([])), want, "{name}");
         }
         // Last, and only when GSX does not say its BGL name.
-        let list = json!([{"uiGateName":" Gate H2 ","uiName":"H-Pier | Gate H2 ","number":2}]);
+        let list = json!([{"uiGateName":" Gate H2 ","uiName":"North | Gate H2 ","number":2}]);
         let got = asks("Gate H2", list).unwrap();
         assert_eq!(got.last(), Some(&("bglName from uiGateName", json!("Gate H 2"))));
         assert_eq!(got.len(), 6);
@@ -762,11 +817,141 @@ mod tests {
         let o = json!([{"uiGateName":"Gate H 2 A"}]);
         assert_eq!(derived("Gate H2A", o), ["Gate H 2A"]);
         let all = gates(json!([{"uiGateName":"Gate H2"},{"uiGateName":"Gate H 2"}]));
-        let p = plan("Gate H2", Some(&shown(&all)), &all).unwrap();
+        let p = plan("Gate H2", Some(&shown(&all)), &all, &BglList::default()).unwrap();
         assert_eq!(p.unused.last(), Some(&(BGL_DERIVED, NOT_UNIQUE)));
         let all = gates(json!([{"uiGateName":"Gate 2"}]));
-        let p = plan("Gate 2", Some(&shown(&all)), &all).unwrap();
+        let p = plan("Gate 2", Some(&shown(&all)), &all, &BglList::default()).unwrap();
         assert_eq!(p.unused.last(), Some(&(BGL_DERIVED, ABSENT)));
+    }
+
+    fn entry(template: &str) -> Value {
+        json!([{ "template": template }])
+    }
+
+    fn values(r: Result<Vec<(&'static str, Value)>, &'static str>) -> Vec<String> {
+        let got = r.unwrap_or_default().into_iter();
+        got.map(|(_, v)| v.as_str().map_or(v.to_string(), |s| s.to_lowercase()))
+            .collect()
+    }
+
+    #[test]
+    fn the_profile_says_the_bgl_name() {
+        // "Gate 35" is the sim's "Gate K 35", and "Gate K35" its "Gate L 35".
+        let list = json!([
+            {"uiGateName":" Gate 35 ","uiName":"North | Gate 35 "},
+            {"uiGateName":" Gate K35 ","uiName":"East | Gate K35 "},
+        ]);
+        let profile = json!({"22":{"35":entry("North | Gate # ")},"23":{"35":entry("East | Gate K# ")}});
+        let k35 = asks_by("Gate K35", list.clone(), profile.clone());
+        assert!(k35.as_ref().unwrap().contains(&(BGL_LISTED, json!("Gate L 35"))));
+        assert!(!values(k35).contains(&"gate k 35".into()), "that is Gate 35");
+        let g35 = asks_by("Gate 35", list.clone(), profile);
+        assert_eq!(
+            g35.unwrap(),
+            [
+                ("uiGateName", json!(" Gate 35 ")),
+                ("uiGateName", json!("Gate 35")),
+                ("uiName", json!("North | Gate 35 ")),
+                ("uiName", json!("North | Gate 35")),
+                (BGL_LISTED, json!("Gate K 35")),
+            ]
+        );
+        // Without the entry of the gate itself the other is still known.
+        let profile = json!({"22":{"35":entry("North | Gate # ")}});
+        assert!(!values(asks_by("Gate K35", list.clone(), profile)).contains(&"gate k 35".into()));
+        // In the place of the BGL name, which GSX itself says first.
+        let own = json!([{"uiGateName":"Gate 35","bglName":"Gate X","number":35}]);
+        let profile = json!({"22":{"35":entry("Gate #")}});
+        let got: Vec<_> = asks_by("Gate 35", own, profile.clone()).unwrap();
+        assert_eq!(
+            got.iter().map(|g| g.0).collect::<Vec<_>>(),
+            ["uiGateName", "bglName", "number"]
+        );
+        let own = json!([{"uiGateName":"Gate 35","number":35}]);
+        let got: Vec<_> = asks_by("Gate 35", own, profile).unwrap();
+        assert_eq!(
+            got.iter().map(|g| g.0).collect::<Vec<_>>(),
+            ["uiGateName", BGL_LISTED, "number"]
+        );
+    }
+
+    #[test]
+    fn a_listed_name_another_parking_could_have_is_not_sent() {
+        let one = |o: Value| {
+            let list = json!([{"uiGateName":"Gate 35"}, o]);
+            let got = asks_by("Gate 35", list, json!({"22":{"35":entry("Gate #")}})).unwrap();
+            got.iter().any(|(f, _)| *f == BGL_LISTED)
+        };
+        assert!(one(json!({"uiGateName":"Gate 36"})));
+        for o in [
+            json!({"uiGateName":"Gate K 35"}),
+            json!({"uiName":"gate k 35"}),
+            json!({"bglName":"Gate K","number":35}),
+            json!({"uiGateName":"South Gate K 35"}),
+            // The list could mean it as well.
+            json!({"uiGateName":"gate 0","uiName":"Gate  35"}),
+        ] {
+            assert!(!one(o.clone()), "{o}");
+        }
+    }
+
+    #[test]
+    fn a_derived_name_goes_only_where_the_profile_leaves_room_for_it() {
+        let goes = |profile: Value| {
+            let list = json!([{"uiGateName":"Gate K35"}]);
+            let got = values(asks_by("Gate K35", list, profile.clone()));
+            let listed = got.iter().filter(|v| v.contains("l 35")).count();
+            assert_eq!(listed, 0, "{profile}");
+            got.contains(&"gate k 35".into())
+        };
+        for none in [
+            json!(null),
+            json!({}),
+            json!({"22":{"None":[]}}),
+            json!({"22":{"36":entry("Gate K#")}}),
+            json!({"23":{"35":entry("Gate L#")}}),
+            json!({"23":{"x":[1]}}),
+            json!({"22":{"35":entry("Gate K#")}}),
+        ] {
+            assert!(goes(none.clone()), "{none}");
+        }
+        for taken in [
+            json!({"22":{"35":entry("Gate 7")}}),
+            json!({"22":{"35":[1]}}),
+            json!({"22":{"x":[1]}}),
+            json!({"22":"x"}),
+            json!({"x":{"1":[1]}}),
+            json!("x"),
+            // It says more than one, or one without a letter.
+            json!({"23":{"1":entry("Gate K35")},"24":{"1":entry("Gate K35")}}),
+            json!({"10":{"35":entry("Gate K#")}}),
+        ] {
+            assert!(!goes(taken.clone()), "{taken}");
+        }
+        // With letters behind the number, the list may have it without them.
+        let with = |profile: Value| asks_by("Gate K35A", json!([{"uiGateName":"Gate K35A"}]), profile);
+        assert_eq!(values(with(json!(null))).len(), 3);
+        assert_eq!(values(with(json!({"22":{"35":entry("Gate 7")}}))).len(), 1);
+        // Two letters are none of the list's.
+        let two = asks_by(
+            "Gate AK35",
+            json!([{"uiGateName":"Gate AK35"}]),
+            json!({"22":{"35":entry("Gate 7")}}),
+        );
+        assert!(values(two).contains(&"gate ak 35".into()));
+    }
+
+    #[test]
+    fn a_name_that_is_the_bgl_name_of_another_gate_is_not_sent() {
+        let list = json!([{"uiGateName":" Gate K 35 ","uiName":"East | Gate K 35"},{"uiGateName":"Gate 35"}]);
+        let profile = json!({"22":{"35":entry("Gate #")},"23":{"35":entry("East | Gate K #")}});
+        let got = asks_by("Gate K 35", list.clone(), profile).unwrap();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), ["uiName", BGL_LISTED]);
+        let got = asks_by("Gate K 35", list, json!({"22":{"35":entry("East | Gate K #")}})).unwrap();
+        assert_eq!(got.iter().filter(|g| g.0 == "uiGateName").count(), 2, "its own");
+        let list = json!([{"uiGateName":"Gate 1","bglName":"Gate K 35"}]);
+        let got = asks_by("Gate 1", list, json!({"22":{"35":entry("Gate 35")}})).unwrap();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), ["uiGateName"]);
     }
 
     #[test]
@@ -776,7 +961,9 @@ mod tests {
         let names = shown(&all);
         let mut seen = std::collections::HashSet::new();
         for n in &names {
-            let Ok(p) = plan(n, Some(&names), &all) else { continue };
+            let Ok(p) = plan(n, Some(&names), &all, &BglList::default()) else {
+                continue;
+            };
             for t in p.tries.iter().filter(|t| t.field == BGL_DERIVED) {
                 assert!(seen.insert(t.value.as_str().unwrap().to_lowercase()), "{t:?}");
             }
@@ -789,7 +976,7 @@ mod tests {
     fn the_gate_gsx_names_after_a_derived_name_is_judged() {
         let g = |n: u8| {
             json!({"bglName":format!("Gate H {n}"),"gate":format!(" Gate H{n} "),"number":n,
-                "uiName":format!("H-Pier | Gate H{n} ")})
+                "uiName":format!("North | Gate H{n} ")})
         };
         assert_eq!(judge(&took(g(2)), "Gate H2"), Judged::Same);
         assert_eq!(judge(&took(g(3)), "Gate H2"), Judged::Other);
@@ -810,10 +997,11 @@ mod tests {
             {"uiGateName":"Gate 16","number":16},
             {"uiGateName":"Gate 17","uiName":"x","bglName":"y","number":16},
         ]));
-        let p = plan("Gate 16", Some(&shown(&all)), &all).unwrap();
+        let p = plan("Gate 16", Some(&shown(&all)), &all, &BglList::default()).unwrap();
         let want = [
             ("uiName", "absent"),
             ("bglName", "absent"),
+            ("bglName from customizedParkings", "absent"),
             ("number", "not unique"),
             ("bglName from uiGateName", "absent"),
         ];
@@ -826,7 +1014,7 @@ mod tests {
         let shown = shown(&all);
         let mut asked = 0;
         for (i, p) in all.iter().enumerate() {
-            let Ok(plan) = plan(&shown[i], Some(&shown), &all) else {
+            let Ok(plan) = plan(&shown[i], Some(&shown), &all, &BglList::default()) else {
                 continue;
             };
             asked += 1;

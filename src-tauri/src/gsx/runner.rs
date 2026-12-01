@@ -69,10 +69,10 @@ use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, Gsx
 use super::client::GsxClient;
 use super::commands::{
     brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, ALREADY_SELECTED, BUSY, LOG_VALUE,
-    NOT_FOUND, NOT_READING,
+    NOT_FOUND, NOT_READING, UNKNOWN_GATE,
 };
 use super::detect::{classify, GsxCode, Hello};
-use super::hands::Hands;
+use super::hands::{Hands, STANDS};
 use super::latch::Latch;
 use super::msg::{Msg, Simbrief};
 use super::state::GsxState;
@@ -161,6 +161,8 @@ pub struct GsxTiming {
     /// doubles on every failure up to `post_backoff_max`.
     pub post_backoff: Duration,
     pub post_backoff_max: Duration,
+    /// How long GSX names a gate before the aircraft is parked there.
+    pub gate_stands: Duration,
 }
 
 impl Default for GsxTiming {
@@ -174,6 +176,7 @@ impl Default for GsxTiming {
             stable_after: Duration::from_secs(60),
             post_backoff: Duration::from_secs(30),
             post_backoff_max: Duration::from_secs(30 * 60),
+            gate_stands: STANDS,
         }
     }
 }
@@ -359,6 +362,14 @@ struct Session {
     too_big: HashSet<String>,
     polls_left: u8,
     next_poll: Option<Instant>,
+    /// What [`Hands`] calls this connection.
+    socket: u64,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        lock(&self.cfg.hands).disconnected(self.socket, Instant::now());
+    }
 }
 
 impl Session {
@@ -374,9 +385,10 @@ impl Session {
             too_big: HashSet::new(),
             polls_left: 0,
             next_poll: None,
+            socket: 0,
         };
         lock(&s.cfg.latch).pause();
-        lock(&s.cfg.hands).connected(s.runs());
+        s.socket = lock(&s.cfg.hands).connected(s.runs(), Instant::now());
         if s.runs() {
             s.expect_data();
         }
@@ -565,7 +577,8 @@ impl Session {
     /// airport is.
     fn plan(&self, gate: &str) -> Result<Plan, &'static str> {
         let shown = parkings(&self.state).map(|p| p.names);
-        plan(gate, shown.as_deref(), self.state.parkings())
+        let h = self.state.handler().ok_or(UNKNOWN_GATE)?;
+        plan(gate, shown.as_deref(), &h.parkings, &h.bgl)
     }
 }
 
@@ -985,7 +998,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut known: Option<GsxCode> = None;
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
-    let hands = Arc::new(Mutex::new(Hands::default()));
+    let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
     let mut away_since: Option<Instant> = None;
@@ -1028,7 +1041,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         };
         if gone_for_good || other_account {
             lock(&latch).reset();
-            *lock(&hands) = Hands::default();
+            *lock(&hands) = Hands::new(t.gate_stands);
             latch_of = credential.clone();
         }
         let signed_in_msfs = credential.clone().filter(|_| msfs);
@@ -1399,6 +1412,7 @@ mod tests {
             stable_after: Duration::from_secs(60),
             post_backoff: Duration::from_millis(10),
             post_backoff_max: Duration::from_millis(40),
+            gate_stands: Duration::ZERO,
         }
     }
 

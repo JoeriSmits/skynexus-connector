@@ -2,26 +2,42 @@
 //! for one. GSX does not say which gate it prepares while the aircraft taxies
 //! (`handlerData.gate` is the one it stands at), but its menu pages show that
 //! one is being chosen: a page that lists parkings, or names one in brackets
-//! ("Change Facility [H-Pier   Gate H6 ]"). The area list GSX opens by itself
-//! after every landing is no such page, and no title is looked at.
+//! ("Change Facility [North Pier   Gate B6 ]"). The area list GSX opens by
+//! itself after every landing is no such page, and no title is looked at.
 //!
 //! - From such a page on, at no gate, `gsx.gate` is refused at that airport.
 //! - A page that names the gate GSX answered ok to from us is no choice.
-//! - A socket to a GSX that ran already may have missed pages: an airport
-//!   without a gate in its first data is hands off, too.
+//! - A page that comes before its airport's parkings is judged when they are
+//!   there. Of it only the lines that can name a gate are kept. A page of one
+//!   airport never judges another.
+//! - On the way in GSX names the gates the aircraft passes. So it is at a
+//!   gate only once GSX named that one, and no other, for [`STANDS`].
+//! - A socket to a GSX that ran already may have missed pages: hands are off
+//!   at the airport of its first data, until the aircraft was parked there.
+//!   Not after a gap of at most [`GAP`] at the airport it followed before
+//!   (a dropped socket, a pause, reading off and on): then it goes on with
+//!   what it knew, but for the gate, which must be there for [`STANDS`] again.
 //! - It ends when GSX has another airport or none (not for a moment, as
 //!   [`FLICK`]), and when GSX stops: what was chosen went with it. The runner
 //!   owns it, so a dropped socket does not end it.
-//! - On the way in GSX names the gates the aircraft passes. So after it was
-//!   at none, it is at a gate only once GSX named one for [`STANDS`].
 //!
-//! A gate picked on GSX's map has no page that says so. In the recordings
-//! only the page after every choice follows, whose entries are fixed texts,
-//! state 4 when the pilot takes a follow-me car, and (late, with the next
-//! `handlerData`, and for good) `lcs` and `preferredCodes` of that parking.
-//! That is not covered.
+//! What it does not see:
+//!
+//! - A gate picked on GSX's map has no page that says so. In the recordings
+//!   only the page after every choice follows, whose entries are fixed texts,
+//!   state 4 when the pilot takes a follow-me car, and (late, with the next
+//!   `handlerData`, and for good) `lcs` and `preferredCodes` of that parking.
+//! - A choice made inside a gap it goes on after.
+//! - Whether GSX forgets what was chosen when it has no airport for a while
+//!   (a go-around, say). Nothing says so; here it is over after [`FLICK`].
+//! - A gate picked while the aircraft stands at one for over [`STANDS`], with
+//!   the menu closed before it moves.
+//! - A list of gates GSX shows without a pilot who chooses, or one he only
+//!   looks at and closes: hands are off then, too, and the gate is his.
+//! - A parking whose name has no digit, in a list: an area's line can begin
+//!   as it does ("Parking (12 suitable parkings)").
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -32,9 +48,11 @@ use super::state::GsxState;
 /// GSX may have another airport or none this long without it being over.
 const FLICK: Duration = Duration::from_secs(10);
 /// A gate GSX named this long is where the aircraft is.
-const STANDS: Duration = Duration::from_secs(20);
-/// Pages kept until the airport's parkings are known.
-const UNJUDGED_MAX: usize = 8;
+pub const STANDS: Duration = Duration::from_secs(20);
+/// Without GSX for no longer than this nothing was missed.
+const GAP: Duration = Duration::from_secs(30);
+/// Lines kept until the airport's parkings are known.
+const LINES_MAX: usize = 2_000;
 
 /// Why hands are off, for the log.
 const CHOOSES: &str = "the pilot chooses a gate in GSX's menu";
@@ -69,49 +87,67 @@ fn follow<T>(of: &mut Option<Of<T>>, airport: Option<&str>, now: Instant) {
     }
 }
 
-/// The gate GSX has.
-#[derive(Debug, Default, Clone, Copy)]
-enum Gate {
-    /// It said nothing yet.
-    #[default]
-    Unknown,
-    No,
-    /// The first it said, or one since then.
-    At,
-    /// There was none before it.
-    Since(Instant),
+/// What menu pages can call an airport's parkings, of the whole list at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateNames {
+    /// Trimmed gate names, as an entry begins.
+    entries: HashSet<String>,
+    /// What can stand in brackets.
+    bracketed: HashSet<String>,
 }
 
-#[derive(Debug, Default)]
-pub struct Hands {
-    off: Option<Of<&'static str>>,
-    /// The names of the gate GSX answered ok to from us.
-    own: Option<Of<Vec<String>>>,
-    airport: Option<String>,
-    gate: Gate,
-    /// The page that is shown.
-    page: Vec<String>,
-    /// Pages that came before the parkings of their airport.
-    unjudged: VecDeque<Vec<String>>,
-    /// The first data of a socket to a GSX that ran already is still to come.
-    missed: bool,
+impl GateNames {
+    pub fn of(parkings: &[Parking]) -> GateNames {
+        let gates = parkings.iter().filter_map(|p| p.gate_name.as_deref());
+        let entries = gates.map(str::trim).filter(|n| digit(n));
+        GateNames {
+            entries: entries.map(undecimal).collect(),
+            bracketed: parkings.iter().flat_map(names).map(|n| undecimal(&n)).collect(),
+        }
+    }
+
+    /// The entry is one of these gates: its name, and then nothing that goes
+    /// on with it.
+    fn lists(&self, entry: &str) -> bool {
+        let entry = undecimal(entry.trim());
+        let goes_on = |rest: &str| rest.chars().next().is_some_and(char::is_alphanumeric);
+        self.entries
+            .iter()
+            .any(|n| entry.strip_prefix(n.as_str()).is_some_and(|rest| !goes_on(rest)))
+    }
+}
+
+fn digit(s: &str) -> bool {
+    s.contains(|c: char| c.is_ascii_digit())
 }
 
 fn single_spaces(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Without the value of its decimal numbers: the distances in a list of
+/// airports change with every redraw of it, and each would be kept. Gates are
+/// compared so, too.
+fn undecimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(i);
+        let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (whole, after) = from.split_at(digits(from));
+        let n = after.strip_prefix(['.', ',']).map_or(0, digits);
+        out.push_str(before);
+        out.push_str(if n > 0 { "0.0" } else { whole });
+        rest = if n > 0 { &after[1 + n..] } else { after };
+    }
+    out + rest
+}
+
 /// What a menu page can call a parking in brackets.
 fn names(p: &Parking) -> Vec<String> {
     let all = [&p.name, &p.name_ps, &p.gate_name];
-    all.into_iter().flatten().map(|n| single_spaces(n)).collect()
-}
-
-/// The entry is this gate: its name, and then nothing that goes on with it.
-fn lists(entry: &str, p: &Parking) -> bool {
-    let name = p.gate_name.as_deref().unwrap_or("").trim();
-    let rest = entry.trim().strip_prefix(name).filter(|_| !name.is_empty());
-    rest.is_some_and(|r| !r.chars().next().is_some_and(char::is_alphanumeric))
+    let names = all.into_iter().flatten().map(|n| single_spaces(n));
+    names.filter(|n| !n.is_empty()).collect()
 }
 
 /// The texts in brackets.
@@ -122,25 +158,146 @@ fn bracketed(entry: &str) -> impl Iterator<Item = String> + '_ {
         .map(|(name, _)| single_spaces(name))
 }
 
+/// What is kept of a page: the lines that can name a gate.
+fn lines(page: &[String]) -> Vec<String> {
+    let can = |l: &&String| digit(l) || l.contains('[');
+    page.iter().filter(can).cloned().collect()
+}
+
+#[derive(Debug)]
+pub struct Hands {
+    stands: Duration,
+    off: Option<Of<&'static str>>,
+    /// The names of the gate GSX answered ok to from us.
+    own: Option<Of<Vec<String>>>,
+    airport: Option<String>,
+    /// The gate GSX has, and since when.
+    gate: Option<(String, Instant)>,
+    /// The page that is shown.
+    page: Vec<String>,
+    /// Lines of pages that came before the parkings of their airport.
+    lines: HashSet<String>,
+    /// There were more.
+    over: bool,
+    /// The first data of a socket to a GSX that ran already is still to come.
+    missed: bool,
+    /// The airport at which it came at a gate where the aircraft may or may
+    /// not be parked.
+    unsure: Option<String>,
+    /// Which socket this is.
+    socket: u64,
+    /// When the one before it was gone, until this one's first data.
+    gone: Option<Instant>,
+    /// The airport GSX had then.
+    followed: Option<String>,
+}
+
 impl Hands {
+    /// `stands`: how long GSX names the gate it stands at ([`STANDS`]).
+    pub fn new(stands: Duration) -> Hands {
+        Hands {
+            stands,
+            off: None,
+            own: None,
+            airport: None,
+            gate: None,
+            page: vec![],
+            lines: HashSet::new(),
+            over: false,
+            missed: false,
+            unsure: None,
+            socket: 0,
+            gone: None,
+            followed: None,
+        }
+    }
+
     /// A new socket: to a GSX that ran already, or one that does not run.
-    pub fn connected(&mut self, running: bool) {
+    /// What to call [`Hands::disconnected`] with.
+    pub fn connected(&mut self, running: bool, now: Instant) -> u64 {
+        self.socket += 1;
         if running {
             self.missed = true;
             self.page.clear();
+            self.gate = None;
+            if !self.short_gap(now) {
+                self.forget_lines();
+            }
         } else {
             self.stopped();
+        }
+        self.socket
+    }
+
+    /// That socket is gone.
+    pub fn disconnected(&mut self, socket: u64, now: Instant) {
+        // Without a first data on it the gap goes on.
+        if socket == self.socket && !self.missed {
+            self.parked(now);
+            self.gone = Some(now);
         }
     }
 
     /// GSX stopped: what was chosen in it is gone.
     pub fn stopped(&mut self) {
-        *self = Hands::default();
+        *self = Hands {
+            socket: self.socket,
+            followed: self.followed.take(),
+            ..Hands::new(self.stands)
+        };
+    }
+
+    fn short_gap(&self, now: Instant) -> bool {
+        self.gone.is_some_and(|t| now.saturating_duration_since(t) <= GAP)
+    }
+
+    fn forget_lines(&mut self) {
+        self.lines.clear();
+        self.over = false;
     }
 
     /// GSX answered ok to this gate, asked for by us.
     pub fn answered_ok(&mut self, airport: &str, p: &Parking) {
         self.own = Some(Of::new(airport, names(p)));
+    }
+
+    /// Parked: what was missed before that does not matter any more.
+    fn parked(&mut self, now: Instant) {
+        if self.at_gate(now) {
+            self.unsure = None;
+            self.off.take_if(|o| o.what == UNKNOWN);
+        }
+    }
+
+    /// Takes over where GSX says the aircraft is. Whether what was chosen
+    /// there is not known from now on.
+    fn moved(&mut self, st: &GsxState, now: Instant) -> bool {
+        self.parked(now);
+        let (before, airport) = (self.airport.take(), st.airport());
+        let same = before.as_deref() == airport;
+        if before.is_some() && !same {
+            self.forget_lines();
+            self.page.clear();
+        }
+        follow(&mut self.off, airport, now);
+        follow(&mut self.own, airport, now);
+        let since = self.gate.take();
+        self.gate = st.gate().map(|g| {
+            let stays = since.filter(|(name, _)| same && name == g);
+            (g.to_string(), stays.map_or(now, |(_, t)| t))
+        });
+        self.airport = airport.map(String::from);
+        if std::mem::take(&mut self.missed) {
+            let followed = airport.is_some() && self.followed.as_deref() == airport;
+            if !(followed && self.short_gap(now)) {
+                self.unsure = self.airport.clone();
+            }
+        }
+        self.gone = None;
+        self.followed = self.airport.clone();
+        self.unsure
+            .take_if(|a| airport.is_some_and(|b| b != a.as_str()) || (airport.is_some() && st.gate().is_none()))
+            .is_some_and(|a| airport == Some(a.as_str()))
     }
 
     /// Looks at what GSX sent: whether its handlerData (then in `st`), and its
@@ -152,70 +309,67 @@ impl Hands {
         menu: Option<&Option<Vec<String>>>,
         now: Instant,
     ) -> Option<&'static str> {
-        if handler {
-            self.airport = st.airport().map(str::to_string);
-            follow(&mut self.off, st.airport(), now);
-            follow(&mut self.own, st.airport(), now);
-            self.gate = match (st.gate(), self.gate) {
-                (None, _) => Gate::No,
-                (Some(_), Gate::No) => Gate::Since(now),
-                (Some(_), Gate::Unknown) => Gate::At,
-                (Some(_), g) => g,
-            };
-        }
-        let known = self.airport.is_some() && !st.parkings().is_empty();
+        let unknown = handler && self.moved(st, now);
+        let names = st.handler().map(|h| &h.names);
+        let names = names.filter(|_| self.airport.is_some() && !st.parkings().is_empty());
         if let Some(page) = menu {
-            self.page = page.clone().unwrap_or_default();
-            if !self.page.is_empty() {
-                self.unjudged.truncate(UNJUDGED_MAX - 1);
-                self.unjudged.push_front(self.page.clone());
+            self.page = lines(page.as_deref().unwrap_or_default());
+            if names.is_none() {
+                for l in self.page.iter().map(|l| undecimal(l)) {
+                    if self.lines.len() < LINES_MAX {
+                        self.lines.insert(l);
+                    } else {
+                        self.over |= !self.lines.contains(&l);
+                    }
+                }
             }
         }
-        let missed = handler && std::mem::take(&mut self.missed);
-        let unknown = missed && st.gate().is_none();
-        let chooses = known && {
-            let before = std::mem::take(&mut self.unjudged);
-            !self.at_gate(now)
-                && before
-                    .iter()
-                    .chain([&self.page])
-                    .any(|p| self.chooses(p, st.parkings()))
-        };
+        let chooses = names.is_some_and(|n| {
+            let seen = self.over || self.lines.iter().chain(&self.page).any(|l| self.chooses(l, n));
+            seen && !self.at_gate(now)
+        });
+        if names.is_some() {
+            self.forget_lines();
+        }
         let why = match (chooses, unknown) {
             (true, _) => CHOOSES,
             (false, true) => UNKNOWN,
             _ => return None,
         };
         let airport = self.airport.as_deref()?;
-        if self.off.as_ref().is_some_and(|o| o.airport == airport) {
-            return None;
+        match &mut self.off {
+            Some(o) if o.airport == airport => {
+                if chooses {
+                    o.what = CHOOSES;
+                }
+                None
+            }
+            off => {
+                *off = Some(Of::new(airport, why));
+                Some(why)
+            }
         }
-        self.off = Some(Of::new(airport, why));
-        Some(why)
     }
 
-    /// Whether this page shows that the pilot chooses a gate.
-    fn chooses(&self, page: &[String], parkings: &[Parking]) -> bool {
+    /// Whether this line of a page shows that the pilot chooses a gate.
+    fn chooses(&self, line: &str, gates: &GateNames) -> bool {
         let here = |o: &&Of<Vec<String>>| self.airport.as_deref() == Some(o.airport.as_str());
         let own = self.own.as_ref().filter(here).map_or(&[][..], |o| &o.what);
-        let named = |n: String| !own.contains(&n) && parkings.iter().any(|p| names(p).contains(&n));
-        let entry = |e: &String| parkings.iter().any(|p| lists(e, p)) || bracketed(e).any(named);
-        page.iter().any(entry)
+        let named = |n: String| !own.contains(&n) && gates.bracketed.contains(&undecimal(&n));
+        gates.lists(line) || bracketed(line).any(named)
     }
 
     fn at_gate(&self, now: Instant) -> bool {
-        match self.gate {
-            Gate::Unknown | Gate::No => false,
-            Gate::At => true,
-            Gate::Since(t) => now.saturating_duration_since(t) >= STANDS,
-        }
+        let since = self.gate.as_ref().map(|(_, t)| *t);
+        since.is_some_and(|t| now.saturating_duration_since(t) >= self.stands)
     }
 
     /// Why GSX is not asked for a gate now, if so.
     pub fn off(&self, now: Instant) -> Option<&'static str> {
-        let here = |o: &&Of<&'static str>| self.airport.as_deref() == Some(o.airport.as_str());
-        let o = self.off.as_ref().filter(here)?;
-        (!self.at_gate(now)).then_some(o.what)
+        let airport = self.airport.as_deref()?;
+        let off = self.off.as_ref().filter(|o| o.airport == airport).map(|o| o.what);
+        let unsure = self.unsure.as_deref() == Some(airport);
+        off.or(unsure.then_some(UNKNOWN)).filter(|_| !self.at_gate(now))
     }
 }
 
@@ -228,6 +382,7 @@ mod tests {
     /// GSX as [`Hands`] sees it, with a clock in ms.
     struct T {
         hands: Hands,
+        socket: u64,
         st: GsxState,
         t0: Instant,
         now: u64,
@@ -235,8 +390,8 @@ mod tests {
 
     fn parkings() -> Value {
         let gate = |n: u32| {
-            json!({"uiGateName":format!(" Gate H{n} "),"uiName":format!("H-Pier | Gate H{n} "),
-                "uiNameWithParkingSystem":format!("H-Pier   Gate H{n} ")})
+            json!({"uiGateName":format!(" Gate B{n} "),"uiName":format!("North Pier | Gate B{n} "),
+                "uiNameWithParkingSystem":format!("North Pier   Gate B{n} ")})
         };
         let mut all: Vec<Value> = [1, 2, 6, 16].map(gate).to_vec();
         all.push(json!({"uiGateName":" Parking 12 ","uiName":null}));
@@ -248,18 +403,19 @@ mod tests {
         json!({"airport":airport,"gate":gate.map(|g| json!({"uiGateName":format!(" {g} ")}))})
     }
 
+    const A: Option<&str> = Some("XAAA");
+    const B: Option<&str> = Some("XBBB");
     const AREAS: [&str; 5] = [
         "Select from Map",
         "Search parking...",
-        "A-Platform =< Cat 4 schengen \t(27 suitable parkings)",
-        "H-Pier \t(7 suitable parkings)",
+        "East Apron \t(31 suitable parkings)",
+        "North Pier \t(5 suitable parkings)",
         "Next page▶",
     ];
-    const AIRPORTS: [&str; 4] = [
+    const AIRPORTS: [&str; 3] = [
         "Moving Map",
-        "LOWI Innsbruck at 395.86 nm [PLANNED]",
-        "EHAM Amsterdam Schiphol at 0.36 nm",
-        "EHWCY at 4.07 nm",
+        "XAAA Anytown at 0.50 nm",
+        "XBBB Elsewhere at 99.00 nm [PLANNED]",
     ];
     const SERVICES: [&str; 4] = [
         "Request Deboarding",
@@ -267,10 +423,10 @@ mod tests {
         "No Jetways here",
         "Reposition Aircraft",
     ];
-    const GATES: [&str; 3] = [" Gate H1  - Medium ", " Gate H6  - Medium ", "↑ Back"];
+    const GATES: [&str; 3] = [" Gate B1  - Medium ", " Gate B6  - Medium ", "↑ Back"];
     const FOLLOW: [&str; 4] = ["Yes", "No", "Request Progressive Taxi", "↑ Back"];
     const CHANGE: [&str; 3] = [
-        "Change Facility [H-Pier   Gate H6 ]",
+        "Change Facility [North Pier   Gate B6 ]",
         "Request FollowMe",
         "Revoke parking services",
     ];
@@ -278,20 +434,55 @@ mod tests {
     impl T {
         /// Connected while GSX did not run yet.
         fn new() -> T {
+            T::connected(false)
+        }
+
+        fn connected(running: bool) -> T {
             let mut t = T {
-                hands: Hands::default(),
+                hands: Hands::new(STANDS),
+                socket: 0,
                 st: GsxState::default(),
                 t0: Instant::now(),
                 now: 0,
             };
-            t.hands.connected(false);
+            t.connect(running);
             t
         }
 
-        /// At EHAM without a gate, all seen since GSX started.
+        fn connect(&mut self, running: bool) {
+            self.st.clear();
+            self.socket = self.hands.connected(running, self.at());
+        }
+
+        fn drop(&mut self) {
+            self.hands.disconnected(self.socket, self.at());
+        }
+
+        /// The socket drops, and `ms` later there is a new one.
+        fn redial(&mut self, ms: u64) {
+            self.drop();
+            self.pass(ms);
+            self.connect(true);
+        }
+
+        /// GSX stops, and says so.
+        fn stop(&mut self) {
+            self.hands.stopped();
+            self.st.clear();
+        }
+
+        /// At XAAA without a gate, all seen since GSX started.
         fn taxiing() -> T {
             let mut t = T::new();
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
+            t
+        }
+
+        /// At XAAA, parked for long.
+        fn parked(gate: &str) -> T {
+            let mut t = T::new();
+            t.hd(A, Some(gate));
+            t.pass(60_000);
             t
         }
 
@@ -322,7 +513,17 @@ mod tests {
         }
 
         fn off(&self) -> bool {
-            self.hands.off(self.at()).is_some()
+            self.why().is_some()
+        }
+
+        fn why(&self) -> Option<&'static str> {
+            self.hands.off(self.at())
+        }
+
+        fn ours(&mut self, gate: &str) {
+            let mut all = self.st.parkings().iter();
+            let p = all.find(|p| p.is_called(gate)).unwrap().clone();
+            self.hands.answered_ok("XAAA", &p);
         }
 
         fn off_after(entries: &[&str]) -> bool {
@@ -337,14 +538,14 @@ mod tests {
     fn a_page_that_lists_gates_or_names_one_is_hands_off() {
         for p in [
             &GATES[..],
-            &["Gate H16"],
-            &["x", "  Gate H6\t- Heavy"],
-            &["Gate H6(AI)"],
+            &["Gate B16"],
+            &["x", "  Gate B6\t- Heavy"],
+            &["Gate B6(AI)"],
             &["Parking 12 - Small"],
             &CHANGE,
-            &["Reposition here [H-Pier | Gate H1 ]", "Search parking..."],
-            &["Seite [ H-Pier  | Gate  H16 ] x"],
-            &["[x] [H-Pier | Gate H2]"],
+            &["Reposition here [North Pier | Gate B1 ]", "Search parking..."],
+            &["Seite [ North Pier  | Gate  B16 ] x"],
+            &["[x] [North Pier | Gate B2]"],
             &["Change [Parking 12]"],
         ] {
             assert!(T::off_after(p), "{p:?}");
@@ -355,12 +556,18 @@ mod tests {
             &SERVICES,
             &FOLLOW,
             &[],
-            &["Gate H", "Gate"],
-            &["Gate H160 - Medium", "Gate H6b", "Gate H2\u{e9}"],
-            &["The Gate H6", "xGate H6"],
-            &["gate h6 - Medium"],
-            &["H-Pier | Gate H6"],
-            &["Change [H-Pier | Gate H7]", "[Gate H]", "[]", "[", "]H-Pier | Gate H6["],
+            &["Gate B", "Gate"],
+            &["Gate B160 - Medium", "Gate B6b", "Gate B2\u{e9}"],
+            &["The Gate B6", "xGate B6"],
+            &["gate b6 - Medium"],
+            &["North Pier | Gate B6"],
+            &[
+                "Change [North Pier | Gate B7]",
+                "[Gate B]",
+                "[]",
+                "[",
+                "]North Pier | Gate B6[",
+            ],
         ] {
             assert!(!T::off_after(p), "{p:?}");
         }
@@ -376,73 +583,76 @@ mod tests {
         assert_eq!(t.page(&GATES), Some(CHOOSES));
         for p in [&FOLLOW[..], &[], &AREAS, &CHANGE, &SERVICES] {
             assert_eq!(t.page(p), None, "said once");
-            assert_eq!(t.hands.off(t.at()), Some(CHOOSES));
+            assert_eq!(t.why(), Some(CHOOSES));
         }
     }
 
     #[test]
-    fn our_own_gate_named_in_brackets_is_no_choice() {
-        let own = |t: &mut T, name: &str| {
-            let p =
-                t.st.parkings()
-                    .iter()
-                    .find(|p| p.gate_name.as_deref().unwrap().trim() == name);
-            let p = p.unwrap().clone();
-            t.hands.answered_ok("EHAM", &p);
+    fn a_line_of_an_area_is_no_parking_of_that_name() {
+        let all = json!([{"uiGateName":" Parking "},{"uiGateName":"Parking 7"},{"uiGateName":"Dock \u{663}"}]);
+        let of = |entries: &[&str]| {
+            let mut t = T::new();
+            let v = json!({"airport":{"icao":"XAAA","parkings":all}});
+            t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
+            t.page(entries).is_some()
         };
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
+        assert!(!of(&["Parking (12 suitable parkings)", "Parking", "Parking - Medium"]));
+        assert!(!of(&["Dock \u{663} 1"]));
+        assert!(of(&["Parking 7 - Medium"]));
+        assert!(of(&["Change [Parking]"]), "in brackets it is meant");
+    }
+
+    #[test]
+    fn our_own_gate_named_in_brackets_is_no_choice() {
+        let ours = |gates: &[&str]| {
+            let mut t = T::taxiing();
+            gates.iter().for_each(|g| t.ours(g));
+            t
+        };
+        let mut t = ours(&["Gate B6"]);
         t.page(&CHANGE);
-        t.page(&["Change [H-Pier | Gate H6 ]"]);
-        t.page(&["Change [Gate H6]"]);
+        t.page(&["Change [North Pier | Gate B6 ]"]);
+        t.page(&["Change [Gate B6]"]);
         assert!(!t.off());
-        t.page(&["Change Facility [H-Pier   Gate H1 ]"]);
+        t.page(&["Change Facility [North Pier   Gate B1 ]"]);
         assert!(t.off());
         // Both, and a list of gates always is.
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
-        t.page(&["[H-Pier   Gate H6 ] or [H-Pier   Gate H2 ]"]);
+        let mut t = ours(&["Gate B6"]);
+        t.page(&["[North Pier   Gate B6 ] or [North Pier   Gate B2 ]"]);
         assert!(t.off());
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
+        let mut t = ours(&["Gate B6"]);
         t.page(&GATES[1..]);
         assert!(t.off());
         // The last one, and only at this airport.
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
-        own(&mut t, "Gate H1");
+        let mut t = ours(&["Gate B6", "Gate B1"]);
         t.page(&CHANGE);
         assert!(t.off());
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
-        t.hd(Some("EDDF"), None);
+        let mut t = ours(&["Gate B6"]);
+        t.hd(B, None);
         t.page(&CHANGE);
         assert!(t.off());
-        let mut t = T::taxiing();
-        own(&mut t, "Gate H6");
-        t.hands.stopped();
-        t.hd(Some("EHAM"), None);
+        let mut t = ours(&["Gate B6"]);
+        t.stop();
+        t.hd(A, None);
         t.page(&CHANGE);
         assert!(t.off());
     }
 
     #[test]
     fn parked_at_a_gate_nothing_changes() {
-        let mut t = T::new();
-        t.hd(Some("EHAM"), Some("Gate H1"));
-        for p in [&GATES[..], &CHANGE, &["Reposition here [H-Pier | Gate H1 ]"]] {
+        let mut t = T::parked("Gate B1");
+        for p in [&GATES[..], &CHANGE, &["Reposition here [North Pier | Gate B1 ]"]] {
             assert_eq!(t.page(p), None);
             assert!(!t.off());
         }
         // The page that is there when it leaves the gate counts; an old one
         // does not.
         t.page(&[]);
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(!t.off());
-        let mut t = T::new();
-        t.hd(Some("EHAM"), Some("Gate H1"));
+        let mut t = T::parked("Gate B1");
         t.page(&CHANGE);
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
     }
 
@@ -451,55 +661,89 @@ mod tests {
         // It passes gates on the way in: a page then counts, and what was
         // hands off stays it.
         let mut t = T::taxiing();
-        t.hd(Some("EHAM"), Some("Gate H1"));
+        t.hd(A, Some("Gate B1"));
         assert!(t.page(&GATES).is_some());
         assert!(t.off());
-        t.hd(Some("EHAM"), None);
-        t.hd(Some("EHAM"), Some("Gate H2"));
+        t.hd(A, None);
+        t.hd(A, Some("Gate B2"));
         t.pass(19_000);
         assert!(t.off());
         // It stands: GSX's own guards hold.
         t.pass(2_000);
         assert!(!t.off());
         // A moment without a gate there, and it is as before again.
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
-        t.hd(Some("EHAM"), Some("Gate H2"));
-        t.hd(Some("EHAM"), Some("Gate H2"));
+        t.hd(A, Some("Gate B2"));
+        t.hd(A, Some("Gate B2"));
         t.pass(21_000);
         assert!(!t.off());
         // Pages at a gate where it stands do not count.
         let mut t = T::taxiing();
-        t.hd(Some("EHAM"), Some("Gate H2"));
+        t.hd(A, Some("Gate B2"));
         t.pass(21_000);
         t.page(&GATES);
         t.page(&[]);
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
+        assert!(!t.off());
+    }
+
+    #[test]
+    fn several_gates_in_a_row_are_not_one_it_stands_at() {
+        let mut t = T::taxiing();
+        t.page(&GATES);
+        for g in ["Gate B1", "Gate B2", "Gate B6", "Gate B16"] {
+            t.hd(A, Some(g));
+            t.pass(8_000);
+            assert!(t.off(), "{g}");
+        }
+        // A page there counts, too.
+        let mut t = T::taxiing();
+        for g in ["Gate B1", "Gate B2", "Gate B6"] {
+            t.hd(A, Some(g));
+            t.pass(15_000);
+        }
+        assert!(t.page(&GATES).is_some());
+        // The same at another airport is another one.
+        let mut t = T::taxiing();
+        t.hd(A, Some("Gate B1"));
+        t.pass(15_000);
+        t.hd(B, Some("Gate B1"));
+        t.pass(15_000);
+        assert!(t.page(&GATES).is_some());
+        // Parked it stays, also when it is towed to another one.
+        let mut t = T::parked("Gate B1");
+        t.hd(A, Some("Gate B2"));
+        assert!(!t.off());
+        // Also the first gate GSX has.
+        let mut t = T::new();
+        t.hd(A, Some("Gate B1"));
+        assert!(t.page(&GATES).is_some());
+        assert!(t.off());
+        t.pass(20_000);
         assert!(!t.off());
     }
 
     #[test]
     fn another_airport_or_none_ends_it() {
-        for other in [None, Some("EDDF")] {
+        for other in [None, B] {
             let mut t = T::taxiing();
             t.page(&GATES);
-            t.page(&[]);
             t.hd(other, None);
             assert!(!t.off(), "{other:?}");
             t.pass(FLICK.as_millis() as u64);
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
             assert!(!t.off(), "{other:?}");
             // For a moment it does not.
             let mut t = T::taxiing();
             t.page(&GATES);
-            t.page(&[]);
             t.hd(other, None);
             t.pass(5_000);
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
             assert!(t.off(), "{other:?}");
             t.hd(other, None);
             t.pass(5_000);
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
             assert!(t.off(), "each time anew, {other:?}");
         }
         // GSX's whole handlerData away for a moment.
@@ -507,13 +751,12 @@ mod tests {
         t.page(&GATES);
         t.put(&json!({"type":"patch","path":"/handlerData","value":null}));
         assert!(!t.off());
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
         // At the other one it is hands off by itself.
         let mut t = T::taxiing();
         t.page(&GATES);
-        t.page(&[]);
-        t.hd(Some("EDDF"), None);
+        t.hd(B, None);
         assert!(t.page(&GATES).is_some());
         assert!(t.off());
     }
@@ -522,82 +765,261 @@ mod tests {
     fn a_gsx_that_stops_ends_it() {
         let mut t = T::taxiing();
         t.page(&GATES);
-        t.hands.stopped();
+        t.stop();
         assert!(!t.off());
-        t.st.clear();
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(!t.off(), "all of the new one was seen");
         // Found not running on a new socket is the same.
         let mut t = T::taxiing();
         t.page(&GATES);
-        t.hands.connected(false);
-        t.st.clear();
-        t.hd(Some("EHAM"), None);
+        t.drop();
+        t.connect(false);
+        t.hd(A, None);
         assert!(!t.off());
     }
 
     #[test]
     fn a_new_socket_to_a_gsx_that_ran_knows_nothing_of_before() {
-        let fresh = || {
-            let mut t = T::new();
-            t.hands = Hands::default();
-            t.hands.connected(true);
-            t
-        };
+        let fresh = || T::connected(true);
         let mut t = fresh();
-        assert_eq!(t.hd(Some("EHAM"), None), Some(UNKNOWN));
+        assert_eq!(t.hd(A, None), Some(UNKNOWN));
         assert!(t.off());
-        t.hd(Some("EDDF"), None);
+        t.hd(B, None);
         assert!(!t.off(), "until the airport changes");
         // In a snapshot too, and not before there is handlerData.
         let mut t = fresh();
         t.put(&json!({"type":"snapshot","services":[]}));
         assert!(!t.off());
-        assert!(t
-            .put(&json!({"type":"snapshot","handlerData":hd(Some("EHAM"), None)}))
-            .is_some());
+        assert!(t.put(&json!({"type":"snapshot","handlerData":hd(A, None)})).is_some());
         assert!(t.off());
-        // With a gate, or without an airport, it is known.
-        let mut t = fresh();
-        t.hd(Some("EHAM"), Some("Gate H1"));
-        t.hd(Some("EHAM"), None);
-        assert!(!t.off());
+        // Without an airport, it is known.
         let mut t = fresh();
         t.hd(None, None);
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(!t.off());
         // Only the first time.
         let mut t = fresh();
-        t.hd(Some("EHAM"), None);
-        t.hd(Some("EHAM"), None);
-        t.hd(Some("EDDF"), None);
+        t.hd(A, None);
+        t.hd(A, None);
+        t.hd(B, None);
         assert!(!t.off());
     }
 
     #[test]
-    fn a_dropped_socket_does_not_lose_it() {
-        let mut t = T::taxiing();
-        t.page(&GATES);
-        t.page(&[]);
-        t.hands.connected(true);
-        t.st.clear();
-        assert_eq!(t.hd(Some("EHAM"), None), None, "said before");
-        assert_eq!(t.hands.off(t.at()), Some(CHOOSES));
-        // Nor before the first data, and not by a gate it passes then.
-        let mut t = T::taxiing();
-        t.page(&GATES);
-        t.hands.connected(true);
-        t.hd(Some("EHAM"), Some("Gate H1"));
+    fn a_new_socket_at_a_gate_knows_after_a_while_whether_it_is_parked() {
+        // It started while passing a gate.
+        let mut t = T::connected(true);
+        assert_eq!(t.hd(A, Some("Gate B1")), None);
+        assert_eq!(t.why(), Some(UNKNOWN));
+        t.pass(5_000);
+        assert_eq!(t.hd(A, Some("Gate B2")), None);
+        t.pass(5_000);
+        assert_eq!(t.why(), Some(UNKNOWN));
+        assert_eq!(t.hd(A, None), Some(UNKNOWN));
+        assert_eq!(t.why(), Some(UNKNOWN));
+        assert_eq!(t.hd(A, None), None);
+        // Parked it was parked all the time.
+        let mut t = T::connected(true);
+        t.hd(A, Some("Gate B1"));
+        t.pass(19_000);
         assert!(t.off());
-        // Our own gate is not forgotten by it either.
-        let mut t = T::taxiing();
-        let p = t.st.parkings()[2].clone();
-        t.hands.answered_ok("EHAM", &p);
-        t.hands.connected(true);
-        t.hd(Some("EHAM"), Some("Gate H1"));
-        t.hd(Some("EHAM"), None);
-        t.page(&CHANGE);
+        t.hd(A, Some("Gate B1"));
+        assert!(t.off());
+        t.pass(1_000);
         assert!(!t.off());
+        assert_eq!(t.hd(A, None), None);
+        assert!(!t.off(), "also when it leaves");
+        // Where it came to park later, the same.
+        let mut t = T::connected(true);
+        t.hd(A, None);
+        t.hd(A, Some("Gate B1"));
+        t.pass(20_000);
+        t.hd(A, None);
+        assert!(!t.off());
+        // But not what it knew the pilot chose.
+        let mut t = T::connected(true);
+        t.hd(A, None);
+        t.hd(A, Some("Gate B1"));
+        t.pass(20_000);
+        t.redial(60_000);
+        t.hd(A, Some("Gate B1"));
+        assert!(t.page(&GATES).is_some());
+        assert_eq!(t.why(), Some(CHOOSES));
+        t.pass(20_000);
+        t.hd(A, None);
+        assert_eq!(t.why(), Some(CHOOSES));
+        // Nor what it sees while it does not know.
+        let mut t = T::connected(true);
+        t.hd(A, None);
+        assert_eq!(t.page(&GATES), None, "said before");
+        assert_eq!(t.why(), Some(CHOOSES));
+        t.hd(A, Some("Gate B1"));
+        t.pass(20_000);
+        t.hd(A, None);
+        assert_eq!(t.why(), Some(CHOOSES));
+        // None for a moment does not make it known, another airport does.
+        let mut t = T::connected(true);
+        t.hd(A, Some("Gate B1"));
+        t.hd(None, None);
+        t.hd(A, Some("Gate B1"));
+        assert!(t.off());
+        t.hd(B, Some("Gate B1"));
+        assert!(!t.off());
+        t.hd(B, None);
+        assert!(!t.off());
+        // A GSX that stops has nothing to know.
+        let mut t = T::connected(true);
+        t.hd(A, Some("Gate B1"));
+        t.stop();
+        t.hd(A, Some("Gate B1"));
+        assert!(!t.off());
+    }
+
+    #[test]
+    fn a_new_socket_begins_anew_at_a_gate_it_was_at() {
+        // It may have passed others meanwhile.
+        for gap in [1_000, 60_000] {
+            let mut t = T::taxiing();
+            t.page(&GATES);
+            t.page(&[]);
+            t.hd(A, Some("Gate B1"));
+            t.pass(15_000);
+            t.redial(gap);
+            t.hd(A, Some("Gate B1"));
+            t.pass(15_000);
+            assert!(t.off(), "{gap}");
+            t.pass(5_000);
+            assert!(!t.off(), "{gap}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_socket_does_not_lose_it() {
+        for gap in [1_000, 600_000] {
+            let mut t = T::taxiing();
+            t.page(&GATES);
+            t.page(&[]);
+            t.redial(gap);
+            assert_eq!(t.hd(A, None), None, "said before");
+            assert_eq!(t.why(), Some(CHOOSES));
+            // Nor before the first data, and not by a gate it passes then.
+            let mut t = T::taxiing();
+            t.page(&GATES);
+            t.redial(gap);
+            assert!(t.off());
+            t.hd(A, Some("Gate B1"));
+            assert!(t.off());
+            // Our own gate is not forgotten by it either.
+            let mut t = T::parked("Gate B1");
+            t.ours("Gate B6");
+            t.redial(gap);
+            t.hd(A, Some("Gate B1"));
+            t.pass(20_000);
+            t.hd(A, None);
+            t.page(&CHANGE);
+            assert!(!t.off());
+        }
+    }
+
+    #[test]
+    fn a_short_gap_at_the_same_airport_keeps_what_it_knew() {
+        for (gap, kept) in [(2_000, true), (29_900, true), (30_100, false), (600_000, false)] {
+            let mut t = T::taxiing();
+            t.redial(gap);
+            assert_eq!(t.hd(A, None).is_none(), kept, "{gap}");
+            assert_eq!(!t.off(), kept, "{gap}");
+            // Passing a gate, too.
+            let mut t = T::taxiing();
+            t.redial(gap);
+            t.hd(A, Some("Gate B1"));
+            assert_eq!(!t.off(), kept, "{gap}");
+        }
+        // What counts is until GSX said where it is.
+        let mut t = T::taxiing();
+        t.redial(2_000);
+        t.pass(29_000);
+        t.hd(A, None);
+        assert!(t.off());
+        // Another airport, or one it did not have.
+        let mut t = T::taxiing();
+        t.redial(2_000);
+        t.hd(B, None);
+        assert!(t.off());
+        let mut t = T::taxiing();
+        t.hd(None, None);
+        t.redial(2_000);
+        t.hd(A, None);
+        assert!(t.off());
+        // Nothing was known of it: a Connector that starts, and one whose
+        // socket dropped before GSX said anything.
+        let mut t = T::connected(true);
+        t.redial(2_000);
+        t.hd(A, None);
+        assert!(t.off());
+        let mut t = T::taxiing();
+        t.redial(20_000);
+        t.redial(20_000);
+        t.hd(A, None);
+        assert!(t.off(), "both gaps together");
+        // It knew that it did not know.
+        let mut t = T::connected(true);
+        t.hd(A, None);
+        t.redial(2_000);
+        t.hd(A, None);
+        assert!(t.off());
+        let mut t = T::connected(true);
+        t.hd(A, Some("Gate B1"));
+        t.redial(2_000);
+        t.hd(A, Some("Gate B1"));
+        assert!(t.off());
+        t.hd(A, None);
+        assert!(t.off());
+        // Parked it was known already.
+        let mut t = T::connected(true);
+        t.hd(A, Some("Gate B1"));
+        t.pass(20_000);
+        t.redial(2_000);
+        t.hd(A, None);
+        assert!(!t.off());
+        // One after the other.
+        let mut t = T::taxiing();
+        for _ in 0..5 {
+            t.redial(20_000);
+            t.hd(A, None);
+        }
+        assert!(!t.off());
+    }
+
+    #[test]
+    fn a_gsx_that_restarts_with_its_socket_is_known_as_after_a_short_gap() {
+        for (gap, kept) in [(20_000, true), (40_000, false)] {
+            let mut t = T::taxiing();
+            t.page(&GATES);
+            t.stop();
+            t.redial(gap);
+            t.hd(A, None);
+            assert_eq!(!t.off(), kept, "{gap}");
+        }
+    }
+
+    #[test]
+    fn a_socket_of_before_says_nothing_of_this_one() {
+        let mut t = T::taxiing();
+        let old = t.socket;
+        t.redial(60_000);
+        t.hands.disconnected(old, t.at());
+        t.hd(A, None);
+        assert!(t.off());
+        let mut t = T::taxiing();
+        let old = t.socket;
+        t.redial(1_000);
+        t.hd(A, None);
+        t.drop();
+        t.pass(60_000);
+        t.hands.disconnected(old, t.at());
+        t.connect(true);
+        t.hd(A, None);
+        assert!(t.off());
     }
 
     #[test]
@@ -605,71 +1027,188 @@ mod tests {
         let mut t = T::new();
         t.page(&GATES);
         assert!(!t.off());
-        assert!(t.hd(Some("EHAM"), None).is_some());
+        assert!(t.hd(A, None).is_some());
         // Also when the menu is closed since, or other pages came.
         let mut t = T::new();
         t.page(&GATES);
         t.page(&FOLLOW);
         t.page(&[]);
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
         let mut t = T::new();
         t.page(&AREAS);
-        t.hd(Some("EHAM"), None);
+        t.page(&AIRPORTS);
+        t.hd(A, None);
         assert!(!t.off());
         // Judged once; parked it does not count.
         let mut t = T::new();
         t.page(&GATES);
         t.page(&[]);
-        t.hd(Some("EHAM"), Some("Gate H1"));
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
+        t.hd(B, None);
         assert!(!t.off());
         // An airport that has no parkings yet.
+        let bare = json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XAAA"}}});
         let mut t = T::new();
-        t.put(&json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"EHAM"}}}));
+        t.put(&bare);
         t.page(&GATES);
         t.page(&[]);
         assert!(!t.off());
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
-        // A few of them are kept, and the page that is shown always.
+        // GSX stopped in between.
         let mut t = T::new();
         t.page(&GATES);
-        for _ in 0..UNJUDGED_MAX {
+        t.stop();
+        t.hd(A, None);
+        assert!(!t.off());
+        // What cannot name a gate pushes nothing out, however often it comes.
+        let mut t = T::new();
+        t.page(&GATES);
+        for _ in 0..20_000 {
             t.page(&FOLLOW);
             t.page(&AREAS);
         }
         t.page(&[]);
-        t.hd(Some("EHAM"), None);
-        assert!(!t.off());
-        assert!(t.hands.unjudged.is_empty());
-        // GSX stopped in between.
-        let mut t = T::new();
-        t.page(&GATES);
-        t.hands.stopped();
-        t.hd(Some("EHAM"), None);
-        assert!(!t.off());
+        assert!(t.hands.lines.len() < 10, "{}", t.hands.lines.len());
+        t.hd(A, None);
+        assert!(t.off());
+        assert!(t.hands.lines.is_empty());
     }
 
     #[test]
-    fn a_page_of_the_next_airport_is_judged_by_its_parkings() {
+    fn an_airport_list_whose_distances_change_pushes_nothing_out() {
+        for chosen in [true, false] {
+            let mut t = T::new();
+            if chosen {
+                t.page(&GATES);
+            }
+            for n in 0..3_000 {
+                let near = format!("XAAA Anytown at {}.{:02} nm", n / 100, n % 100);
+                let far = format!("XBBB Elsewhere at {},{} nm [PLANNED]", 400 + n / 10, n % 10);
+                t.page(&[&near, &far]);
+            }
+            t.page(&[]);
+            assert!(t.hands.lines.len() < 10, "{:?}", t.hands.lines);
+            t.hd(A, None);
+            assert_eq!(t.off(), chosen);
+        }
+        // A gate that has such a number is found by it all the same.
+        for before in [true, false] {
+            let mut t = T::new();
+            let list = json!([{"uiGateName":"Stand 10.1","uiName":"West | Stand 10.1"}]);
+            let hd = json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XAAA","parkings":list}}});
+            let page = if before {
+                "Stand 10.1 - Medium"
+            } else {
+                "Change [West | Stand 10.1]"
+            };
+            t.page(&[page]);
+            t.page(&["Stand 1 - Medium", "Change [West | Stand 1]"]);
+            t.put(&hd);
+            assert!(t.off(), "{page}");
+        }
+    }
+
+    #[test]
+    fn our_own_gate_is_told_from_one_with_another_decimal() {
+        let list = json!([{"uiGateName":"Stand 10.1"},{"uiGateName":"Stand 10.2"}]);
+        for (named, ours) in [("Stand 10.1", true), ("Stand 10.2", false)] {
+            let mut t = T::new();
+            let v = json!({"airport":{"icao":"XAAA","parkings":list}});
+            t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
+            t.ours("Stand 10.1");
+            t.page(&[&format!("Change [{named}]")]);
+            assert_eq!(!t.off(), ours, "{named}");
+        }
+    }
+
+    #[test]
+    fn more_lines_than_are_kept_count_as_a_choice() {
+        let mut t = T::new();
+        for n in 0..LINES_MAX {
+            t.page(&[&format!("Line {n}")]);
+        }
+        t.page(&[]);
+        assert_eq!(t.hands.lines.len(), LINES_MAX);
+        let full = |mut t: T| {
+            t.hd(A, None);
+            t.off()
+        };
+        assert!(!full(t));
+        let mut t = T::new();
+        for n in 0..LINES_MAX + 50 {
+            t.page(&[&format!("Line {n}")]);
+        }
+        t.page(&[]);
+        assert_eq!(t.hands.lines.len(), LINES_MAX);
+        t.hd(A, None);
+        assert!(t.off());
+        t.hd(B, None);
+        assert!(!t.off(), "that was all of it");
+    }
+
+    #[test]
+    fn a_page_of_one_airport_never_judges_another() {
+        // Shown at the departure gate and never closed.
+        let mut t = T::parked("Gate B1");
+        t.page(&GATES);
+        t.hd(None, None);
+        t.pass(60_000);
+        assert_eq!(t.hd(B, None), None);
+        assert!(!t.off());
+        let mut t = T::parked("Gate B1");
+        t.page(&GATES);
+        t.hd(B, None);
+        assert!(!t.off());
+        // Taxiing there it was judged where it was shown, even when the
+        // gates are called as those of the next.
         let mut t = T::taxiing();
         let there = json!([{"uiGateName":"Stand 7"}]);
         assert_eq!(t.page(&["Stand 7 - Medium"]), None);
-        let v = json!({"airport":{"icao":"EDDF","parkings":there}});
-        assert!(t
-            .put(&json!({"type":"patch","path":"/handlerData","value":v}))
-            .is_some());
-        assert!(t.off());
+        let v = json!({"airport":{"icao":"XBBB","parkings":there}});
+        t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
+        assert!(!t.off());
+        // Nor one of an airport that had no parkings.
+        let mut t = T::new();
+        t.put(&json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XAAA"}}}));
+        t.page(&GATES);
+        t.hd(B, None);
+        assert!(!t.off());
+        // Shown while there was none it is of the next.
+        let mut t = T::taxiing();
+        t.hd(None, None);
+        t.page(&GATES);
+        t.page(&[]);
+        assert!(t.hd(B, None).is_some());
+        let mut t = T::taxiing();
+        t.hd(None, None);
+        t.page(&GATES);
+        t.hd(None, None);
+        assert!(t.hd(B, None).is_some());
+    }
+
+    #[test]
+    fn a_page_of_before_a_long_gap_does_not_count() {
+        for (gap, counts) in [(2_000, true), (60_000, false)] {
+            let mut t = T::new();
+            t.hd(None, None);
+            t.page(&GATES);
+            t.page(&[]);
+            t.redial(gap);
+            t.hd(None, None);
+            t.hd(A, None);
+            assert_eq!(t.off(), counts, "{gap}");
+        }
     }
 
     #[test]
     fn a_parking_without_a_gate_name_is_no_entry() {
         let mut t = T::new();
         let nameless = json!([{"uiName":"North | Apron"}, {"uiGateName":"Stand 1"}]);
-        let v = json!({"airport":{"icao":"EHAM","parkings":nameless}});
+        let v = json!({"airport":{"icao":"XAAA","parkings":nameless}});
         t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
-        t.page(&["\u{2191} Back", "", " - "]);
+        t.page(&["\u{2191} Back", "", " - ", "1", " 1 - "]);
         assert!(!t.off());
         t.page(&["Change [North | Apron]"]);
         assert!(t.off());
@@ -677,12 +1216,11 @@ mod tests {
 
     #[test]
     fn what_was_shown_before_the_socket_dropped_is_not_shown_after_it() {
-        let mut t = T::new();
-        t.hd(Some("EHAM"), Some("Gate H1"));
+        let mut t = T::parked("Gate B1");
         t.page(&GATES);
-        t.hands.connected(true);
-        t.hd(Some("EHAM"), Some("Gate H1"));
-        t.hd(Some("EHAM"), None);
+        t.redial(1_000);
+        t.hd(A, Some("Gate B1"));
+        t.hd(A, None);
         assert!(!t.off());
     }
 
@@ -690,11 +1228,10 @@ mod tests {
     fn our_gate_is_forgotten_with_the_airport() {
         for (away, ours) in [(5_000, true), (FLICK.as_millis() as u64, false)] {
             let mut t = T::taxiing();
-            let p = t.st.parkings()[2].clone();
-            t.hands.answered_ok("EHAM", &p);
+            t.ours("Gate B6");
             t.hd(None, None);
             t.pass(away);
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
             t.page(&CHANGE);
             assert_eq!(!t.off(), ours, "{away}");
         }
@@ -706,23 +1243,19 @@ mod tests {
         let v = json!({"airport":{"parkings":parkings()}});
         t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
         t.page(&GATES);
-        // Closed, again and again: that is no page.
-        for _ in 0..2 * UNJUDGED_MAX {
-            t.page(&[]);
-        }
+        t.page(&[]);
         assert!(!t.off());
-        t.hd(Some("EHAM"), None);
+        t.hd(A, None);
         assert!(t.off());
     }
 
     #[test]
     fn a_menu_that_is_gone_is_no_page() {
         for gone in [json!(null), json!({"entries":[]})] {
-            let mut t = T::new();
-            t.hd(Some("EHAM"), Some("Gate H1"));
+            let mut t = T::parked("Gate B1");
             t.page(&GATES);
             t.put(&json!({"type":"patch","path":"/menu","value":gone}));
-            t.hd(Some("EHAM"), None);
+            t.hd(A, None);
             assert!(!t.off(), "{gone}");
         }
     }

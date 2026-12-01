@@ -243,11 +243,13 @@ async fn rig_with(timing: GsxTiming, couatl: Option<bool>, refuse: usize) -> Rig
     }
 }
 
-/// The shipping timing, but a GSX that starts or stops is posted at once.
+/// The shipping timing, but a GSX that starts or stops is posted at once, and
+/// a gate GSX names is where the aircraft is parked.
 fn no_settle() -> GsxTiming {
     GsxTiming {
         settle: Duration::ZERO,
         flip_hold: Duration::ZERO,
+        gate_stands: Duration::ZERO,
         ..GsxTiming::default()
     }
 }
@@ -1347,7 +1349,7 @@ async fn the_log_says_which_identifiers_there_were_and_why_gsx_was_not_asked() {
     r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
     r.last_is("c1", true, None).await;
     let want =
-        "gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: 284 parkings; bglName absent; number absent".to_string();
+        "gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: 284 parkings; bglName absent; bglName from customizedParkings absent; number absent".to_string();
     assert_eq!(fixtures::logged()[0], want);
     for (gate, code) in [("Gate 16", "ambiguous"), ("Gate XX", "unknown_gate")] {
         r.cmd("c2", "gsx.gate", json!({ "gate": gate })).await;
@@ -1532,12 +1534,28 @@ async fn a_completion_between_two_tries_is_not_lost() {
     }
 }
 
-/// handlerData of the recording's airport, or another, with no gate.
+const AT: &str = "XAAA";
+const NEXT: &str = "XBBB";
+
+/// handlerData of this airport and its gates B1 to B3, at the gate or none.
+fn at(icao: Option<&str>, gate: Option<&str>) -> Value {
+    let parking = |n: u32| json!({"uiGateName":format!(" Gate B{n} "),"uiName":format!("North Pier | Gate B{n} ")});
+    let list: Vec<Value> = (1..=3).map(parking).collect();
+    let airport = icao.map(|i| json!({"icao":i,"parkings":list}));
+    let gate = gate.map(|g| json!({"uiGateName":format!(" {g} ")}));
+    json!({"v":1,"type":"patch","path":"/handlerData","value":{"airport":airport,"gate":gate}})
+}
+
 fn taxiing(icao: &str) -> Value {
-    let mut hd = fixtures::board().handler_data();
-    hd["value"]["gate"] = json!(null);
-    hd["value"]["airport"]["icao"] = json!(icao);
-    hd
+    at(Some(icao), None)
+}
+
+fn parked(icao: &str, gate: &str) -> Value {
+    at(Some(icao), Some(gate))
+}
+
+fn services() -> Value {
+    json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Boarding","stateRaw":1}]})
 }
 
 fn page(entries: &[&str]) -> Value {
@@ -1545,33 +1563,50 @@ fn page(entries: &[&str]) -> Value {
 }
 
 fn gate_list() -> Value {
-    page(&[" Gate H1  - Medium ", " Gate H2  - Medium ", "\u{2191} Back"])
+    page(&[" Gate B1  - Medium ", " Gate B2  - Medium ", "\u{2191} Back"])
 }
 
 fn area_list() -> Value {
-    page(&["Select from Map", "Search parking...", "H-Pier \t(7 suitable parkings)"])
+    page(&[
+        "Select from Map",
+        "Search parking...",
+        "North Pier \t(3 suitable parkings)",
+    ])
 }
 
-const CHANGE_H2: &str = "Change Facility [H-Pier | Gate H2 ]";
+const CHANGE_B2: &str = "Change Facility [North Pier | Gate B2 ]";
 
-/// A rig that saw GSX start, at EHAM with no gate.
-async fn on_the_way_in() -> Rig {
-    let mut r = rig().await;
+/// A rig with the time it stands at a gate as it ships.
+async fn hands_rig() -> Rig {
+    let timing = GsxTiming {
+        gate_stands: GsxTiming::default().gate_stands,
+        ..no_settle()
+    };
+    rig_with(timing, None, usize::MAX).await
+}
+
+/// One that saw GSX start, with this handlerData.
+async fn from_the_start(hd: &Value) -> Rig {
+    let mut r = hands_rig().await;
     r.connect(false, None).await;
     r.send(&engine(true)).await;
-    let services = json!({"v":1,"type":"patch","path":"/services","value":[{"id":"Boarding","stateRaw":1}]});
-    r.send(&services).await;
-    r.send(&taxiing("EHAM")).await;
+    r.send(&services()).await;
+    r.send(hd).await;
     fixtures::capture_log();
     r
 }
 
+/// One that saw GSX start, at XAAA with no gate.
+async fn on_the_way_in() -> Rig {
+    from_the_start(&taxiing(AT)).await
+}
+
 impl Rig {
-    /// Asks for H2 and says whether GSX was asked; when not, it is
+    /// Asks for B2 and says whether GSX was asked; when not, it is
     /// `already_selected`.
     async fn asks(&mut self, id: &str) -> bool {
         let before = self.commands().len();
-        self.cmd(id, "gsx.gate", json!({"gate":"Gate H2"})).await;
+        self.cmd(id, "gsx.gate", json!({"gate":"Gate B2"})).await;
         self.until("the result", |r| r.feed().is_some() && r.block()["last"]["id"] == id)
             .await;
         let asked = self.commands().len() > before;
@@ -1584,6 +1619,29 @@ impl Rig {
         assert_eq!(*last, want);
         asked
     }
+
+    /// The Connector's next connection, after `secs` at the least, to a GSX
+    /// that runs or not; what it then sends is this.
+    async fn again(&mut self, secs: u64, running: bool, data: &[Value]) {
+        self.brain.lock().unwrap().snapshot = None;
+        let before = self.count("subscribe");
+        self.pass(secs).await;
+        // What it dialled meanwhile got no hello and is given up.
+        while self.conns.try_recv().is_ok() {}
+        self.accept_within(40).await;
+        self.raw(Message::text(hello(running).to_string()));
+        self.until("the subscription", |r| r.count("subscribe") > before).await;
+        self.settle().await;
+        for m in data {
+            self.send(m).await;
+        }
+    }
+
+    /// The socket drops and GSX runs on.
+    async fn redial(&mut self, secs: u64, hd: &Value) {
+        self.close().await;
+        self.again(secs, true, &[services(), hd.clone()]).await;
+    }
 }
 
 fn hands_lines() -> Vec<String> {
@@ -1594,7 +1652,7 @@ fn hands_lines() -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn a_gate_the_pilot_chooses_is_not_overridden() {
     let mut r = on_the_way_in().await;
-    for p in [page(&["EHAM Amsterdam Schiphol at 0.36 nm"]), area_list(), page(&[])] {
+    for p in [page(&["XAAA Anytown at 0.50 nm"]), area_list(), page(&[])] {
         r.send(&p).await;
     }
     assert!(r.asks("c1").await, "GSX opens these by itself");
@@ -1603,26 +1661,20 @@ async fn a_gate_the_pilot_chooses_is_not_overridden() {
     r.send(&page(&[])).await;
     assert!(!r.asks("c3").await);
     let why = "the pilot chooses a gate in GSX's menu";
-    let of = |l: &[String]| l.to_vec();
-    assert_eq!(
-        of(&hands_lines()),
-        [
-            format!("gsx: hands off at EHAM: {why}"),
-            format!("gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: GSX not asked (already_selected): {why}"),
-            format!("gsx: gsx.gate \"Gate H2\" at EHAM, on the ground: GSX not asked (already_selected): {why}"),
-        ]
-    );
+    let asked = format!("gsx: gsx.gate \"Gate B2\" at XAAA, on the ground: GSX not asked (already_selected): {why}");
+    let off = format!("gsx: hands off at XAAA: {why}");
+    assert_eq!(hands_lines(), [off, asked.clone(), asked]);
     // SimBrief is something else.
     r.cmd("s1", "gsx.simbrief", json!({})).await;
     r.last_is("s1", true, None).await;
     // Parked, as before.
-    let f = fixtures::board();
-    r.send(&f.handler_data()).await;
+    r.send(&parked(AT, "Gate B1")).await;
+    assert!(!r.asks("c4").await);
     r.pass(21).await;
-    assert!(r.asks("c4").await);
-    // Another airport.
-    r.send(&taxiing("EDDF")).await;
     assert!(r.asks("c5").await);
+    // Another airport.
+    r.send(&taxiing(NEXT)).await;
+    assert!(r.asks("c6").await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1632,8 +1684,8 @@ async fn a_page_in_a_snapshot_counts_too() {
     r.send(&json!({"v":1,"type":"snapshot","menu":list})).await;
     assert!(!r.asks("c1").await);
     let mut r = on_the_way_in().await;
-    r.send(&taxiing("EDDF")).await;
-    let hd = taxiing("EHAM")["value"].clone();
+    r.send(&taxiing(NEXT)).await;
+    let hd = taxiing(AT)["value"].clone();
     r.send(&json!({"v":1,"type":"snapshot","menu":list,"handlerData":hd}))
         .await;
     assert!(!r.asks("c1").await);
@@ -1648,7 +1700,7 @@ async fn a_choice_between_two_tries_ends_them() {
             b.answers = VecDeque::from(vec![not_found(); 8]);
             (b.before_answer, b.after_answer) = (before, after);
         }
-        r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.cmd("c1", "gsx.gate", json!({"gate":"Gate B2"})).await;
         r.last_is("c1", false, Some("already_selected")).await;
         assert_eq!(r.gates().len(), 1);
         let log = fixtures::logged();
@@ -1663,8 +1715,11 @@ async fn a_choice_between_two_tries_ends_them() {
 async fn the_gate_gsx_took_from_us_is_no_choice_of_the_pilots() {
     for (answer, ours) in [
         (json!({"v":1,"type":"result","ok":true}), true),
-        (took(json!({"uiName":"H-Pier | Gate H2 ","gate":" Gate H2 "})), true),
-        (took(json!({"uiName":"H-Pier | Gate H3 ","gate":" Gate H3 "})), false),
+        (took(json!({"uiName":"North Pier | Gate B2 ","gate":" Gate B2 "})), true),
+        (
+            took(json!({"uiName":"North Pier | Gate B3 ","gate":" Gate B3 "})),
+            false,
+        ),
         (
             json!({"v":1,"type":"result","ok":false,"error":{"code":"assigned_to_other"}}),
             false,
@@ -1672,23 +1727,23 @@ async fn the_gate_gsx_took_from_us_is_no_choice_of_the_pilots() {
     ] {
         let mut r = on_the_way_in().await;
         r.brain.lock().unwrap().answers = VecDeque::from([answer]);
-        r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+        r.cmd("c1", "gsx.gate", json!({"gate":"Gate B2"})).await;
         r.until("the result", |r| r.block()["last"]["id"] == "c1").await;
-        r.send(&page(&[CHANGE_H2, "Request FollowMe"])).await;
+        r.send(&page(&[CHANGE_B2, "Request FollowMe"])).await;
         assert_eq!(r.asks("c2").await, ours);
-        r.send(&page(&["Change Facility [H-Pier | Gate H1 ]"])).await;
+        r.send(&page(&["Change Facility [North Pier | Gate B1 ]"])).await;
         assert!(!r.asks("c3").await);
     }
     // Found by a later identifier.
     let mut r = on_the_way_in().await;
     r.brain.lock().unwrap().answers = VecDeque::from(vec![not_found(); 4]);
     assert!(r.asks("c1").await);
-    assert_eq!(r.gates().last(), Some(&json!("Gate H 2")));
-    r.send(&page(&[CHANGE_H2])).await;
+    assert_eq!(r.gates().last(), Some(&json!("Gate B 2")));
+    r.send(&page(&[CHANGE_B2])).await;
     assert!(r.asks("c2").await);
     // The page comes with the answer.
     let mut r = on_the_way_in().await;
-    r.brain.lock().unwrap().after_answer = Some(page(&[CHANGE_H2]));
+    r.brain.lock().unwrap().after_answer = Some(page(&[CHANGE_B2]));
     assert!(r.asks("c1").await);
     assert!(r.asks("c2").await);
 }
@@ -1701,7 +1756,7 @@ async fn a_gsx_that_restarts_ends_hands_off_and_a_dropped_socket_does_not() {
         assert!(!r.asks("c1").await);
         r.send(&stop).await;
         r.send(&engine(true)).await;
-        r.send(&taxiing("EHAM")).await;
+        r.send(&taxiing(AT)).await;
         assert!(r.asks("c2").await);
     }
     // The socket drops; GSX ran on, or it starts anew.
@@ -1710,41 +1765,48 @@ async fn a_gsx_that_restarts_ends_hands_off_and_a_dropped_socket_does_not() {
         r.send(&gate_list()).await;
         r.send(&page(&[])).await;
         r.close().await;
-        r.brain.lock().unwrap().snapshot = None;
-        r.accept_within(6).await;
-        r.raw(Message::text(hello(running).to_string()));
-        r.until("the subscription", |r| r.count("subscribe") > 1).await;
-        r.settle().await;
-        if !running {
-            r.send(&engine(true)).await;
-        }
-        r.send(&taxiing("EHAM")).await;
+        let data = [services(), engine(true), taxiing(AT)];
+        r.again(0, running, &data[usize::from(running)..]).await;
         assert_eq!(r.asks("c1").await, !running, "running {running}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_connector_that_starts_next_to_a_gsx_that_runs_keeps_its_hands_off() {
-    let f = fixtures::board();
-    let mut snap = f.snapshot_at(60_000);
-    snap["handlerData"]["gate"] = json!(null);
-    fixtures::capture_log();
-    let mut r = rig().await;
-    r.connect(true, Some(snap)).await;
+    let started = |hd: Value| async move {
+        let mut r = hands_rig().await;
+        r.connect(true, None).await;
+        fixtures::capture_log();
+        r.send(&services()).await;
+        r.send(&hd).await;
+        r
+    };
+    let mut r = started(taxiing(AT)).await;
     assert!(!r.asks("c1").await);
     let lines = hands_lines();
     assert!(
-        lines[0].starts_with("gsx: hands off at EHAM: GSX ran already"),
+        lines[0].starts_with("gsx: hands off at XAAA: GSX ran already"),
         "{lines:#?}"
     );
     // Until the airport changes.
-    r.send(&taxiing("EDDF")).await;
+    r.send(&taxiing(NEXT)).await;
     assert!(r.asks("c2").await);
-    // Parked at a gate it knows.
-    let mut r = boarded(60_000).await;
-    assert!(r.asks("c1").await);
-    r.send(&taxiing("EHAM")).await;
+    // Parked at a gate it knows, after a while.
+    let mut r = started(parked(AT, "Gate B1")).await;
+    assert!(!r.asks("c1").await);
+    r.pass(21).await;
     assert!(r.asks("c2").await);
+    r.send(&taxiing(AT)).await;
+    assert!(r.asks("c3").await);
+    // Passing gates it is not.
+    let mut r = started(parked(AT, "Gate B1")).await;
+    for g in ["Gate B2", "Gate B3"] {
+        r.pass(12).await;
+        r.send(&parked(AT, g)).await;
+    }
+    assert!(!r.asks("c1").await);
+    r.send(&taxiing(AT)).await;
+    assert!(!r.asks("c2").await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1753,18 +1815,177 @@ async fn another_simulator_or_account_knows_nothing_of_before() {
     r.send(&gate_list()).await;
     r.send(&page(&[])).await;
     let _ = r.credential.send_replace(Some("snc_2".into()));
-    r.brain.lock().unwrap().snapshot = None;
     r.until("no block", |r| r.feed().is_none()).await;
-    r.accept_within(0).await;
-    r.raw(Message::text(hello(true).to_string()));
-    r.until("the subscription", |r| r.count("subscribe") > 1).await;
-    r.settle().await;
     // Its first data has no airport: all that follows is seen.
-    let mut hd = taxiing("EHAM");
-    hd["value"]["airport"] = json!(null);
-    r.send(&hd).await;
-    r.send(&taxiing("EHAM")).await;
+    r.again(0, true, &[services(), at(None, None), taxiing(AT)]).await;
     assert!(r.asks("c1").await);
+    // Nor goes it on with what it knew.
+    let mut r = on_the_way_in().await;
+    let _ = r.credential.send_replace(Some("snc_2".into()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.again(0, true, &[services(), taxiing(AT)]).await;
+    assert!(!r.asks("c1").await);
+}
+
+/// A flight until the end of its cruise: GSX started at the gate of XAAA, and
+/// since then it was at no airport for long. A list of gates was left open at
+/// the gate.
+async fn in_cruise() -> Rig {
+    let mut r = from_the_start(&parked(AT, "Gate B1")).await;
+    r.pass(60).await;
+    r.send(&gate_list()).await;
+    r.send(&taxiing(AT)).await;
+    r.send(&page(&[])).await;
+    // Pushed back; nothing is asked for at XAAA any more.
+    assert!(!r.asks("d1").await);
+    let mut r = from_the_start(&parked(AT, "Gate B1")).await;
+    r.pass(60).await;
+    r.send(&gate_list()).await;
+    r.send(&at(None, None)).await;
+    r.pass(120).await;
+    r
+}
+
+/// From final until it is parked: asked or not, and it ends at the gate.
+async fn lands(r: &mut Rig, asked: bool) {
+    assert_eq!(r.asks("f1").await, asked, "on final");
+    let airports = page(&["XBBB Elsewhere at 1.00 nm", "XCCC Far at 50.00 nm"]);
+    for (id, p) in [("l1", airports), ("l2", area_list()), ("l3", page(&[]))] {
+        r.send(&p).await;
+        assert_eq!(r.asks(id).await, asked, "what GSX opens after landing");
+    }
+    r.send(&parked(NEXT, "Gate B1")).await;
+    r.pass(8).await;
+    r.send(&parked(NEXT, "Gate B3")).await;
+    r.pass(15).await;
+    assert_eq!(r.asks("f3").await, asked, "gates it passes");
+    r.send(&taxiing(NEXT)).await;
+    r.send(&parked(NEXT, "Gate B2")).await;
+    r.pass(21).await;
+    assert!(r.asks("f4").await, "parked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_flight_is_asked_for_its_gate_on_final() {
+    let mut r = in_cruise().await;
+    r.send(&taxiing(NEXT)).await;
+    lands(&mut r, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_flight_on_which_the_pilot_chooses_is_not() {
+    let mut r = in_cruise().await;
+    r.send(&taxiing(NEXT)).await;
+    r.send(&gate_list()).await;
+    r.send(&page(&[])).await;
+    lands(&mut r, false).await;
+    // Before GSX said where it goes, and with many pages after it.
+    let mut r = in_cruise().await;
+    r.send(&gate_list()).await;
+    for _ in 0..20 {
+        r.send(&page(&["Yes", "No", "\u{2191} Back"])).await;
+        r.send(&area_list()).await;
+    }
+    r.send(&page(&[])).await;
+    r.send(&taxiing(NEXT)).await;
+    lands(&mut r, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_flight_with_a_redial_in_cruise_is_asked_for_its_gate() {
+    for secs in [0, 120] {
+        let mut r = in_cruise().await;
+        r.redial(secs, &at(None, None)).await;
+        r.pass(60).await;
+        r.send(&taxiing(NEXT)).await;
+        lands(&mut r, true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redial_on_final_is_asked_for_only_after_a_short_gap() {
+    for (secs, asked) in [(0, true), (40, false)] {
+        let mut r = in_cruise().await;
+        r.send(&taxiing(NEXT)).await;
+        r.redial(secs, &taxiing(NEXT)).await;
+        lands(&mut r, asked).await;
+    }
+    // What the pilot chose before it stays chosen.
+    let mut r = in_cruise().await;
+    r.send(&taxiing(NEXT)).await;
+    r.send(&gate_list()).await;
+    r.redial(0, &taxiing(NEXT)).await;
+    lands(&mut r, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gsx_restart_on_final_is_seen_from_its_start() {
+    // On the same socket.
+    let mut r = in_cruise().await;
+    r.send(&taxiing(NEXT)).await;
+    r.send(&gate_list()).await;
+    r.send(&engine(false)).await;
+    r.pass(60).await;
+    r.send(&engine(true)).await;
+    r.send(&services()).await;
+    r.send(&taxiing(NEXT)).await;
+    lands(&mut r, true).await;
+    // With its socket, when it is back soon or says that it starts.
+    for (secs, running, asked) in [(0, true, true), (40, true, false), (40, false, true)] {
+        let mut r = in_cruise().await;
+        r.send(&taxiing(NEXT)).await;
+        r.send(&gate_list()).await;
+        r.send(&engine(false)).await;
+        r.close().await;
+        let data = [engine(true), services(), taxiing(NEXT)];
+        r.again(secs, running, &data[usize::from(running)..]).await;
+        lands(&mut r, asked).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_or_reading_off_on_final_is_no_more_than_its_gap() {
+    for (secs, asked) in [(5, true), (40, false)] {
+        for pause in [true, false] {
+            let mut r = in_cruise().await;
+            r.send(&taxiing(NEXT)).await;
+            if pause {
+                r.sim.send_replace(SimLink::default());
+            } else {
+                r.features.send_replace(Some((true, false)));
+            }
+            r.until("no block", |r| r.feed().is_none()).await;
+            r.conn = None;
+            r.pass(secs).await;
+            r.sim.send_replace(SimLink::flying(SimKind::Msfs));
+            r.features.send_replace(Some((true, true)));
+            r.again(0, true, &[services(), taxiing(NEXT)]).await;
+            lands(&mut r, asked).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_name_of_the_profile_is_asked_and_never_that_of_another_gate() {
+    let mut r = hands_rig().await;
+    r.connect(false, None).await;
+    r.send(&engine(true)).await;
+    r.send(&services()).await;
+    let gate = |area: &str, n: &str| json!({"uiGateName":format!(" {n} "),"uiName":format!("{area} | {n} ")});
+    let entry = |t: &str| json!([{"group":1,"template":t}]);
+    let airport = json!({"icao":AT,"parkings":[gate("North", "Gate 35"), gate("East", "Gate K35")],
+        "customizedParkings":{"22":{"35":entry("North | Gate # "),"None":[]},"23":{"35":entry("East | Gate K# ")}}});
+    r.send(&json!({"v":1,"type":"patch","path":"/handlerData","value":{"airport":airport}}))
+        .await;
+    for (gate, bgl) in [("Gate K35", "Gate L 35"), ("Gate 35", "Gate K 35")] {
+        let before = r.gates().len();
+        r.brain.lock().unwrap().answers = VecDeque::from(vec![not_found(); 8]);
+        r.cmd(gate, "gsx.gate", json!({ "gate": gate })).await;
+        r.last_is(gate, false, Some("not_found")).await;
+        let asked = r.gates().split_off(before);
+        assert_eq!(asked.len(), 5, "{asked:?}");
+        assert_eq!(asked[4], bgl);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1777,7 +1998,7 @@ async fn a_menu_page_changes_nothing_else() {
         gate_list(),
         area_list(),
         page(&[]),
-        page(&[CHANGE_H2]),
+        page(&[CHANGE_B2]),
         json!({"v":1,"type":"patch","path":"/menu","value":null}),
     ] {
         r.send(&p).await;

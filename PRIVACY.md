@@ -21,7 +21,7 @@ As with any connection, SkyNexus and GitHub see your IP address. Requests to Sky
 - The relay does not store frames: they go to your open map tabs and nowhere else, and never to another account.
 - No analytics, no telemetry, no crash reports, no advertising.
 - It does not read anything from your computer except the simulator data above, GSX Pro's local remote control (and whether GSX is installed, and its port), TechLog if you switch on "Read TechLog", and its own settings.
-- Of what GSX sends, it passes on only what is listed above. While it runs it also keeps how GSX identifies the airport's gates, the status of GSX's SimBrief plan, and the lines of the menu page GSX shows (only to see that you choose a gate in it); those are not sent anywhere, and the lines are not logged. It asks GSX for two things only, when your own SkyNexus does: to prepare your gate, and to reload the SimBrief plan. The gate test (`--gsx-gate-test`), which only runs when you start it, also opens and closes GSX's menu.
+- Of what GSX sends, it passes on only what is listed above. While it runs it also keeps how GSX identifies the airport's gates, the status of GSX's SimBrief plan, and the lines of GSX's menu pages that can name a gate (only to see that you choose a gate in it); those are not sent anywhere, and the lines are not logged. It asks GSX for two things only, when your own SkyNexus does: to prepare your gate, and to reload the SimBrief plan. The gate test (`--gsx-gate-test`), which only runs when you start it, also opens and closes GSX's menu.
 
 ## What stays on your computer
 

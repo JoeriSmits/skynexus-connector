@@ -10,7 +10,7 @@ use super::msg::{Handler, Parking, Service, Simbrief, Update};
 #[derive(Debug, Default)]
 pub struct GsxState {
     services: Option<Vec<Service>>,
-    handler: Option<Handler>,
+    handler: Option<Box<Handler>>,
     simbrief: Option<Simbrief>,
 }
 
@@ -74,6 +74,10 @@ impl GsxState {
     /// The airport's parkings as GSX has them (padded).
     pub fn parkings(&self) -> &[Parking] {
         self.handler.as_ref().map_or(&[], |h| &h.parkings)
+    }
+
+    pub fn handler(&self) -> Option<&Handler> {
+        self.handler.as_deref()
     }
 
     pub fn simbrief(&self) -> Option<&Simbrief> {

@@ -91,7 +91,7 @@ pub struct Hands {
     gate: Gate,
     /// The page that is shown.
     page: Vec<String>,
-    /// Pages of an airport whose parkings are not known yet.
+    /// Pages that came before the parkings of their airport.
     unjudged: VecDeque<Vec<String>>,
     /// The first data of a socket to a GSX that ran already is still to come.
     missed: bool,
@@ -166,14 +166,14 @@ impl Hands {
         let known = self.airport.is_some() && !st.parkings().is_empty();
         if let Some(page) = menu {
             self.page = page.clone().unwrap_or_default();
-            if !known && !self.page.is_empty() {
+            if !self.page.is_empty() {
                 self.unjudged.truncate(UNJUDGED_MAX - 1);
                 self.unjudged.push_front(self.page.clone());
             }
         }
         let missed = handler && std::mem::take(&mut self.missed);
-        let unknown = missed && self.airport.is_some() && st.gate().is_none();
-        let chooses = known && (handler || menu.is_some()) && {
+        let unknown = missed && st.gate().is_none();
+        let chooses = known && {
             let before = std::mem::take(&mut self.unjudged);
             !self.at_gate(now)
                 && before
@@ -660,6 +660,58 @@ mod tests {
         assert!(t
             .put(&json!({"type":"patch","path":"/handlerData","value":v}))
             .is_some());
+        assert!(t.off());
+    }
+
+    #[test]
+    fn a_parking_without_a_gate_name_is_no_entry() {
+        let mut t = T::new();
+        let nameless = json!([{"uiName":"North | Apron"}, {"uiGateName":"Stand 1"}]);
+        let v = json!({"airport":{"icao":"EHAM","parkings":nameless}});
+        t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
+        t.page(&["\u{2191} Back", "", " - "]);
+        assert!(!t.off());
+        t.page(&["Change [North | Apron]"]);
+        assert!(t.off());
+    }
+
+    #[test]
+    fn what_was_shown_before_the_socket_dropped_is_not_shown_after_it() {
+        let mut t = T::new();
+        t.hd(Some("EHAM"), Some("Gate H1"));
+        t.page(&GATES);
+        t.hands.connected(true);
+        t.hd(Some("EHAM"), Some("Gate H1"));
+        t.hd(Some("EHAM"), None);
+        assert!(!t.off());
+    }
+
+    #[test]
+    fn our_gate_is_forgotten_with_the_airport() {
+        for (away, ours) in [(5_000, true), (FLICK.as_millis() as u64, false)] {
+            let mut t = T::taxiing();
+            let p = t.st.parkings()[2].clone();
+            t.hands.answered_ok("EHAM", &p);
+            t.hd(None, None);
+            t.pass(away);
+            t.hd(Some("EHAM"), None);
+            t.page(&CHANGE);
+            assert_eq!(!t.off(), ours, "{away}");
+        }
+    }
+
+    #[test]
+    fn parkings_without_their_airport_are_not_known() {
+        let mut t = T::new();
+        let v = json!({"airport":{"parkings":parkings()}});
+        t.put(&json!({"type":"patch","path":"/handlerData","value":v}));
+        t.page(&GATES);
+        // Closed, again and again: that is no page.
+        for _ in 0..2 * UNJUDGED_MAX {
+            t.page(&[]);
+        }
+        assert!(!t.off());
+        t.hd(Some("EHAM"), None);
         assert!(t.off());
     }
 

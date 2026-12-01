@@ -47,7 +47,9 @@
 //!   as `last`. A gate GSX does not list is `unknown_gate`, one it lists twice
 //!   `ambiguous`; nothing runs while GSX is not read or not running. A gate
 //!   GSX does not find is asked for by its next identifier, for 6 s at most;
-//!   between two tries what GSX said meanwhile goes first.
+//!   between two tries what GSX said meanwhile goes first. Where the pilot
+//!   chooses a gate in GSX it is not asked ([`super::hands`]): that outlives
+//!   the socket too, but not GSX, another sim or account.
 //! - The local log has why GSX stopped and what was last sent to it, every
 //!   try of a gate, and what became of a SimBrief reload.
 

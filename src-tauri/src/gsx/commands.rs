@@ -235,7 +235,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
     };
     let mut none = ABSENT;
     if let Some(g) = spaced {
-        let taken = says != Says::Nothing || bgl.may_be_another(&g.terminal, &g.number, i, all);
+        let taken = says != Says::Nothing || bgl.may_be_another(&g.terminal, &g.number, i);
         for v in g.forms() {
             if taken || others.iter().any(|q| answers_to(q, &v, true) || derives(q, &v)) {
                 none = NOT_UNIQUE;
@@ -1098,8 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_that_is_not_understood_blocks_what_another_could_be() {
-        let k35 = || named("East", "Gate K35");
+    fn a_rule_that_is_not_understood_blocks_the_derived_names_of_its_letter() {
         for rule in [
             entry("function"),
             json!(["f"]),
@@ -1108,30 +1107,29 @@ mod tests {
             entry("T|# #"),
         ] {
             let profile = json!({"22":{"None":rule}});
-            let names = |others: Vec<Value>| {
-                let mut list = vec![k35()];
-                list.extend(others);
-                bgl_names("Gate K35", &json!(list), &profile)
-            };
-            assert_eq!(names(vec![]), ["Gate K 35"], "{rule}");
-            assert_eq!(names(vec![named("North", "Gate 36")]), ["Gate K 35"], "{rule}");
-            for other in [
-                named("North", "Gate 35"),
-                named("North", "Stand 35B"),
-                json!({"uiGateName":"Stand X","number":35}),
-                json!({"uiGateName":"Cargo"}),
-            ] {
-                assert_eq!(names(vec![other.clone()]), [""; 0], "{rule} {other}");
+            // A function that renumbers: K 34 may be "Gate K35", and K 35 "Gate K36".
+            let others = [
+                vec![],
+                vec![named("East", "Gate K36")],
+                vec![named("North", "Gate 35")],
+                vec![json!({"uiGateName":"Cargo"})],
+            ];
+            for other in others {
+                let list = json!([vec![named("East", "Gate K35")], other.clone()].concat());
+                assert_eq!(bgl_names("Gate K35", &list, &profile), [""; 0], "{rule} {other:?}");
+                // What GSX itself calls it is still sent.
+                assert_eq!(
+                    tried_by("Gate K35", &list, &profile),
+                    ["uiGateName", "uiName"],
+                    "{rule}"
+                );
             }
             // Another letter has nothing to do with it.
             let list = json!([named("East", "Gate L35"), named("North", "Gate 35")]);
             assert_eq!(bgl_names("Gate L35", &list, &profile), ["Gate L 35"], "{rule}");
         }
-        // One of which the profile knows the name is not it.
-        let list = json!([k35(), named("North", "Gate 35")]);
-        let profile = json!({"22":{"None":entry("function")},"23":{"35":entry("North|Gate #")}});
-        assert_eq!(bgl_names("Gate K35", &list, &profile), ["Gate K 35"]);
-        // An entry is for that gate, whatever it is called.
+        // Nor is an entry, whatever that gate is called.
+        let list = json!([named("East", "Gate K35"), named("North", "Gate 35")]);
         let profile = json!({"22":{"35":entry("function")}});
         assert_eq!(bgl_names("Gate K35", &list, &profile), [""; 0]);
     }

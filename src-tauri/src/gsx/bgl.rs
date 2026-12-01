@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::commands::may_have_number;
 use super::msg::Parking;
 
 /// More than this is no profile; then nothing is known of any gate.
@@ -38,10 +37,8 @@ pub struct BglList {
     found: Vec<Found>,
     /// Letters and numbers that have an entry.
     taken: HashSet<(char, u32)>,
-    /// Letters of which an entry is not understood.
+    /// Letters of which an entry or the rule is not understood.
     vague: Vec<char>,
-    /// Letters of which the rule is not understood.
-    vague_rules: Vec<char>,
     /// An entry, or all of it, may be of any letter.
     any: bool,
 }
@@ -244,8 +241,7 @@ impl BglList {
         }
         let rules = all.rules.iter().zip(understood);
         let not = rules.filter(|(_, understood)| !understood);
-        self.vague_rules
-            .extend(not.filter_map(|((group, _), _)| letter(*group)));
+        self.vague.extend(not.filter_map(|((group, _), _)| letter(*group)));
     }
 
     /// Of the parking with this index.
@@ -261,23 +257,20 @@ impl BglList {
     }
 
     /// Whether a gate with this letter and number may be another one than the
-    /// parking with this index: by the list, or because the list is not
-    /// understood and the other may have that number.
-    pub fn may_be_another(&self, letters: &str, number: &str, i: usize, all: &[Parking]) -> bool {
+    /// parking with this index: by the list, or because what the list says of
+    /// the letter is not understood. A function may renumber its gates, so it
+    /// can be any of them.
+    pub fn may_be_another(&self, letters: &str, number: &str, i: usize) -> bool {
         let mut chars = letters.chars();
         let one = chars.next().filter(|_| chars.next().is_none());
         let (Some(l), Ok(n)) = (one.map(|c| c.to_ascii_uppercase()), number.parse()) else {
             return self.any;
         };
-        let others = || self.found.iter().enumerate().filter(|(j, _)| *j != i);
-        let is = |(_, f): (usize, &Found)| f.of.iter().any(|b| b.is(l, n));
-        let known = |f: &Found| f.of.len() == 1 && !f.unclear;
-        let may = |(j, f): (usize, &Found)| !known(f) && all.get(j).is_some_and(|q| may_be_number(q, n));
+        let mut others = self.found.iter().enumerate().filter(|(j, _)| *j != i);
         self.any
             || self.vague.contains(&l)
             || self.taken.contains(&(l, n))
-            || others().any(is)
-            || (self.vague_rules.contains(&l) && others().any(may))
+            || others.any(|(_, f)| f.of.iter().any(|b| b.is(l, n)))
     }
 
     /// Whether the text `v` is the BGL name of a parking of the list, and that
@@ -288,13 +281,6 @@ impl BglList {
         let of = others.flat_map(|(_, f)| &f.of);
         of.flat_map(Bgl::names).any(|n| n.to_lowercase() == v)
     }
-}
-
-/// Whether `p` has this number, or may have it: it says none at all.
-fn may_be_number(p: &Parking, n: u32) -> bool {
-    let digit = |s: &String| s.contains(|c: char| c.is_ascii_digit());
-    let none = p.number.is_none() && !p.gate_name.as_ref().is_some_and(digit);
-    none || may_have_number(p, n)
 }
 
 /// The entries and the rules of the list.
@@ -354,8 +340,7 @@ mod tests {
     /// Whether a gate with this letter and number may be another than the
     /// first of these.
     fn may(v: &Value, parkings: &[&str], letters: &str, number: &str) -> bool {
-        let (l, all) = list(v, parkings);
-        l.may_be_another(letters, number, 0, &all)
+        list(v, parkings).0.may_be_another(letters, number, 0)
     }
 
     #[test]
@@ -555,29 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_that_gives_no_name_may_be_any_gate_that_may_have_the_number() {
+    fn a_rule_that_gives_no_name_may_be_any_gate_of_its_letter() {
         let v = json!({"22": {"None": entry("T|Gate #§")}});
-        let other = |p: Parking| {
-            let all = [gate("E|Gate K7"), p];
-            BglList::parse(Some(&v), &all).may_be_another("K", "7", 0, &all)
-        };
-        assert!(other(gate("N|Gate 7")) && other(gate("N|Stand 7B")) && other(gate("N|Cargo")));
-        assert!(!other(gate("N|Gate 8")) && !other(gate("N7 | Gate 8")));
-        let numbered = |n| Parking {
-            number: Some(n),
-            ..gate("N|Cargo")
-        };
-        assert!(other(numbered(7)) && !other(numbered(8)));
-        // Not itself, and not one whose name is known.
-        assert!(!may(&v, &["E|Gate K7"], "K", "7"));
-        let known = json!({"22": {"None": entry("T|Gate #§")}, "23": {"7": entry("N|Gate #")}});
-        assert!(!may(&known, &["E|Gate K7", "N|Gate 7"], "K", "7"));
-        let unclear =
-            json!({"22": {"None": entry("f")}, "23": {"7": entry("N|Gate #")}, "24": {"7": entry("N|Gate #")}});
-        assert!(may(&unclear, &["E|Gate K7", "N|Gate 7"], "K", "7"));
-        let unclear =
-            json!({"22": {"None": entry("f")}, "23": {"7": entry("N|Gate #")}, "24": {"None": entry("N|Gate 7")}});
-        assert!(may(&unclear, &["E|Gate K7", "N|Gate 7"], "K", "7"));
+        for others in [vec![], vec!["N|Gate 7"], vec!["N|Gate 8"], vec!["N|Cargo"]] {
+            let all = [vec!["E|Gate K7"], others].concat();
+            assert!(may(&v, &all, "K", "7"), "{all:?}");
+            assert!(!may(&v, &all, "L", "7"), "{all:?}");
+        }
         // Understood by one of its gates: the others are not of it.
         assert!(!may(&v, &["E|Gate K7", "T|Gate 1", "N|Gate 7"], "K", "7"));
         assert!(!may(&v, &["E|Gate K7", "N|Gate 7", "T|Gate 1"], "K", "7"));
@@ -631,9 +600,9 @@ mod tests {
     #[test]
     fn it_is_bounded() {
         let many: serde_json::Map<String, Value> = (0..5_000).map(|n| (n.to_string(), entry("T|Gate #"))).collect();
-        let (l, all) = list(&json!({ "22": many }), &["T|Gate 1"]);
+        let (l, _) = list(&json!({ "22": many }), &["T|Gate 1"]);
         assert!(l.any && l.found.is_empty() && l.taken.is_empty());
-        assert!(l.may_be_another("B", "1", 0, &all));
+        assert!(l.may_be_another("B", "1", 0));
         assert_eq!(l.of(0), Says::Nothing);
     }
 }

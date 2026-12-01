@@ -1,7 +1,8 @@
-//! What GSX waits for the pilot to do (`waitConditions`: "open AFT Cargo"),
+//! What GSX waits for the pilot to do (`waitConditions`: "open the nose hold"),
 //! and since when. GSX drops such a text for a moment and gives it again, and
 //! a socket drops and comes back, so the moment it was first seen is kept
-//! here: the runner owns it, next to the latch.
+//! here: the runner owns it, next to the latch. A text that counts down is one
+//! wait, with its words of now.
 
 use std::time::Duration;
 
@@ -23,6 +24,18 @@ struct Kept {
     gone: Option<Instant>,
 }
 
+/// The text without its numbers. The name of a door ("1L") is no number:
+/// the next door is another wait.
+fn without_numbers(t: &str) -> String {
+    let word = |w: &str| {
+        let number = w.contains(|c: char| c.is_ascii_digit()) && !w.contains(char::is_uppercase);
+        let letter = |c: &char| !number || c.is_alphabetic();
+        w.chars().filter(letter).collect::<String>()
+    };
+    let words = t.split_whitespace().map(word).filter(|w| !w.is_empty());
+    words.collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Debug, Default)]
 pub struct Waits {
     /// In the order they were first seen, so the oldest first.
@@ -38,24 +51,39 @@ impl Waits {
             of.into_iter().flat_map(move |s| s.waits.iter().map(move |t| (id, t)))
         };
         let said: Vec<(&'static str, &String)> = SERVICE_IDS.into_iter().flat_map(waits).collect();
-        for k in &mut self.kept {
-            if !said.iter().any(|(id, t)| *id == k.wait.id && **t == k.wait.t) {
-                k.gone.get_or_insert(now);
-            }
-        }
         self.kept
             .retain(|k| k.gone.is_none_or(|t| now.saturating_duration_since(t) <= GAP));
-        let mut new = vec![];
-        for (id, t) in said {
-            match self.kept.iter_mut().find(|k| k.wait.id == id && k.wait.t == *t) {
-                Some(k) => k.gone = None,
+        // Which of `said` each kept one is, the same text before one that
+        // differs in its numbers only.
+        let mut is: Vec<Option<usize>> = vec![None; self.kept.len()];
+        let mut left: Vec<usize> = (0..said.len()).collect();
+        for exact in [true, false] {
+            left.retain(|n| {
+                let (id, t) = said[*n];
+                let same = |k: &Kept| {
+                    k.wait.id == id && (k.wait.t == *t || !exact && without_numbers(&k.wait.t) == without_numbers(t))
+                };
+                let at = (0..is.len()).find(|i| is[*i].is_none() && same(&self.kept[*i]));
+                at.inspect(|i| is[*i] = Some(*n)).is_none()
+            });
+        }
+        for (k, n) in self.kept.iter_mut().zip(is) {
+            match n {
+                Some(n) => {
+                    k.gone = None;
+                    k.wait.t = said[n].1.clone();
+                }
                 None => {
-                    new.push(id);
-                    let (id, t) = (id.to_string(), t.clone());
-                    let wait = GsxWait { id, t, at: epoch_ms };
-                    self.kept.push(Kept { wait, gone: None });
+                    k.gone.get_or_insert(now);
                 }
             }
+        }
+        let mut new = vec![];
+        for (id, t) in left.into_iter().map(|n| said[n]) {
+            new.push(id);
+            let (id, t) = (id.to_string(), t.clone());
+            let wait = GsxWait { id, t, at: epoch_ms };
+            self.kept.push(Kept { wait, gone: None });
         }
         new
     }
@@ -172,6 +200,53 @@ mod tests {
         );
         let got: Vec<_> = t.w.now().into_iter().map(|w| (w.id, w.at)).collect();
         assert_eq!(got, [("Boarding".to_string(), 0), ("Catering".to_string(), 1_000)]);
+    }
+
+    #[test]
+    fn a_countdown_is_one_wait_with_its_words_of_now() {
+        let texts = [
+            "hold on for 30 s",
+            "hold on for 29 s",
+            "hold on for 9s",
+            "hold on for 0:08 s",
+        ];
+        for pair in texts.windows(2) {
+            let mut t = T::new();
+            t.boards(1_000, &[pair[0]]);
+            assert_eq!(t.boards(9_000, &[pair[1]]), one(pair[1], 1_000), "{pair:?}");
+        }
+        let mut t = T::new();
+        for s in (0..60u64).rev() {
+            let text = format!("hold on for {s} s");
+            let new = t.at((60 - s) * 1_000, json!([svc("Boarding", 5, &[&text])]));
+            assert_eq!(new.len(), usize::from(s == 59), "one line in the log");
+            assert_eq!(t.said(), one(&text, 1_000));
+            assert_eq!(t.w.kept.len(), 1);
+        }
+        // Also over a flicker of 5 s at most.
+        t.boards(61_000, &[]);
+        assert_eq!(t.boards(66_000, &["hold on for 44 s"]), one("hold on for 44 s", 1_000));
+        t.boards(67_000, &[]);
+        assert_eq!(t.boards(72_001, &["hold on for 40 s"]), one("hold on for 40 s", 72_001));
+    }
+
+    #[test]
+    fn another_door_is_another_wait_and_two_that_count_are_two() {
+        let mut t = T::new();
+        t.boards(1_000, &["open 1L"]);
+        assert_eq!(t.boards(2_000, &["open 2L"]), one("open 2L", 2_000));
+        assert_eq!(t.boards(3_000, &["open 2R"]), one("open 2R", 3_000));
+        let ats = |w: Vec<(String, u64)>| w.into_iter().map(|w| w.1).collect::<Vec<_>>();
+        let mut t = T::new();
+        assert_eq!(ats(t.boards(1_000, &["trip 1", "trip 2"])), [1_000, 1_000]);
+        // The same text is the same one, whatever else counts.
+        let got = t.boards(2_000, &["trip 3", "trip 2"]);
+        assert_eq!(got, [("trip 3".to_string(), 1_000), ("trip 2".to_string(), 1_000)]);
+        let got = t.boards(3_000, &["trip 2", "trip 4", "trip 5"]);
+        assert_eq!(ats(got), [1_000, 1_000, 3_000], "a third one");
+        // Of another service it is another one.
+        t.at(4_000, json!([svc("Catering", 5, &["trip 6"])]));
+        assert_eq!(ats(t.said()), [4_000]);
     }
 
     #[test]

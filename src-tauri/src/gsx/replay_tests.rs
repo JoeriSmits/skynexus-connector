@@ -1346,6 +1346,33 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_bill_of_a_gsx_that_restarted_is_another_one_when_it_is_less() {
+    let hd = fixtures::board().handler_data();
+    let seen = |r: &Rig| r.feed().unwrap().bills.iter().map(|b| b.amt).collect::<Vec<_>>();
+    // On the same socket, and on another one that says it does not run.
+    for redial in [false, true] {
+        let mut r = boarded(60_000).await;
+        r.brain.lock().unwrap().snapshot = None;
+        r.send(&billing(20.0, 0)).await;
+        if redial {
+            r.close().await;
+            r.again(2, false, &[engine(true)]).await;
+        } else {
+            r.send(&engine(false)).await;
+            r.send(&engine(true)).await;
+        }
+        for m in [services(), hd.clone(), billing(8.0, 1)] {
+            r.send(&m).await;
+        }
+        assert_eq!(seen(&r), [10.0, 4.0], "{redial}");
+        // A socket that drops while it runs is no restart.
+        r.redial(2, &hd).await;
+        r.send(&billing(6.0, 2)).await;
+        assert_eq!(seen(&r), [10.0, 3.0], "{redial}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_log_has_the_weights_when_boarding_completes_and_the_push_starts() {
     let f = fixtures::board();
     let mut r = boarded(1_370_000).await;

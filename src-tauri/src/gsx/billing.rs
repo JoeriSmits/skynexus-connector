@@ -244,10 +244,9 @@ impl Running {
     }
 
     /// `b`, after it was gone, is this one.
-    fn is_back(&self, b: &Builder, apt: &str, now: Instant) -> bool {
+    fn is_back(&self, b: &Builder, now: Instant) -> bool {
         let soon = |t| now.saturating_duration_since(t) <= BACK_WITHIN;
-        let there = self.key.as_ref().is_none_or(|k| k.apt == apt);
-        self.gone.is_none_or(soon) && there && b.micro >= self.is.micro
+        self.gone.is_none_or(soon) && b.micro >= self.is.micro
     }
 }
 
@@ -308,7 +307,7 @@ impl Builders {
         let mut at = self.running.iter().position(|r| r.is.k == b.k);
         if let Some(i) = at {
             let r = &self.running[i];
-            let back = apt.is_none_or(|apt| r.of == Of::Elsewhere || r.gone.is_none() || r.is_back(b, apt, now));
+            let back = apt.is_none() || r.of == Of::Elsewhere || r.gone.is_none() || r.is_back(b, now);
             if !r.goes_on(b) || !back {
                 self.running.remove(i);
                 at = None;
@@ -341,10 +340,8 @@ impl Builders {
             return true;
         }
         r.gone = None;
-        if r.of == Of::Before {
-            let of = |o: &&mut Open| Some(&o.key) == r.key.as_ref();
-            self.open.iter_mut().filter(of).for_each(|o| o.goes_on = true);
-        }
+        let of = |o: &&mut Open| Some(&o.key) == r.key.as_ref();
+        self.open.iter_mut().filter(of).for_each(|o| o.goes_on = true);
         // Without an amount the last one stays.
         if b.cents > 0 || r.key.is_none() {
             r.is = b.clone();
@@ -372,12 +369,16 @@ impl Builders {
                 self.running[i].receipt = true;
                 return;
             }
-            let key = Key {
+            let mut key = Key {
                 at: r.at,
                 k: r.is.k.clone(),
                 op: self.operator(&r.is.name),
                 apt,
             };
+            // In the same moment as the one before: they are two.
+            while bills.iter().any(|b| key.is(b)) {
+                key.at += 1;
+            }
             super::receipt::put(
                 bills,
                 GsxBill {
@@ -399,6 +400,7 @@ impl Builders {
             if self.open.len() > MAX_OPEN {
                 self.open.remove(0);
             }
+            self.running[i].at = key.at;
             self.running[i].key = Some(key);
         }
         let r = &self.running[i];
@@ -1029,7 +1031,15 @@ mod tests {
             t.services(b, d);
             assert_eq!(t.makes(&[(GH, 10.0)]), [(1, 10.0)]);
         }
+        let mut t = T::new();
+        for (b, d) in [(1, 5), (1, 6), (4, 6)] {
+            t.services(b, d);
+        }
+        t.makes(&[(GH, 10.0)]);
         t.gone();
+        for b in [1, 4] {
+            t.services(b, 6);
+        }
         assert_eq!(t.makes(&[(GH, 11.0)]), [(1, 11.0)]);
     }
 
@@ -1266,6 +1276,16 @@ mod tests {
             t.receipt(GH, &number(at + 6), 3_000);
             assert_eq!(t.sent().len(), 3, "{at}");
         }
+        // Before the first bill of either, too.
+        let mut t = T::new();
+        t.now = 999;
+        t.makes(&[(GH, 10.0)]);
+        t.gone();
+        next_turnaround(&mut t);
+        t.now = 1_099;
+        t.makes(&[(GH, 20.0)]);
+        t.receipt(GH, &number(950), 1_000);
+        assert_eq!(t.sent(), [(1_000, 1.0), (1_100, 20.0)]);
         // Of two in one turnaround the last that was there then.
         for (at, of) in [(1_100, 0), (1_250, 1), (900, 1)] {
             let mut t = T::new();
@@ -1388,7 +1408,12 @@ mod tests {
         t.gone();
         t.now += 400;
         t.gone();
-        t.now += 100;
+        t.now += 300;
+        let late = t.now + 1;
+        assert_eq!(t.makes(&[(GH, 10.0)]), [(1, 10.0), (late, 10.0)]);
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        t.gone();
         assert_eq!(t.makes(&[(GH, 10.0)]), [(1, 10.0)]);
         t.now += 5_000;
         assert_eq!(t.makes(&[(GH, 9.0)]), [(1, 9.0)], "it was there all the time");
@@ -1452,6 +1477,19 @@ mod tests {
         t.airport(Some("XBBB"));
         assert_eq!(t.billing(line(10.0, "a")), [(1, 10.0)]);
         assert_eq!(t.billing(line(11.0, "a")).len(), 2);
+        // Gone there, it is.
+        let mut t = T::new();
+        t.billing(line(10.0, "a"));
+        t.airport(Some("XBBB"));
+        t.gone();
+        assert_eq!(t.billing(line(10.0, "a")).len(), 2);
+        // One that was gone and back goes on over the next turnaround too.
+        let mut t = T::new();
+        t.billing(line(10.0, "a"));
+        t.gone();
+        t.billing(line(10.0, "a"));
+        next_turnaround(&mut t);
+        assert_eq!(t.billing(line(11.0, "a")), [(1, 11.0)]);
     }
 
     #[test]

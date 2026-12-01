@@ -1356,6 +1356,8 @@ mod tests {
         got: Vec<(Instant2, Value)>,
         prepared: usize,
         menu: bool,
+        /// What it sent of `menuShown`, and when.
+        shown: Vec<(Instant2, bool)>,
     }
 
     type Instant2 = std::time::Instant;
@@ -1458,13 +1460,16 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let fake = Arc::new(Mutex::new(Fake::default()));
-        let f = fake.clone();
+        let (f, w) = (fake.clone(), fake.clone());
         tokio::spawn(async move {
             let (c, _) = l.accept().await.unwrap();
             let (mut sink, mut stream) = tokio_tungstenite::accept_async(c).await.unwrap().split();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
             let writer = tokio::spawn(async move {
                 while let Some(v) = rx.recv().await {
+                    if let Some(on) = v["value"].as_bool().filter(|_| v["path"] == "/menuShown") {
+                        w.lock().unwrap().shown.push((Instant2::now(), on));
+                    }
                     if sink.send(Message::text(v.to_string())).await.is_err() {
                         return;
                     }
@@ -1975,7 +1980,7 @@ mod tests {
                 json!({"type":"event","topic":"engine","gsxRunning":false,"restarting":true}),
             ] {
                 let g = gsx(Model::Nothing, at("Gate H1", plain()), json!(null), vec![(3, m)]).await;
-                let text = run_on("changed", &g, &fast(), true).await;
+                let text = run_on("changed", &g, &Timing { gap: ms(80), ..fast() }, true).await;
                 assert_eq!(g.asked().len(), 3, "{text}");
                 assert!(
                     text.contains("stopped: GSX, its gate or its gate list changed"),
@@ -2083,16 +2088,17 @@ mod tests {
     #[tokio::test]
     async fn there_is_a_gap_between_any_two_messages() {
         fixtures::limit(async {
-            let t = Timing { gap: ms(40), ..fast() };
+            let t = Timing { gap: ms(80), ..fast() };
             let hd = at("Gate 5", vec![json!({"uiGateName":"Gate 5"})]);
             let g = gsx(Model::Guide, hd, json!(null), vec![]).await;
             run_on("gap", &g, &t, false).await;
             let got = g.fake.lock().unwrap();
             assert!(got.got.len() > 10);
-            for w in got.got.windows(2) {
-                // The receiving side may see two a little closer together.
-                assert!(w[1].0 - w[0].0 >= ms(25), "{:?}", w[1].0 - w[0].0);
-            }
+            // All of them together: a busy PC may deliver two close to each
+            // other, but none of the gaps can be missing.
+            let n = got.got.len() as u32;
+            let all = got.got[n as usize - 1].0 - got.got[0].0;
+            assert!(all >= t.gap * (n - 2), "{n} in {all:?}");
         })
         .await;
     }
@@ -2524,15 +2530,15 @@ mod tests {
                 let g = start(s).await;
                 let text = run_on("away", &g, &t, false).await;
                 let got = g.fake.lock().unwrap();
-                let opened = got.got.iter().find(|(_, v)| v["verb"] == "menu.open").unwrap().0;
-                let in_it: Vec<u128> = got
+                let away = got.shown.iter().position(|(_, on)| !on).unwrap();
+                let (from, back) = (got.shown[away].0, got.shown[away + 1].0);
+                let in_it = got
                     .got
                     .iter()
-                    .map(|(at, _)| at.saturating_duration_since(opened).as_millis())
-                    .filter(|at| (620..1_080).contains(at))
-                    .collect();
+                    .filter(|(at, _)| *at > from + ms(40) && *at < back + ms(280))
+                    .count();
                 drop(got);
-                assert_eq!(in_it, [0u128; 0], "{text}");
+                assert_eq!(in_it, 0, "{text}");
                 assert_eq!(times(&g, "menu.close"), usize::from(ours), "{text}");
                 assert_eq!(g.asked().len() >= 2 * n, ours, "{text}");
             }

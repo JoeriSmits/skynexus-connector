@@ -65,7 +65,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
-use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
+use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings, Kept};
 use super::client::GsxClient;
 use super::commands::{
     brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, ALREADY_SELECTED, BUSY, LOG_VALUE,
@@ -77,6 +77,7 @@ use super::latch::Latch;
 use super::msg::{Msg, Simbrief};
 use super::state::GsxState;
 use super::timeline::Timeline;
+use super::waits::Waits;
 use crate::api::{ApiClient, ApiError};
 use crate::config::{credential_fingerprint, load_gsx_posted, save_gsx_posted, GsxPosted};
 use crate::frame::{Frame, SimKind};
@@ -342,6 +343,7 @@ struct Reading {
     extras: watch::Receiver<SimExtras>,
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
+    waits: Arc<Mutex<Waits>>,
     hands: Arc<Mutex<Hands>>,
     clock: Clock,
 }
@@ -368,7 +370,9 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        lock(&self.cfg.hands).disconnected(self.socket, Instant::now());
+        let now = Instant::now();
+        lock(&self.cfg.waits).pause(now);
+        lock(&self.cfg.hands).disconnected(self.socket, now);
     }
 }
 
@@ -416,6 +420,7 @@ impl Session {
             self.state.clear();
             self.next_poll = None;
             lock(&self.cfg.latch).pause();
+            lock(&self.cfg.waits).pause(Instant::now());
             lock(&self.cfg.hands).stopped();
         }
     }
@@ -515,10 +520,15 @@ impl Session {
         Ask::Nothing
     }
 
-    /// Lets the latch see the state.
+    /// Lets what is kept of GSX see the state.
     fn observe(&self) {
-        if self.shows() {
-            lock(&self.cfg.latch).observe(&self.state, Instant::now(), (self.cfg.clock)());
+        if !self.shows() {
+            return;
+        }
+        let (now, epoch_ms) = (Instant::now(), (self.cfg.clock)());
+        lock(&self.cfg.latch).observe(&self.state, now, epoch_ms);
+        for id in lock(&self.cfg.waits).observe(&self.state, now, epoch_ms) {
+            log::info!("gsx: {id} waits for the pilot");
         }
     }
 
@@ -540,8 +550,11 @@ impl Session {
         }
         let now = Instant::now();
         self.observe();
-        let done = lock(&self.cfg.latch).done();
-        let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &done);
+        let kept = Kept {
+            done: lock(&self.cfg.latch).done(),
+            waits: lock(&self.cfg.waits).now(),
+        };
+        let block = block(&self.state, &self.cfg.extras.borrow(), self.last.clone(), &kept);
         if let Some(line) = self.timeline.line(&block, now) {
             log::info!("{line}");
         }
@@ -998,6 +1011,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut known: Option<GsxCode> = None;
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
+    let waits = Arc::new(Mutex::new(Waits::default()));
     let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
@@ -1041,6 +1055,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         };
         if gone_for_good || other_account {
             lock(&latch).reset();
+            lock(&waits).reset();
             *lock(&hands) = Hands::new(t.gate_stands);
             latch_of = credential.clone();
         }
@@ -1083,6 +1098,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     extras: cfg.extras.clone(),
                                     out: out.clone(),
                                     latch: latch.clone(),
+                                    waits: waits.clone(),
                                     hands: hands.clone(),
                                     clock: cfg.clock.clone(),
                                 };

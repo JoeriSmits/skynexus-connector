@@ -70,9 +70,8 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
-    use super::super::block::{block, GsxCount};
+    use super::super::block::{block, GsxCount, Kept};
     use super::super::fixtures;
-    use super::super::latch::Done;
     use super::super::msg::Msg;
     use super::super::state::GsxState;
     use super::*;
@@ -87,7 +86,7 @@ mod tests {
             if let Msg::Update(u) = Msg::parse(&l.msg) {
                 st.apply(u);
             }
-            let b = block(&st, &SimExtras::default(), None, &Done::new());
+            let b = block(&st, &SimExtras::default(), None, &Kept::default());
             lines.extend(t.line(&b, t0 + Duration::from_millis(l.at)));
         }
         assert_eq!(lines[0], "gsx timeline Catering 4", "the first lists are no news");

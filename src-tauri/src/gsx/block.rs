@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::latch::Done;
-use super::msg::{active, Count};
+use super::msg::{active, clean, Count};
 use super::state::GsxState;
 use crate::sim::SimExtras;
 
@@ -36,7 +36,7 @@ const PARKINGS_EVERY: Duration = Duration::from_secs(60);
 const NULL_FOR: Duration = Duration::from_secs(15);
 
 /// The services the EFB knows. Anything else is dropped.
-const SERVICE_IDS: [&str; 12] = [
+pub const SERVICE_IDS: [&str; 12] = [
     "Boarding",
     "Deboarding",
     "Refueling",
@@ -88,6 +88,23 @@ pub struct GsxLast {
     pub code: Option<String>,
 }
 
+/// What a service waits for the pilot to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GsxWait {
+    pub id: String,
+    /// GSX's own words.
+    pub t: String,
+    /// Epoch ms, when it was first seen.
+    pub at: u64,
+}
+
+/// What the runner keeps of GSX for longer than GSX says it.
+#[derive(Debug, Clone, Default)]
+pub struct Kept {
+    pub done: Done,
+    pub waits: Vec<GsxWait>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GsxBlock {
@@ -112,6 +129,9 @@ pub struct GsxBlock {
     pub done: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<GsxLast>,
+    /// The oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait: Vec<GsxWait>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,24 +157,6 @@ pub mod double_option {
     }
 }
 
-/// Trimmed, at most `max` UTF-16 code units (the EFB measures JavaScript
-/// string length), and None for empty text or control chars.
-fn clean(s: &str, max: usize) -> Option<String> {
-    let t = s.trim();
-    if t.is_empty() || t.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    let mut units = 0;
-    let cut: String = t
-        .chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= max
-        })
-        .collect();
-    Some(cut.trim_end().to_string()).filter(|s| !s.is_empty())
-}
-
 fn icao(s: &str) -> Option<String> {
     let u = s.trim().to_ascii_uppercase();
     (u.len() == 4 && u.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(u)
@@ -168,13 +170,13 @@ fn size(b: &GsxBlock) -> usize {
     serde_json::to_string(b).map(|s| s.len()).unwrap_or(usize::MAX)
 }
 
-/// Builds the block from the GSX state and what the latch says got done.
+/// Builds the block from the GSX state and what is kept of it.
 /// Boarding's passengers come from its detail, else from the sim's L:vars
 /// while it runs; the cargo percent only exists as an L:var. GSX's progress
 /// text switches unit and is never used. A block over 1500 bytes is trimmed:
-/// cargo percent, gate type, services from the end (Boarding stays), then
+/// waits from the last, cargo percent, gate type, services from the end (Boarding stays), then
 /// `last` and the gate.
-pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, done: &Done) -> GsxBlock {
+pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, kept: &Kept) -> GsxBlock {
     let mut svc: Vec<GsxSvc> = Vec::new();
     for s in state.services() {
         if !SERVICE_IDS.contains(&s.id.as_str()) || svc.iter().any(|e| e.id == s.id) {
@@ -220,8 +222,9 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, done
             total: c.total,
         }),
         cargo_pct: extras.cargo_pct.filter(|p| boards && *p > 0).map(|p| p.min(100)),
-        done: done.iter().map(|(id, at)| (id.to_string(), *at)).collect(),
+        done: kept.done.iter().map(|(id, at)| (id.to_string(), *at)).collect(),
         last,
+        wait: kept.waits.clone(),
     };
     trim(&mut b);
     b
@@ -229,6 +232,7 @@ pub fn block(state: &GsxState, extras: &SimExtras, last: Option<CmdResult>, done
 
 fn trim(b: &mut GsxBlock) {
     let over = |b: &GsxBlock| size(b) > BLOCK_MAX_BYTES;
+    while over(b) && b.wait.pop().is_some() {}
     if over(b) {
         b.cargo_pct = None;
     }
@@ -404,7 +408,12 @@ mod tests {
     }
 
     fn plain(st: &GsxState, ex: &SimExtras) -> GsxBlock {
-        block(st, ex, None, &Done::new())
+        block(st, ex, None, &Kept::default())
+    }
+
+    fn wait(id: &str, t: &str, at: u64) -> GsxWait {
+        let (id, t) = (id.into(), t.into());
+        GsxWait { id, t, at }
     }
 
     fn blk(gate: &str) -> GsxBlock {
@@ -419,6 +428,7 @@ mod tests {
             cargo_pct: None,
             done: BTreeMap::new(),
             last: None,
+            wait: vec![],
         }
     }
 
@@ -437,8 +447,11 @@ mod tests {
             cargo_pct: Some(54),
             ..SimExtras::default()
         };
-        let done = Done::from([("Catering", 1_796_000_444_305)]);
-        let v: Value = serde_json::to_value(block(&st, &ex, Some(last), &done)).unwrap();
+        let kept = Kept {
+            done: Done::from([("Catering", 1_796_000_444_305)]),
+            waits: vec![wait("Boarding", "open AFT Cargo", 1_796_000_444_306)],
+        };
+        let v: Value = serde_json::to_value(block(&st, &ex, Some(last), &kept)).unwrap();
         assert_eq!(v["svc"].as_array().unwrap().len(), 12);
         assert_eq!(v["svc"][3], json!({"id":"Boarding","s":5,"c":false}));
         let mut rest = v.clone();
@@ -448,6 +461,7 @@ mod tests {
             "pax":{"board":11,"total":11}, "cargo":{"done":1,"total":2}, "cargoPct":54,
             "done":{"Catering":1_796_000_444_305u64},
             "last":{"id":"c1","ok":false,"code":null},
+            "wait":[{"id":"Boarding","t":"open AFT Cargo","at":1_796_000_444_306u64}],
         });
         assert_eq!(rest, want, "no ver, no progress text");
     }
@@ -547,7 +561,11 @@ mod tests {
             ok: false,
             code: Some("c".repeat(32)),
         };
-        let b = block(&st, &ex, Some(last), &done);
+        let kept = Kept {
+            done,
+            ..Kept::default()
+        };
+        let b = block(&st, &ex, Some(last), &kept);
         assert!(size(&b) <= BLOCK_MAX_BYTES, "{}", size(&b));
         assert_eq!(b.svc.len(), 12);
         assert!(b.cargo_pct.is_some() && b.gate_type.is_some() && b.last.is_some());

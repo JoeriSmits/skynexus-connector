@@ -13,6 +13,9 @@ use super::hands::GateNames;
 /// The most of a menu page that is kept.
 const MENU_ENTRIES: usize = 64;
 const MENU_TEXT: usize = 160;
+/// The most texts of one service that waits for the pilot, and of each.
+const WAITS: usize = 4;
+const WAIT_TEXT: usize = 48;
 
 /// `None`: the message did not carry it. `Some(None)`: GSX removed it
 /// (`null`). `Some(Some(_))`: its new value, the whole payload.
@@ -55,6 +58,9 @@ pub struct Service {
     pub pax: Option<Count>,
     pub cargo: Option<Cargo>,
     pub phase: Option<String>,
+    /// What it waits for the pilot to do (`waitConditions`), as texts for the
+    /// block. `waitingFor`, another vehicle, is not kept.
+    pub waits: Vec<String>,
 }
 
 /// One of the airport's parkings: what it can be asked for by, as GSX has it
@@ -211,6 +217,24 @@ fn patch(v: &Value) -> Msg {
     Msg::Update(u)
 }
 
+/// Trimmed, at most `max` UTF-16 code units (the EFB measures JavaScript
+/// string length), and None for empty text or control chars.
+pub fn clean(s: &str, max: usize) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut units = 0;
+    let cut: String = t
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max
+        })
+        .collect();
+    Some(cut.trim_end().to_string()).filter(|s| !s.is_empty())
+}
+
 /// A whole number of 0 or more.
 fn num(v: Option<&Value>) -> Option<u32> {
     let v = v?;
@@ -252,6 +276,19 @@ fn cargo(v: &Value) -> Option<Cargo> {
     })
 }
 
+/// The texts of `waitConditions`, each once; none when it is no list.
+fn waits(v: Option<&Value>) -> Vec<String> {
+    let list = v.and_then(Value::as_array);
+    let texts = list.into_iter().flatten().filter_map(Value::as_str);
+    let mut out: Vec<String> = vec![];
+    for t in texts.filter_map(|t| clean(t, WAIT_TEXT)) {
+        if out.len() < WAITS && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
 fn service(v: &Value) -> Option<Service> {
     let detail = v.get("detail");
     let of = |k: &str| detail.and_then(|d| d.get(k));
@@ -262,6 +299,7 @@ fn service(v: &Value) -> Option<Service> {
         pax: of("pax").and_then(count),
         cargo: of("cargo").and_then(cargo),
         phase: text(of("phase")),
+        waits: waits(of("waitConditions")),
     })
 }
 
@@ -474,12 +512,39 @@ mod tests {
             pax: None,
             cargo: None,
             phase: None,
+            waits: vec![],
         };
         assert_eq!(s, want);
         assert_eq!(one(json!({"id":"GPU","stateRaw":300})).state, 0);
         assert_eq!(one(json!({"id":"GPU","stateRaw":5.0})).state, 5);
         let s = one(json!({"id":"GPU","stateRaw":5,"detail":{"pax":{"done":1.5,"total":2}}}));
         assert_eq!(s.pax, None);
+    }
+
+    #[test]
+    fn of_a_wait_only_what_the_pilot_must_do_is_kept() {
+        let of = |detail: Value| one(json!({"id":"Boarding","stateRaw":5,"detail":detail})).waits;
+        let both = json!({"waitConditions":[" open 1L ","open 2L"],"waitingFor":["a truck to leave"]});
+        assert_eq!(of(both), ["open 1L", "open 2L"]);
+        for none in [
+            json!({"waitConditions":null,"waitingFor":["a truck to leave"]}),
+            json!({"waitConditions":[]}),
+            json!({"waitConditions":"open 1L"}),
+            json!({"waitConditions":{"0":"open 1L"}}),
+            json!({"waitConditions":[1, null, " ", "open\n1L"]}),
+            json!({}),
+        ] {
+            assert!(of(none.clone()).is_empty(), "{none}");
+        }
+        // Bounded, as the EFB measures it, and each once.
+        let plane = "\u{1F6EB}".repeat(30);
+        let got = of(json!({"waitConditions":["a", "a ", plane, "x".repeat(1_000_000), "b", "c"]}));
+        assert_eq!(got.len(), WAITS);
+        assert_eq!((got[0].as_str(), got[3].as_str()), ("a", "b"));
+        assert!(
+            got[1..3].iter().all(|t| t.encode_utf16().count() == WAIT_TEXT),
+            "{got:?}"
+        );
     }
 
     #[test]

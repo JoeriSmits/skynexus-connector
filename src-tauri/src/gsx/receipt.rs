@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::billing::{Builders, Takes, Told};
+use super::billing::{Builders, Told};
 use super::block::icao;
 use super::msg::clean;
 use super::state::GsxState;
@@ -575,7 +575,8 @@ impl Bills {
     pub fn add(&mut self, r: Read, airport: Option<&str>, epoch_ms: u64) -> Added {
         let (time, of) = r.number.as_deref().and_then(stamp).unzip();
         let near = |t: &i64| (epoch_ms as i64).abs_diff(*t) <= NEAR_MS as u64;
-        let at = time.flatten().filter(near).map_or(epoch_ms, |t| t as u64);
+        let time = time.flatten().filter(near);
+        let at = time.map_or(epoch_ms, |t| t as u64);
         let amt = r.milli as f64 / 1_000.0;
         let Some(apt) = of.or_else(|| airport.and_then(icao)) else {
             let key = r
@@ -592,13 +593,10 @@ impl Bills {
         if !remember(&mut self.seen, key) {
             return Added::Same;
         }
-        match self.builders.receipt(&r.kind, &apt, &self.list) {
-            Takes::The(i) => {
-                (self.list[i].amt, self.list[i].cur) = (amt, r.currency);
-                return Added::New;
-            }
-            Takes::Gone => return Added::New,
-            Takes::NoPlace => {}
+        let time = time.map(|_| at);
+        if let Some(i) = self.builders.receipt(&r.kind, &apt, time, epoch_ms, &self.list) {
+            (self.list[i].amt, self.list[i].cur) = (amt, r.currency);
+            return Added::New;
         }
         let bill = GsxBill {
             at,
@@ -624,8 +622,17 @@ impl Bills {
     }
 
     /// GSX stopped.
-    pub fn stopped(&mut self, now: Instant) -> Vec<Told> {
-        self.builders.stopped(now)
+    pub fn stopped(&mut self, now: Instant) {
+        self.builders.stopped(now);
+    }
+
+    /// The amounts to log now, with no message.
+    pub fn due(&mut self, now: Instant) -> Vec<Told> {
+        self.builders.due(now)
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.builders.deadline()
     }
 
     pub fn list(&self) -> &[GsxBill] {

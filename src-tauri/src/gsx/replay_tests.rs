@@ -1028,11 +1028,11 @@ async fn what_gsx_asks_rides_on_the_block_for_a_minute_after_it_is_shown() {
     assert_eq!(r.block()["msg"], want(first));
     let says = |log: Vec<String>| log.into_iter().filter(|l| l.contains("says")).collect::<Vec<_>>();
     let line = |t: &str| format!("gsx: GSX says: \"{t}\"");
-    let (done, brake) = (line("Boarding is completed"), line("Please set the brake"));
+    let brake = line("Please set the brake");
     assert_eq!(
         says(fixtures::logged()),
-        [done, brake.clone(), brake.clone()],
-        "each showing once"
+        [brake.clone(), brake.clone()],
+        "each showing once, and only what it asks"
     );
 
     // One that the next connection does not have goes a minute after the drop.
@@ -1287,7 +1287,8 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.send(&json!({"v":1,"type":"patch","path":"/billing","value":null}))
         .await;
     assert_eq!(bills(&r), json!([of(first, "EUR", 16.0)]));
-    let mut paid = receipt("GSX-20260102T030405Z-EHAM", "€19.36");
+    r.pass(61).await;
+    let mut paid = receipt("A-1", "€19.36");
     let html = paid["value"]["html"]
         .as_str()
         .unwrap()
@@ -1315,10 +1316,16 @@ async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
     r.send(&billing(4.0, 51)).await;
     r.brain.lock().unwrap().snapshot = None;
     r.send(&engine(false)).await;
-    assert_eq!(
-        fixtures::logged().iter().filter(|l| l.contains("2.00 \"EUR\"")).count(),
-        1
-    );
+    let last = || {
+        fixtures::logged()
+            .iter()
+            .filter(|l| l.contains(" 2.00 \"EUR\""))
+            .count()
+    };
+    assert_eq!(last(), 0);
+    // With GSX stopped and no message at all.
+    r.pass(61).await;
+    assert_eq!(last(), 1);
     r.send(&engine(true)).await;
     r.send(&there).await;
     assert_eq!(bills(&r)[1]["at"], json!(EPOCH_MS + second));

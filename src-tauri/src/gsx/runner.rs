@@ -434,6 +434,7 @@ impl Session {
             s.expect_data();
         } else {
             lock(&s.cfg.messages).stopped();
+            lock(&s.cfg.bills).stopped(Instant::now());
         }
         s
     }
@@ -462,7 +463,7 @@ impl Session {
             lock(&self.cfg.latch).pause();
             lock(&self.cfg.waits).pause(Instant::now());
             lock(&self.cfg.messages).stopped();
-            self.log_bills(lock(&self.cfg.bills).stopped(Instant::now()));
+            lock(&self.cfg.bills).stopped(Instant::now());
             lock(&self.cfg.hands).stopped();
         }
     }
@@ -524,8 +525,8 @@ impl Session {
         lock(&self.cfg.hands).off(Instant::now())
     }
 
-    /// What GSX shows from now on, or nothing. Every text it shows is in the
-    /// log, also one that asks for nothing.
+    /// What GSX shows from now on, or nothing. Only a text that asks for
+    /// something is in the log.
     fn on_message(&self, m: Option<Box<Shown>>) {
         let (now, epoch_ms) = (Instant::now(), (self.cfg.clock)());
         let new = lock(&self.cfg.messages).observe(m, now, epoch_ms);
@@ -601,7 +602,9 @@ impl Session {
         let line = self.timeline.deadline().filter(|_| self.shows());
         let waits = lock(&self.cfg.waits).deadline().filter(|_| self.shows());
         let message = lock(&self.cfg.messages).deadline().filter(|_| self.shows());
-        [self.next_poll, latch, line, waits, message]
+        // Also while GSX does not run.
+        let bills = lock(&self.cfg.bills).deadline();
+        [self.next_poll, latch, line, waits, message, bills]
             .into_iter()
             .flatten()
             .min()
@@ -609,6 +612,8 @@ impl Session {
 
     fn on_timer(&mut self) -> Ask {
         let now = Instant::now();
+        let told = lock(&self.cfg.bills).due(now);
+        self.log_bills(told);
         if self.next_poll.is_some_and(|t| now >= t) {
             self.polls_left = self.polls_left.saturating_sub(1);
             self.next_poll = (self.polls_left > 0).then(|| now + POLL_EVERY);
@@ -652,8 +657,13 @@ impl Session {
     /// The amounts of the bills GSX is making, when they are news.
     fn log_bills(&self, told: Vec<Told>) {
         for t in told {
-            let kind = brief(&json!(t.k), LOG_VALUE);
-            log::info!("gsx: bill {kind}, {:.2} \"{}\"", t.cents as f64 / 100.0, t.cur);
+            match t {
+                Told::Amount { k, cur, cents } => {
+                    let kind = brief(&json!(k), LOG_VALUE);
+                    log::info!("gsx: bill {kind}, {:.2} \"{cur}\"", cents as f64 / 100.0);
+                }
+                Told::TooMany => log::info!("gsx: more bills than are kept; no new ones in this turnaround"),
+            }
         }
     }
 

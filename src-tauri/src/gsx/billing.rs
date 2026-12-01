@@ -25,6 +25,14 @@ const MAX_OPERATORS: usize = 16;
 const MAX_LINE: usize = 64;
 /// The bills kept to know the receipt of one by.
 const MAX_OPEN: usize = 64;
+/// The builders that are followed in one turnaround.
+const MAX_MADE: usize = 32;
+/// A builder that went and is back within this long may be the one it was.
+const BACK_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// A receipt is of a turnaround from this long before its first bill, until
+/// this long after it ended.
+const EARLY_MS: u64 = 10 * 60_000;
+const LATE_MS: u64 = 30 * 60_000;
 /// The most the EFB takes, in hundredths.
 const MAX_CENTS: f64 = 1e9;
 /// GSX takes the operators away for a moment and gives them again.
@@ -71,6 +79,9 @@ pub fn parse(v: &Value) -> Change<Vec<Builder>> {
         } else if out.len() < MAX_BUILDERS {
             out.push(b);
         }
+    }
+    for b in out.iter_mut().filter(|b| b.cents as f64 > MAX_CENTS) {
+        b.cents = 0;
     }
     Some(Some(out))
 }
@@ -122,19 +133,23 @@ fn single_spaced(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What a kind is known by: its words, in capitals.
+/// What a bill is for, to compare: its words, of what is sent of it.
+fn kind(s: &str) -> String {
+    words(&clean(&s.to_uppercase(), MAX_KIND).unwrap_or_default())
+}
+
+/// The words, in capitals.
 fn words(s: &str) -> String {
     let up = s.to_uppercase();
     let words = up.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// What the turnaround before a builder's ended with.
+/// Which turnaround a builder is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Turn {
-    /// Nothing: it is of this one.
+enum Of {
     This,
-    /// Another boarding or deboarding at the same airport.
+    /// One before, at the same airport.
     Before,
     Elsewhere,
 }
@@ -154,65 +169,85 @@ impl Key {
     }
 }
 
+/// A turnaround, in epoch ms.
+#[derive(Debug, Default)]
+struct Turn {
+    begin: u64,
+    /// When its first bill is of.
+    first: Option<u64>,
+    end: Option<u64>,
+}
+
+/// A bill no receipt took the place of.
+#[derive(Debug)]
+struct Open {
+    key: Key,
+    turn: u64,
+    /// GSX went on with it after that turnaround.
+    goes_on: bool,
+}
+
 #[derive(Debug)]
 struct Running {
     is: Builder,
     at: u64,
     /// GSX has it now.
     here: bool,
-    turn: Turn,
+    /// Since when it is gone, or nowhere.
+    gone: Option<Instant>,
+    of: Of,
     /// Its bill, once there is one.
     key: Option<Key>,
     /// A receipt took its place.
     receipt: bool,
-    /// What the log last had of it, and when.
-    told: Option<(u64, Instant)>,
 }
 
-/// Which bill a receipt takes the place of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Takes {
-    /// None.
-    NoPlace,
-    /// The one with this index.
-    The(usize),
-    /// One that does not go out any more.
-    Gone,
-}
-
-/// An amount for the log.
+/// News of the bills, for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Told {
-    pub k: String,
-    pub cur: String,
-    pub cents: u64,
+pub enum Told {
+    Amount {
+        k: String,
+        cur: String,
+        cents: u64,
+    },
+    /// GSX makes more of them than are kept.
+    TooMany,
+}
+
+/// What a line of the log is about: when the bill is of, its amount and its
+/// currency.
+type Line = (u64, u64, String);
+
+/// What the log has of a kind, and what it should.
+#[derive(Debug)]
+struct Logged {
+    has: Option<Line>,
+    wants: Line,
+    at: Instant,
+}
+
+impl Logged {
+    fn due(&self) -> Option<Instant> {
+        let new = self.has.as_ref() != Some(&self.wants);
+        new.then(|| self.has.as_ref().map_or(self.at, |_| self.at + LOG_EVERY))
+    }
 }
 
 impl Running {
-    /// `b` is this one, of before, and not one that has begun since.
+    /// `b` is this one, and not one that has begun in this turnaround.
     fn goes_on(&self, b: &Builder) -> bool {
-        let unchanged = (b.micro, &b.line) == (self.is.micro, &self.is.line);
-        match self.turn {
-            Turn::This => true,
-            Turn::Before => b.line == self.is.line,
-            Turn::Elsewhere => unchanged,
+        match self.of {
+            Of::This => true,
+            Of::Before => b.line == self.is.line,
+            Of::Elsewhere => (b.micro, &b.line) == (self.is.micro, &self.is.line),
         }
     }
 
-    fn tell(&mut self, now: Instant) -> Told {
-        self.told = Some((self.is.cents, now));
-        Told {
-            k: self.is.k.clone(),
-            cur: self.is.cur.clone(),
-            cents: self.is.cents,
-        }
-    }
-
-    /// It is gone: its last amount, when the log does not have it.
-    fn ends(&mut self, now: Instant) -> Option<Told> {
-        self.here = false;
-        let differs = self.told.is_some_and(|(cents, _)| cents != self.is.cents);
-        (differs && !self.receipt).then(|| self.tell(now))
+    /// `b`, after it was gone, is this one.
+    fn is_back(&self, b: &Builder, apt: &str, now: Instant) -> bool {
+        let soon = |t| now.saturating_duration_since(t) <= BACK_WITHIN;
+        let there = self.key.as_ref().is_none_or(|k| k.apt == apt);
+        self.gone.is_none_or(soon) && there && b.micro >= self.is.micro
     }
 }
 
@@ -220,11 +255,18 @@ impl Running {
 #[derive(Debug, Default)]
 pub struct Builders {
     running: Vec<Running>,
+    /// How many builders there were in this turnaround.
+    made: usize,
     /// The last bills no receipt took the place of.
-    open: Vec<Key>,
+    open: Vec<Open>,
+    /// The turnarounds there are open bills of and the one that runs, the last.
+    turns: BTreeMap<u64, Turn>,
+    turn: u64,
     /// What there was a receipt for in this turnaround without a bill, and
     /// where.
     receipts: Vec<(String, String)>,
+    /// By kind.
+    logged: BTreeMap<String, Logged>,
     /// The last state seen of boarding and deboarding, and whether one ended
     /// in this turnaround.
     seen: HashMap<&'static str, u8>,
@@ -238,63 +280,97 @@ impl Builders {
     /// Takes the state of a GSX that runs, after every message, and puts what
     /// changed in `bills`. What is new of it, for the log.
     pub fn observe(&mut self, bills: &mut Vec<GsxBill>, st: &GsxState, now: Instant, epoch_ms: u64) -> Vec<Told> {
-        self.see_turn(st);
+        self.see_turn(st, epoch_ms);
         self.see_operators(st, now);
-        let Some(all) = st.billing() else { return vec![] };
         let mut told = vec![];
-        for r in &mut self.running {
-            let b = all.iter().find(|b| b.k == r.is.k);
-            if b.is_none_or(|b| !r.goes_on(b)) {
-                told.extend(r.ends(now));
-            }
-        }
-        // One that is gone can come back, but only in the same turnaround.
-        self.running.retain(|r| r.here || r.turn == Turn::This);
-        for b in all {
-            let at = self.running.iter().position(|r| r.is.k == b.k);
-            let i = at.unwrap_or_else(|| {
-                self.running.push(Running {
-                    is: b.clone(),
-                    at: epoch_ms,
-                    here: true,
-                    turn: Turn::This,
-                    key: None,
-                    receipt: false,
-                    told: None,
-                });
-                self.running.len() - 1
-            });
-            let r = &mut self.running[i];
-            r.here = true;
-            // Its rate may be that of the next airport already.
-            if r.turn == Turn::This || b.micro != r.is.micro {
-                // Without an amount the last one stays.
-                if b.cents > 0 || r.key.is_none() {
-                    r.is = b.clone();
+        if let Some(all) = st.billing() {
+            let apt = st.airport().and_then(icao);
+            for r in &mut self.running {
+                if !all.iter().any(|b| b.k == r.is.k) {
+                    r.here = false;
+                    r.gone.get_or_insert(now);
                 }
-                told.extend(self.bill(i, bills, st.airport(), now));
+            }
+            self.running.retain(|r| r.here || r.of != Of::Elsewhere);
+            for b in all {
+                if !self.builder(b, bills, apt.as_deref(), now, epoch_ms) {
+                    told.extend((self.made == MAX_MADE).then_some(Told::TooMany));
+                    self.made = MAX_MADE + 1;
+                }
             }
         }
+        told.extend(self.due(now));
         told
+    }
+
+    /// A builder GSX has; false when there are too many.
+    fn builder(&mut self, b: &Builder, bills: &mut Vec<GsxBill>, apt: Option<&str>, now: Instant, epoch: u64) -> bool {
+        let mut at = self.running.iter().position(|r| r.is.k == b.k);
+        if let Some(i) = at {
+            let r = &self.running[i];
+            let back = apt.is_none_or(|apt| r.of == Of::Elsewhere || r.gone.is_none() || r.is_back(b, apt, now));
+            if !r.goes_on(b) || !back {
+                self.running.remove(i);
+                at = None;
+            }
+        }
+        if at.is_none() {
+            if self.made >= MAX_MADE {
+                return false;
+            }
+            self.made += 1;
+            self.running.push(Running {
+                is: b.clone(),
+                at: epoch,
+                here: true,
+                gone: None,
+                of: Of::This,
+                key: None,
+                receipt: false,
+            });
+        }
+        let i = at.unwrap_or(self.running.len() - 1);
+        let r = &mut self.running[i];
+        r.here = true;
+        // Its rate may be that of the next airport already.
+        if r.of == Of::Elsewhere {
+            return true;
+        }
+        if apt.is_none() && r.key.is_some() {
+            r.gone.get_or_insert(now);
+            return true;
+        }
+        r.gone = None;
+        if r.of == Of::Before {
+            let of = |o: &&mut Open| Some(&o.key) == r.key.as_ref();
+            self.open.iter_mut().filter(of).for_each(|o| o.goes_on = true);
+        }
+        // Without an amount the last one stays.
+        if b.cents > 0 || r.key.is_none() {
+            r.is = b.clone();
+        }
+        self.bill(i, bills, apt, now);
+        true
     }
 
     /// Puts the bill of `running[i]` in `bills`, or its amount of now. One of
     /// nowhere waits for an airport.
-    fn bill(&mut self, i: usize, bills: &mut Vec<GsxBill>, airport: Option<&str>, now: Instant) -> Option<Told> {
+    fn bill(&mut self, i: usize, bills: &mut Vec<GsxBill>, apt: Option<&str>, now: Instant) {
         let r = &self.running[i];
         if r.receipt || r.is.cents == 0 {
-            return None;
+            return;
         }
         let amt = r.is.cents as f64 / 100.0;
         if let Some(key) = &r.key {
-            let b = bills.iter_mut().find(|b| key.is(b))?;
+            let Some(b) = bills.iter_mut().find(|b| key.is(b)) else {
+                return;
+            };
             (b.amt, b.cur) = (amt, r.is.cur.clone());
         } else {
-            let apt = airport.and_then(icao)?;
-            let what = (words(&r.is.k), apt.clone());
-            if self.receipts.contains(&what) {
+            let Some(apt) = apt.map(str::to_string) else { return };
+            if self.receipts.contains(&(kind(&r.is.k), apt.clone())) {
                 self.running[i].receipt = true;
-                return None;
+                return;
             }
             let key = Key {
                 at: r.at,
@@ -313,45 +389,135 @@ impl Builders {
                     amt,
                 },
             );
-            self.open.push(key.clone());
+            let turn = self.turns.entry(self.turn).or_default();
+            turn.first = Some(turn.first.map_or(key.at, |t| t.min(key.at)));
+            self.open.push(Open {
+                key: key.clone(),
+                turn: self.turn,
+                goes_on: false,
+            });
             if self.open.len() > MAX_OPEN {
                 self.open.remove(0);
             }
             self.running[i].key = Some(key);
         }
-        let r = &mut self.running[i];
-        let due = |(cents, at): (u64, Instant)| cents != r.is.cents && now.saturating_duration_since(at) >= LOG_EVERY;
-        r.told.is_none_or(due).then(|| r.tell(now))
+        let r = &self.running[i];
+        let wants = (r.at, r.is.cents, r.is.cur.clone());
+        match self.logged.get_mut(&r.is.k) {
+            Some(l) => l.wants = wants,
+            None => {
+                let (has, at) = (None, now);
+                self.logged.insert(r.is.k.clone(), Logged { has, wants, at });
+            }
+        }
     }
 
-    /// A receipt of `kind` at `apt`: the bill it takes the place of. Without
-    /// one there is none to come either.
-    pub fn receipt(&mut self, kind: &str, apt: &str, bills: &[GsxBill]) -> Takes {
-        let kind = words(kind);
-        let of = |k: &Key| words(&k.k) == kind && k.apt == apt;
-        let Some(i) = self.open.iter().rposition(of) else {
-            let what = (kind, apt.to_string());
-            if !self.receipts.contains(&what) {
-                self.receipts.push(what);
+    /// The amounts to log now: of each kind at most one a minute, and the
+    /// last one when it is time.
+    pub fn due(&mut self, now: Instant) -> Vec<Told> {
+        let due = self
+            .logged
+            .iter_mut()
+            .filter(|(_, l)| l.due().is_some_and(|t| now >= t));
+        let tell = |(k, l): (&String, &mut Logged)| {
+            (l.has, l.at) = (Some(l.wants.clone()), now);
+            let (_, cents, cur) = l.wants.clone();
+            Told::Amount {
+                k: k.clone(),
+                cur,
+                cents,
             }
-            return Takes::NoPlace;
         };
-        let key = self.open.remove(i);
+        let told = due.map(tell).collect();
+        self.logged.retain(|_, l| {
+            l.due().is_some()
+                || now.saturating_duration_since(l.at) < LOG_EVERY
+                || self
+                    .running
+                    .iter()
+                    .any(|r| r.key.as_ref().is_some_and(|k| k.at == l.wants.0))
+        });
+        told
+    }
+
+    /// When there is an amount to log with no message.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.logged.values().filter_map(Logged::due).min()
+    }
+
+    /// A receipt for `what` at `apt`, with the time in its number: the index
+    /// of the bill it takes the place of. That is one of the turnaround that
+    /// runs, or of the one that time falls in. Without one there is none to
+    /// come in this turnaround either.
+    pub fn receipt(
+        &mut self,
+        what: &str,
+        apt: &str,
+        time: Option<u64>,
+        epoch_ms: u64,
+        bills: &[GsxBill],
+    ) -> Option<usize> {
+        self.begins(epoch_ms);
+        let what = kind(what);
+        // Of two the one whose turnaround it was then, that was there then,
+        // and the last.
+        let fits = |(i, o): (usize, &Open)| {
+            let t = self.turns.get(&o.turn)?;
+            let runs = o.turn == self.turn || o.goes_on;
+            let Some(time) = time else {
+                return runs.then_some((true, true, i));
+            };
+            let from = t.first.unwrap_or(o.key.at).min(o.key.at).saturating_sub(EARLY_MS);
+            let ends = t.end.filter(|_| !o.goes_on).unwrap_or(u64::MAX);
+            let in_it = from <= time && time <= ends.saturating_add(LATE_MS);
+            in_it.then_some((t.begin <= time && time < ends, o.key.at <= time, i))
+        };
+        let same = |(_, o): &(usize, &Open)| kind(&o.key.k) == what && o.key.apt == apt;
+        let Some((.., i)) = self.open.iter().enumerate().filter(same).filter_map(fits).max() else {
+            let now = self
+                .turns
+                .get(&self.turn)
+                .is_some_and(|t| time.is_none_or(|at| at >= t.begin));
+            let one = (what, apt.to_string());
+            if now && !self.receipts.contains(&one) {
+                self.receipts.push(one);
+            }
+            return None;
+        };
+        let key = self.open.remove(i).key;
         for r in self.running.iter_mut().filter(|r| r.key.as_ref() == Some(&key)) {
             r.receipt = true;
         }
-        let at = bills.iter().position(|b| key.is(b));
-        at.map_or(Takes::Gone, Takes::The)
+        // The receipt has a line of its own.
+        if let Some(l) = self.logged.get_mut(&key.k).filter(|l| l.wants.0 == key.at) {
+            l.has = Some(l.wants.clone());
+        }
+        bills.iter().position(|b| key.is(b))
     }
 
-    /// GSX stopped: what it was making up is done.
-    pub fn stopped(&mut self, now: Instant) -> Vec<Told> {
-        self.running.iter_mut().filter_map(|r| r.ends(now)).collect()
+    /// GSX stopped. What it makes when it is back may be what it made, and a
+    /// boarding that it cut short did not end.
+    pub fn stopped(&mut self, now: Instant) {
+        self.seen.clear();
+        for r in &mut self.running {
+            r.here = false;
+            r.gone.get_or_insert(now);
+        }
+    }
+
+    /// The first turnaround began some time before it was looked at.
+    fn begins(&mut self, epoch_ms: u64) {
+        let begin = epoch_ms.saturating_sub(EARLY_MS);
+        self.turns.entry(self.turn).or_insert(Turn {
+            begin,
+            ..Turn::default()
+        });
     }
 
     /// A boarding or deboarding that is asked for after one ended is another
     /// turnaround, and so is another airport.
-    fn see_turn(&mut self, st: &GsxState) {
+    fn see_turn(&mut self, st: &GsxState, epoch_ms: u64) {
+        self.begins(epoch_ms);
         let elsewhere = moved(&mut self.airport, st.airport().and_then(icao).as_deref());
         let mut asked = false;
         for id in ["Deboarding", "Boarding"] {
@@ -371,11 +537,28 @@ impl Builders {
             return;
         }
         self.ended = false;
+        self.made = 0;
         self.receipts.clear();
-        let turn = if elsewhere { Turn::Elsewhere } else { Turn::Before };
-        for r in &mut self.running {
-            r.turn = r.turn.max(turn);
+        for o in self.open.iter_mut().filter(|o| o.goes_on) {
+            (o.turn, o.goes_on) = (self.turn, false);
         }
+        self.turns.entry(self.turn).or_default().end = Some(epoch_ms);
+        self.turns.retain(|id, _| self.open.iter().any(|o| o.turn == *id));
+        // What it made goes with the turnaround, unless GSX still has it.
+        self.running.retain(|r| r.here);
+        let of = if elsewhere { Of::Elsewhere } else { Of::Before };
+        for r in &mut self.running {
+            r.of = r.of.max(of);
+        }
+        self.turn += 1;
+        let begin = epoch_ms;
+        self.turns.insert(
+            self.turn,
+            Turn {
+                begin,
+                ..Turn::default()
+            },
+        );
     }
 
     fn see_operators(&mut self, st: &GsxState, now: Instant) {
@@ -578,8 +761,11 @@ mod tests {
 
         fn look(&mut self) {
             let now = self.t0 + Duration::from_secs(self.now);
-            let told = self.bills.observe(&self.st, now, AT + self.now);
-            self.told.extend(told.into_iter().map(|t| (t.k, t.cents)));
+            let told = self.bills.observe(&self.st, now, AT + self.now * 1_000);
+            self.told.extend(told.into_iter().map(|t| match t {
+                Told::Amount { k, cents, .. } => (k, cents),
+                Told::TooMany => ("TOO MANY".into(), 0),
+            }));
         }
 
         fn msg(&mut self, v: Value) {
@@ -624,7 +810,11 @@ mod tests {
 
         /// What goes out: the seconds and the amount.
         fn sent(&self) -> Vec<(u64, f64)> {
-            self.bills.list().iter().map(|b| (b.at - AT, b.amt)).collect()
+            self.bills
+                .list()
+                .iter()
+                .map(|b| (b.at.saturating_sub(AT) / 1_000, b.amt))
+                .collect()
         }
 
         fn receipt(&mut self, kind: &str, number: &str, milli: u64) -> Added {
@@ -637,7 +827,7 @@ mod tests {
                 milli,
             };
             let apt = self.st.airport().map(str::to_string);
-            self.bills.add(r, apt.as_deref(), AT + self.now)
+            self.bills.add(r, apt.as_deref(), AT + self.now * 1_000)
         }
 
         /// The state of a new connection.
@@ -653,7 +843,7 @@ mod tests {
         let mut t = T::new();
         assert!(t.billing(json!({"timers":[{"amount":0}]})).is_empty());
         t.makes(&[(GH, 12.5)]);
-        let want = |amt: f64| json!([{"at":AT + 2,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"USD","amt":amt}]);
+        let want = |amt: f64| json!([{"at":AT + 2_000,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"USD","amt":amt}]);
         assert_eq!(json!(t.bills.list()), want(12.5));
         t.makes(&[(GH, 12.5)]);
         assert_eq!(json!(t.bills.list()), want(12.5));
@@ -662,7 +852,7 @@ mod tests {
         // It goes, and its last amount stays, for as long as it takes.
         t.gone();
         assert_eq!(json!(t.bills.list()), want(30.0));
-        t.now += 7_200;
+        t.now += 590;
         t.gone();
         assert_eq!(json!(t.bills.list()), want(30.0));
         // Back in the same turnaround it is the same one.
@@ -689,6 +879,8 @@ mod tests {
         // The log has the last amount that was one.
         t.told.clear();
         t.gone();
+        t.now += 60;
+        t.look();
         assert_eq!(t.told, [("FUEL".to_string(), 450)]);
         // Before there is a bill what it was does not count.
         let mut t = T::new();
@@ -879,10 +1071,6 @@ mod tests {
         assert_eq!(anew().billing(v), [(1, 6.0)]);
         // One that is about something else has begun since.
         assert_eq!(anew().billing(line(15.0, "b")), [(1, 10.0), (2, 15.0)]);
-        // Once it has gone the next one is a new one.
-        let mut t = anew();
-        t.gone();
-        assert_eq!(t.billing(line(15.0, "a")), [(1, 10.0), (3, 15.0)]);
         // In a turnaround a subtotal may go down.
         let mut t = T::new();
         t.billing(line(10.0, "a"));
@@ -915,7 +1103,8 @@ mod tests {
             let mut t = T::new();
             t.makes(&[(GH, 10.0), ("Fuel", 5.0)]);
             assert_eq!(t.receipt(kind, "A-1", 12_100), Added::New);
-            let want = json!({"at":AT + 1,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"€","amt":12.1});
+            let want =
+                json!({"at":AT + 1_000,"apt":"XAAA","k":"GROUND HANDLING","op":"Acme Ground","cur":"€","amt":12.1});
             assert_eq!(json!(t.bills.list()[0]), want);
             assert_eq!(t.bills.list().len(), 2, "never both");
             // Whatever the builder does.
@@ -949,25 +1138,320 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_late_receipt_is_of_the_last_bill_without_one() {
-        let mut t = T::new();
-        t.makes(&[(GH, 10.0)]);
-        t.gone();
+    /// Deboarding ends and boarding is asked for.
+    fn next_turnaround(t: &mut T) {
         for (b, d) in [(1, 5), (1, 6), (4, 1)] {
             t.services(b, d);
         }
-        // The next turnaround has none yet: it is of the one before.
-        t.receipt(GH, "A-1", 12_000);
-        assert_eq!(t.sent(), [(1, 12.0)]);
+    }
+
+    /// A receipt's number, of the second on the clock.
+    fn number(second: i64) -> String {
+        let at = chrono::DateTime::from_timestamp(AT as i64 / 1_000 + second, 0).unwrap();
+        format!("GSX-{}-XAAA", at.format("%Y%m%dT%H%M%SZ"))
+    }
+
+    #[test]
+    fn a_bill_of_a_turnaround_that_ended_is_closed_to_a_receipt_without_its_time() {
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        t.gone();
+        next_turnaround(&mut t);
         let first = t.now + 1;
-        assert_eq!(
-            t.makes(&[(GH, 4.0)]),
-            [(1, 12.0), (first, 4.0)],
-            "and takes nothing from this one"
+        t.receipt(GH, "A-1", 12_000);
+        assert_eq!(t.sent(), [(1, 10.0), (first, 12.0)], "of its own");
+        assert_eq!(t.makes(&[(GH, 4.0)]).len(), 2, "and there is none to come");
+        assert_eq!(t.bills.list()[1].op, "Acme Other");
+        // It takes the place of the one of the turnaround that runs.
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        t.gone();
+        next_turnaround(&mut t);
+        let first = t.now + 1;
+        t.makes(&[(GH, 4.0)]);
+        t.receipt(GH, "A-1", 5_000);
+        assert_eq!(t.sent(), [(1, 10.0), (first, 5.0)]);
+        // At another airport, the one that came back to it.
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        for apt in ["XBBB", "XAAA"] {
+            t.gone();
+            t.airport(Some(apt));
+        }
+        t.receipt(GH, "A-1", 12_000);
+        assert_eq!(t.sent().len(), 2);
+    }
+
+    #[test]
+    fn by_its_time_a_receipt_is_of_the_turnaround_it_was_made_in() {
+        // The first bill is of 1000, the turnaround ended at 3000; the next
+        // one has its first at 6000. Now it is 6100.
+        let both = || {
+            let mut t = T::new();
+            t.now = 999;
+            t.makes(&[(GH, 10.0)]);
+            t.now = 3_000;
+            t.gone();
+            t.now = 3_000;
+            next_turnaround(&mut t);
+            t.now = 5_999;
+            t.makes(&[(GH, 20.0)]);
+            t.now = 6_100;
+            assert_eq!(t.sent(), [(1_000, 10.0), (6_000, 20.0)]);
+            t
+        };
+        let (old, new) = (
+            || vec![(1_000, 1.0), (6_000, 20.0)],
+            || vec![(1_000, 10.0), (6_000, 1.0)],
         );
-        t.receipt(GH, "A-2", 5_000);
-        assert_eq!(t.sent(), [(1, 12.0), (first, 5.0)]);
+        for (at, want) in [
+            (399, None),
+            (400, Some(old())),
+            (1_000, Some(old())),
+            (3_000, Some(old())),
+            (3_001, Some(old())),
+            (4_800, Some(old())),
+            (4_801, None),
+            (5_399, None),
+            (5_400, Some(new())),
+            (6_000, Some(new())),
+            (6_100, Some(new())),
+            (9_000, Some(new())),
+        ] {
+            let mut t = both();
+            t.receipt(GH, &number(at), 1_000);
+            match want {
+                Some(want) => assert_eq!(t.sent(), want, "{at}"),
+                None => assert_eq!(t.sent().len(), 3, "{at}: of its own"),
+            }
+        }
+        // A time of another day is none.
+        let mut t = both();
+        t.receipt(GH, &number(-90_000), 1_000);
+        assert_eq!(t.sent(), new());
+        // The turnaround has the time of its first bill, whatever that is for.
+        let mut t = T::new();
+        t.now = 999;
+        t.makes(&[("Fuel", 1.0)]);
+        t.now = 2_999;
+        t.makes(&[("Fuel", 1.0), (GH, 10.0)]);
+        t.receipt(GH, &number(400), 2_000);
+        assert_eq!(t.sent(), [(1_000, 1.0), (3_000, 2.0)]);
+    }
+
+    #[test]
+    fn a_receipt_that_could_be_of_two_is_of_the_one_it_was_made_in() {
+        let two = || {
+            let mut t = T::new();
+            t.now = 999;
+            t.makes(&[(GH, 10.0)]);
+            t.now = 1_500;
+            t.gone();
+            next_turnaround(&mut t);
+            t.now = 1_599;
+            t.makes(&[(GH, 20.0)]);
+            t.now = 1_700;
+            assert_eq!(t.sent(), [(1_000, 10.0), (1_600, 20.0)]);
+            t
+        };
+        for (at, of) in [(1_100, 0), (1_500, 0), (1_501, 1), (1_550, 1), (1_650, 1)] {
+            let mut t = two();
+            t.receipt(GH, &number(at), 1_000);
+            assert_eq!(t.sent()[of].1, 1.0, "{at}");
+            assert_eq!(t.sent().len(), 2);
+            // The next one is of the other.
+            t.receipt(GH, &number(at + 5), 2_000);
+            assert_eq!(t.sent()[1 - of].1, 2.0, "{at}");
+            // And then there is none left.
+            t.receipt(GH, &number(at + 6), 3_000);
+            assert_eq!(t.sent().len(), 3, "{at}");
+        }
+        // Of two in one turnaround the last that was there then.
+        for (at, of) in [(1_100, 0), (1_250, 1), (900, 1)] {
+            let mut t = T::new();
+            t.now = 999;
+            t.makes(&[(GH, 10.0)]);
+            t.now = 1_199;
+            t.gone();
+            t.makes(&[(GH, 4.0)]);
+            assert_eq!(t.sent(), [(1_000, 10.0), (1_201, 4.0)]);
+            t.receipt(GH, &number(at), 1_000);
+            assert_eq!(t.sent()[of].1, 1.0, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_bill_that_goes_on_is_open_until_its_turnaround_ends() {
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        next_turnaround(&mut t);
+        t.now = 4_000;
+        t.makes(&[(GH, 15.0)]);
+        assert_eq!(t.sent(), [(1, 15.0)]);
+        t.receipt(GH, "A-1", 20_000);
+        assert_eq!(t.sent(), [(1, 20.0)]);
+        // The same by its time, and after it ended no more.
+        for (wait, n) in [(0, 1), (1_700, 1), (1_900, 2)] {
+            let mut t = T::new();
+            t.makes(&[(GH, 10.0)]);
+            next_turnaround(&mut t);
+            t.now = 4_000;
+            t.makes(&[(GH, 15.0)]);
+            if wait > 0 {
+                t.gone();
+                next_turnaround(&mut t);
+            }
+            t.now += wait;
+            let at = t.now as i64;
+            t.receipt(GH, &number(at), 20_000);
+            assert_eq!(t.sent().len(), n, "{wait}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_of_before_says_nothing_of_this_turnaround() {
+        let mut t = T::new();
+        t.now = 1_000;
+        next_turnaround(&mut t);
+        t.now = 1_100;
+        t.receipt("FUEL", &number(999), 1_000);
+        assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), 2, "that one is of before");
+        let mut t = T::new();
+        t.now = 1_000;
+        next_turnaround(&mut t);
+        t.now = 1_100;
+        t.receipt("FUEL", &number(1_000), 1_000);
+        assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), 1);
+        // The first turnaround began ten minutes before it was looked at.
+        for (at, n) in [(-601, 2), (-600, 1)] {
+            let mut t = T::new();
+            t.receipt("FUEL", &number(at), 1_000);
+            assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), n, "{at}");
+        }
+        // Also when the receipt is the first thing there is.
+        let mut t = T::new();
+        t.bills.reset();
+        t.receipt("FUEL", &number(-500), 1_000);
+        assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), 1);
+    }
+
+    #[test]
+    fn a_builder_that_went_and_is_back_with_less_or_late_is_another_bill() {
+        // How long it is gone, its amount then, and whether it is the same.
+        let cases = [
+            (1, 10.0, true),
+            (1, 12.0, true),
+            (1, 9.99, false),
+            (600, 10.0, true),
+            (601, 12.0, false),
+        ];
+        for (secs, usd, same) in cases {
+            for how in ["null", "another", "stop", "nowhere"] {
+                let mut t = T::new();
+                t.makes(&[(GH, 10.0)]);
+                let away = t.now;
+                match how {
+                    "null" => t.put("/billing", json!(null)),
+                    "another" => t.put("/billing", json!({"builders":[builder("Fuel", 0.0)]})),
+                    "stop" => {
+                        let now = t.t0 + Duration::from_secs(t.now);
+                        t.bills.stopped(now);
+                        t.redials();
+                    }
+                    _ => t.airport(None),
+                }
+                t.now = away + secs - 1;
+                if how == "stop" {
+                    t.airport(Some("XAAA"));
+                    t.services(1, 1);
+                }
+                if how == "nowhere" {
+                    t.makes(&[(GH, 50.0)]);
+                    assert_eq!(t.sent(), [(1, 10.0)], "what it is there does not count");
+                    t.now = away + secs;
+                    t.put("/billing", json!({"builders":[builder(GH, usd)]}));
+                    t.airport(Some("XAAA"));
+                } else {
+                    t.makes(&[(GH, usd)]);
+                }
+                let want = if same {
+                    vec![(1, usd)]
+                } else {
+                    vec![(1, 10.0), (away + secs, usd)]
+                };
+                assert_eq!(t.sent(), want, "{how} {secs} {usd}");
+            }
+        }
+        // Gone is from when it went, and back it is there again.
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        t.gone();
+        t.now += 400;
+        t.gone();
+        t.now += 100;
+        assert_eq!(t.makes(&[(GH, 10.0)]), [(1, 10.0)]);
+        t.now += 5_000;
+        assert_eq!(t.makes(&[(GH, 9.0)]), [(1, 9.0)], "it was there all the time");
+        // The one that is back late is one of its own from then on.
+        t.gone();
+        assert_eq!(t.makes(&[(GH, 2.0)]).len(), 2);
+        assert_eq!(t.makes(&[(GH, 3.0)])[1].1, 3.0);
+        assert_eq!(t.sent()[0].1, 9.0);
+        // A receipt took the place of the first, not of the second.
+        let mut t = T::new();
+        t.makes(&[(GH, 10.0)]);
+        t.receipt(GH, "A-1", 12_000);
+        t.gone();
+        assert_eq!(t.makes(&[(GH, 4.0)]).len(), 2);
+    }
+
+    #[test]
+    fn a_boarding_that_a_restart_cut_short_did_not_end() {
+        let mut t = T::new();
+        t.services(5, 1);
+        t.makes(&[(GH, 10.0)]);
+        let now = t.t0 + Duration::from_secs(t.now);
+        t.bills.stopped(now);
+        t.redials();
+        t.airport(Some("XAAA"));
+        for s in [1, 4, 5] {
+            t.services(s, 1);
+        }
+        assert_eq!(t.makes(&[(GH, 11.0)]), [(1, 11.0)]);
+        // One that ended before it did.
+        let mut t = T::new();
+        t.services(5, 1);
+        t.services(6, 1);
+        t.makes(&[(GH, 10.0)]);
+        let now = t.t0 + Duration::from_secs(t.now);
+        t.bills.stopped(now);
+        t.redials();
+        t.airport(Some("XAAA"));
+        for d in [1, 4] {
+            t.services(1, d);
+        }
+        assert_eq!(t.makes(&[(GH, 11.0)]).len(), 2);
+    }
+
+    #[test]
+    fn one_that_goes_on_may_go_and_be_back_too() {
+        let line = |usd: f64, d: &str| json!({"builders":[{"friendly":GH,"subtotal":usd,"lines":[{"description":d}]}]});
+        for (usd, d, n) in [(12.0, "a", 1), (9.0, "a", 2), (12.0, "b", 2)] {
+            let mut t = T::new();
+            t.billing(line(10.0, "a"));
+            next_turnaround(&mut t);
+            t.billing(line(10.0, "a"));
+            t.gone();
+            assert_eq!(t.billing(line(usd, d)).len(), n, "{usd} {d}");
+        }
+        // Nowhere in between, at the next airport what is still there is not new.
+        let mut t = T::new();
+        t.billing(line(10.0, "a"));
+        t.airport(None);
+        t.now += 3_600;
+        t.airport(Some("XBBB"));
+        assert_eq!(t.billing(line(10.0, "a")), [(1, 10.0)]);
+        assert_eq!(t.billing(line(11.0, "a")).len(), 2);
     }
 
     #[test]
@@ -1038,8 +1522,10 @@ mod tests {
         let list = t.bills.list().to_vec();
         t.makes(&[(GH, 2.0)]);
         assert_eq!(t.bills.list(), list);
+        // Its receipt is one of its own.
         t.receipt(GH, "B-1", 5_000);
-        assert_eq!(t.bills.list(), list, "nor by its receipt: the EFB has its bill");
+        assert_eq!(t.sent().last(), Some(&(t.now, 5.0)));
+        assert_eq!(t.bills.list()[7].op, "Acme Other");
         for i in 0..200 {
             t.airport(Some(["XBBB", "XAAA"][i % 2]));
             t.gone();
@@ -1054,37 +1540,155 @@ mod tests {
     fn the_log_has_the_first_amount_one_a_minute_and_the_last() {
         let mut t = T::new();
         let gh = |cents| ("GROUND HANDLING".to_string(), cents);
-        for s in 0..=61u64 {
+        for s in 0..=60u64 {
             t.makes(&[(GH, 1.0 + s as f64), ("Fuel", 5.0)]);
         }
-        assert_eq!(t.told, [gh(100), ("FUEL".to_string(), 500), gh(6_100)]);
+        assert_eq!(t.told, [("FUEL".to_string(), 500), gh(100), gh(6_100)]);
         t.told.clear();
+        let at = |t: &T, s: u64| t.t0 + Duration::from_secs(s);
+        assert_eq!(t.bills.deadline(), None, "nothing new");
+        // The last one when the minute is over, with no message, also of a
+        // GSX that stopped, and once.
+        t.makes(&[(GH, 62.0)]);
         t.gone();
-        t.gone();
-        assert_eq!(t.told, [gh(6_200)], "the last one, and only of what changed");
-        t.told.clear();
-        // A GSX that stops, and a turnaround that ends, are the last too.
-        t.makes(&[(GH, 70.0)]);
-        t.makes(&[(GH, 71.0)]);
-        let now = t.t0 + Duration::from_secs(t.now);
-        let told: Vec<u64> = t.bills.stopped(now).into_iter().map(|t| t.cents).collect();
-        assert_eq!((t.told.len(), told), (0, vec![7_100]));
-        assert!(t.bills.stopped(now).is_empty());
-        t.makes(&[(GH, 72.0)]);
-        for (b, d) in [(1, 5), (1, 6), (4, 1)] {
-            t.services(b, d);
-        }
-        t.told.clear();
-        let mut other = builder(GH, 2.0);
-        other["lines"][0]["description"] = json!("another");
-        t.billing(json!({"builders":[other]}));
-        assert_eq!(t.told, [gh(7_200), gh(200)]);
+        assert!(t.told.is_empty());
+        let due = at(&t, 61 + 60);
+        assert_eq!(t.bills.deadline(), Some(due));
+        let now = at(&t, t.now);
+        t.bills.stopped(now);
+        assert!(t.bills.due(due - Duration::from_millis(1)).is_empty());
+        let cur = "USD".to_string();
+        let last = Told::Amount {
+            k: "GROUND HANDLING".into(),
+            cur,
+            cents: 6_200,
+        };
+        assert_eq!(t.bills.due(due), [last]);
+        assert!(t.bills.due(due + LOG_EVERY).is_empty());
+        assert_eq!(t.bills.deadline(), None);
+
+        // The same amount in another currency is another line.
+        let mut t = T::new();
+        t.makes(&[(GH, 1.0)]);
+        t.now += 100;
+        t.billing(json!({"builders":[builder(GH, 1.0)],"fxSnapshot":fx("EUR", 1.0)}));
+        assert_eq!(t.told, [gh(100), gh(100)]);
+        t.now += 100;
+        t.look();
+        assert_eq!(t.told.len(), 2, "what did not change is in it once");
         // The receipt has a line of its own.
+        t.makes(&[(GH, 2.0)]);
         t.makes(&[(GH, 3.0)]);
-        t.told.clear();
         t.receipt(GH, "A-1", 5_000);
+        t.told.clear();
+        t.now += 100;
         t.makes(&[(GH, 4.0)]);
-        t.gone();
         assert!(t.told.is_empty(), "{:?}", t.told);
+    }
+
+    #[test]
+    fn a_kind_that_flaps_is_in_the_log_once_a_minute_at_most() {
+        let mut t = T::new();
+        // Each time with less: each time a new bill.
+        for i in 0..10u64 {
+            t.makes(&[(GH, 100.0 - i as f64)]);
+            t.gone();
+        }
+        assert_eq!(t.bills.list().len(), 8);
+        assert_eq!(t.told.len(), 1);
+        t.now += 60;
+        t.look();
+        assert_eq!(t.told[1..], [("GROUND HANDLING".to_string(), 9_100)]);
+        // Also over turnarounds, and when what is logged is let go.
+        for _ in 0..10 {
+            t.makes(&[(GH, 100.0)]);
+            t.gone();
+            next_turnaround(&mut t);
+            t.services(6, 1);
+        }
+        assert_eq!(t.told.len(), 2);
+    }
+
+    #[test]
+    fn at_most_32_builders_a_turnaround_are_followed() {
+        let mut t = T::new();
+        let many = |from: usize| -> Vec<Value> { (from..from + 16).map(|i| builder(&format!("n{i}"), 1.0)).collect() };
+        for from in [0, 16] {
+            t.billing(json!({"builders":many(from)}));
+        }
+        assert_eq!(t.told.len(), 32);
+        t.told.clear();
+        for from in [32, 48, 64] {
+            t.billing(json!({"builders":many(from)}));
+        }
+        assert_eq!(t.told, [("TOO MANY".to_string(), 0)]);
+        assert_eq!(t.bills.list().last().unwrap().k, "N31");
+        let size = format!("{:?}", t.bills).matches("Running {").count();
+        assert_eq!(size, 32);
+        // Those it follows go on, and the next turnaround begins anew.
+        t.billing(json!({"builders":[builder("n31", 2.0)]}));
+        assert_eq!(t.bills.list().last().unwrap().amt, 2.0);
+        t.now += 60;
+        t.look();
+        assert_eq!(t.told.len(), 2);
+        next_turnaround(&mut t);
+        t.billing(json!({"builders":many(64)}));
+        assert_eq!(t.bills.list().last().unwrap().k, "N79");
+        // One that flaps is as many.
+        let mut t = T::new();
+        for i in 0..100u64 {
+            t.makes(&[(GH, 1_000.0 - i as f64)]);
+            t.gone();
+        }
+        assert_eq!(t.bills.list().last().unwrap().amt, 969.0);
+        assert_eq!(t.told.iter().filter(|t| t.0 == "TOO MANY").count(), 1);
+        // What is kept to log goes when it is in the log and over.
+        let mut t = T::new();
+        for turn in 0..20 {
+            let all: Vec<Value> = (0..4).map(|i| builder(&format!("t{turn} {i}"), 1.0)).collect();
+            t.billing(json!({"builders":all}));
+            t.gone();
+            t.now += 100;
+            next_turnaround(&mut t);
+            t.services(6, 1);
+        }
+        let kept = format!("{:?}", t.bills);
+        assert!(
+            kept.matches("Logged {").count() <= 4 && kept.matches("Turn {").count() <= 22,
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn kinds_are_compared_as_they_are_sent() {
+        for (name, kind) in [
+            // "ß" is two capitals: what is cut off is not the same.
+            ("Straßenreinigung Nord", "Straßenreinigung"),
+            ("Straßenreinigung Nord", "STRASSENREINIGUN"),
+            ("Aircraft cleaning service", "Aircraft cleanin"),
+            ("Fuß", "fuß"),
+        ] {
+            let mut t = T::new();
+            t.makes(&[(name, 10.0)]);
+            t.receipt(kind, "A-1", 5_000);
+            assert_eq!(t.sent(), [(1, 5.0)], "{name} {kind}");
+            let mut t = T::new();
+            t.receipt(kind, "A-1", 5_000);
+            assert_eq!(t.makes(&[(name, 10.0)]).len(), 1, "{name} {kind}");
+        }
+    }
+
+    #[test]
+    fn a_sum_the_efb_does_not_take_is_not_sent() {
+        let of = |usd: &[f64]| {
+            let all: Vec<Value> = usd.iter().map(|u| builder("a", *u)).collect();
+            parse(&json!({"builders":all})).unwrap().unwrap()[0].cents
+        };
+        assert_eq!(of(&[6e6, 4e6]), 1_000_000_000);
+        assert_eq!(of(&[6e6, 4_000_000.01]), 0);
+        assert_eq!(of(&[6e6, 6e6, 1.0]), 0);
+        let mut t = T::new();
+        t.makes(&[("a", 1.0)]);
+        assert_eq!(t.makes(&[("a", 9e6), ("A", 9e6)]), [(1, 1.0)]);
     }
 }

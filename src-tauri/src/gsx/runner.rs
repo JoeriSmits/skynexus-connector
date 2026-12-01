@@ -75,6 +75,7 @@ use super::detect::{classify, GsxCode, Hello};
 use super::hands::{Hands, STANDS};
 use super::latch::Latch;
 use super::msg::Msg;
+use super::receipt::{Added, Bills, GsxBill, Receipt};
 use super::state::GsxState;
 use super::timeline::Timeline;
 use super::waits::Waits;
@@ -117,12 +118,13 @@ const MSFS_LOST: Duration = Duration::from_secs(90);
 /// The time now in epoch ms, for the times on the block.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// What the frame builder puts on the next frames: the block and GSX's
-/// gate list for its airport.
+/// What the frame builder puts on the next frames: the block, GSX's gate list
+/// for its airport and its receipts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GsxFeed {
     pub block: GsxBlock,
     pub parkings: Option<GsxParkings>,
+    pub bills: Vec<GsxBill>,
 }
 
 /// How the runner finds GSX: installed on this PC, and the Remote API port.
@@ -353,6 +355,7 @@ struct Reading {
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
     waits: Arc<Mutex<Waits>>,
+    bills: Arc<Mutex<Bills>>,
     hands: Arc<Mutex<Hands>>,
     clock: Clock,
 }
@@ -455,6 +458,7 @@ impl Session {
             }
             Msg::Update(mut u) => {
                 let menu = u.menu.take();
+                let receipt = u.receipt.take();
                 let (plan_sent, gate_sent) = (u.simbrief.is_some(), u.handler.is_some());
                 self.state.apply(u);
                 if plan_sent {
@@ -462,6 +466,9 @@ impl Session {
                 }
                 if gate_sent {
                     self.log_gate();
+                }
+                if let Some(r) = receipt {
+                    self.on_receipt(r);
                 }
                 let now = Instant::now();
                 let off = lock(&self.cfg.hands).look(&self.state, gate_sent, menu.as_ref(), now);
@@ -480,6 +487,23 @@ impl Session {
     /// Why GSX is not asked for a gate now, if so.
     fn hands_off(&self) -> Option<&'static str> {
         lock(&self.cfg.hands).off(Instant::now())
+    }
+
+    /// Keeps a receipt that is new. The log has what it is for and the
+    /// amount, and nothing of one that is not understood.
+    fn on_receipt(&mut self, r: Receipt) {
+        let Receipt::Read(r) = r else {
+            log::info!("gsx: a receipt that is not understood");
+            return;
+        };
+        let (kind, currency) = (brief(&json!(r.kind), LOG_VALUE), brief(&json!(r.currency), LOG_VALUE));
+        let amount = r.milli as f64 / 1_000.0;
+        let added = lock(&self.cfg.bills).add(r, self.state.airport(), (self.cfg.clock)());
+        match added {
+            Added::New => log::info!("gsx: receipt {kind}, {amount:.2} {currency}"),
+            Added::Nowhere => log::info!("gsx: receipt {kind} not kept: GSX has no airport"),
+            Added::Same => {}
+        }
     }
 
     /// GSX's gate in the log, when it changed.
@@ -602,7 +626,8 @@ impl Session {
                 None
             }
         };
-        publish(&self.cfg.out, Some(GsxFeed { block, parkings }));
+        let bills = lock(&self.cfg.bills).list().to_vec();
+        publish(&self.cfg.out, Some(GsxFeed { block, parkings, bills }));
     }
 
     /// The command to run on GSX; None when it was refused (`last` says so).
@@ -1046,6 +1071,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
     let waits = Arc::new(Mutex::new(Waits::default()));
+    let bills = Arc::new(Mutex::new(Bills::default()));
     let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
@@ -1090,6 +1116,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         if gone_for_good || other_account {
             lock(&latch).reset();
             lock(&waits).reset();
+            lock(&bills).reset();
             *lock(&hands) = Hands::new(t.gate_stands);
             latch_of = credential.clone();
         }
@@ -1133,6 +1160,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     out: out.clone(),
                                     latch: latch.clone(),
                                     waits: waits.clone(),
+                                    bills: bills.clone(),
                                     hands: hands.clone(),
                                     clock: cfg.clock.clone(),
                                 };
@@ -1310,13 +1338,15 @@ pub fn frame_json(
         .and_then(|x| x.parkings.as_ref())
         .filter(|p| em.parkings_due(&p.apt, now))
         .cloned();
-    if gsx.is_none() && gates.is_none() {
+    let bills = feed.map(|x| &x.bills).filter(|b| em.bills_due(b, now)).cloned();
+    if gsx.is_none() && gates.is_none() && bills.is_none() {
         return f.to_json_with_tl(tl);
     }
     let mut f = f.clone();
     f.gsx = gsx;
     f.gsx_parkings = gates;
-    // The block and the gate list may push the frame over the relay's limit.
+    f.gsx_bills = bills;
+    // The block, the gate list and the receipts may push the frame over the relay's limit.
     f.fit_to_budget().to_json_with_tl(tl)
 }
 
@@ -2574,6 +2604,7 @@ mod tests {
         GsxFeed {
             block: block(&st, &SimExtras::default(), None, &Default::default()),
             parkings: parkings(&st),
+            bills: vec![],
         }
     }
 
@@ -2594,6 +2625,30 @@ mod tests {
         let gone = frame_json(&f, None, &mut em, None, at(750));
         assert!(gone.contains(r#""gsx":null"#));
         assert!(!frame_json(&f, None, &mut em, None, at(1000)).contains("gsx"));
+    }
+
+    #[test]
+    fn receipts_ride_on_a_frame_when_due_also_without_a_block() {
+        let (mut em, t0) = (Emitter::default(), std::time::Instant::now());
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut fd = feed();
+        assert!(!frame_json(&frame(), None, &mut em, Some(&fd), at(0)).contains("gsxBills"));
+        fd.bills.push(GsxBill {
+            at: 7,
+            apt: "XAAA".into(),
+            k: "CATERING".into(),
+            op: "Acme".into(),
+            cur: "€".into(),
+            amt: 16.88,
+        });
+        let mut v: Value = serde_json::from_str(&frame_json(&frame(), None, &mut em, Some(&fd), at(250))).unwrap();
+        let want = json!([{"at":7,"apt":"XAAA","k":"CATERING","op":"Acme","cur":"€","amt":16.88}]);
+        assert_eq!(v["gsxBills"].take(), want);
+        assert_eq!(v.get("gsx"), None, "the block is not due");
+        let next = frame_json(&frame(), None, &mut em, Some(&fd), at(500));
+        assert!(!next.contains("gsxBills"));
+        assert!(frame_json(&frame(), None, &mut em, Some(&fd), at(60_250)).contains("gsxBills"));
+        assert!(!frame_json(&frame(), None, &mut em, None, at(60_500)).contains("gsxBills"));
     }
 
     #[test]

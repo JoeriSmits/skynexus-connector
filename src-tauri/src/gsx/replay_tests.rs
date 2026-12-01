@@ -5,7 +5,7 @@
 //!
 //! Two tests write what the relay frames carried, per recording, to
 //! `tests/fixtures/gsx/turnaround-*.blocks.jsonl` (`{"at": ms, "gsx"?,
-//! "gsxParkings"?}`, only frames that carried one) and compare with it.
+//! "gsxParkings"?, "gsxBills"?}`, only frames that carried one) and compare with it.
 //! SkyNexus's own tests read those files. `GSX_UPDATE_GOLDEN=1 cargo test
 //! golden` writes them again.
 
@@ -529,7 +529,7 @@ async fn play(f: &Fixture) -> (Vec<Value>, Vec<(String, bool)>) {
         let frame = frame_json(&own(), None, &mut em, r.feed().as_ref(), now);
         let v: Value = serde_json::from_str(&frame).unwrap();
         let mut line = serde_json::Map::from_iter([("at".to_string(), json!(tick))]);
-        for k in ["gsx", "gsxParkings"] {
+        for k in ["gsx", "gsxParkings", "gsxBills"] {
             if let Some(x) = v.get(k) {
                 line.insert(k.into(), x.clone());
             }
@@ -1010,6 +1010,83 @@ async fn de_icing_is_on_the_block_with_the_fluid_of_the_sim_and_outlives_the_soc
     advance(Duration::from_secs(3 * 3_600)).await;
     r.settle().await;
     r.until("not de-iced", |r| r.block().get("deice").is_none()).await;
+}
+
+/// A receipt with this number and total, and a logo of some size.
+fn receipt(number: &str, total: &str) -> Value {
+    let html = format!(
+        "<title>CATERING RECEIPT - Acme Catering</title><style>td {{}}</style><img src=\"data:{}\">\
+         <p>Receipt #:</p><p>{number}</p><table><tr><td>Subtotal</td><td>€9.00</td></tr>\
+         <tr><td>Total</td><td>{total}</td><td>~$ 9.99</td></tr></table>",
+        "A".repeat(50_000)
+    );
+    json!({"v":1,"type":"patch","path":"/receipt","value":{"operator":"Acme Catering","html":html,"logo":"x"}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    let bills = |r: &Rig| serde_json::to_value(r.feed().unwrap().bills).unwrap();
+    assert_eq!(bills(&r), json!([]));
+    r.send(&receipt("GSX-20260101T101010Z-XAAA", "€16.88")).await;
+    let one = |at: u64, apt: &str, amt: f64| json!({"at":EPOCH_MS + at,"apt":apt,"k":"CATERING","op":"Acme Catering","cur":"€","amt":amt});
+    let first = one(r.now(), "XAAA", 16.88);
+    assert_eq!(bills(&r), json!([first]));
+    r.pass(30).await;
+    r.send(&receipt("GSX-20260101T101010Z-XAAA", "€16.88")).await;
+    r.send(&json!({"v":1,"type":"patch","path":"/receipt","value":null}))
+        .await;
+    assert_eq!(bills(&r), json!([first]), "it stays when GSX takes it away");
+    // Not understood: nothing goes out.
+    r.send(&receipt("GSX-20260101T101011Z-XAAA", "a lot")).await;
+    assert_eq!(bills(&r), json!([first]));
+
+    // Again after a reconnect, in the snapshot.
+    r.close().await;
+    r.accept_within(4).await;
+    let mut snap = f.snapshot_at(60_000);
+    snap["receipt"] = receipt("GSX-20260101T101010Z-XAAA", "€16.88")["value"].clone();
+    r.brain.lock().unwrap().snapshot = Some(snap);
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(bills(&r), json!([first]));
+    // And after a restart of GSX, where another one comes.
+    r.send(&engine(false)).await;
+    r.pass(30).await;
+    r.send(&engine(true)).await;
+    r.send(&receipt("A-2", "1.234,56 €")).await;
+    let second = one(r.now(), "EHAM", 1234.56);
+    assert_eq!(
+        bills(&r),
+        json!([first, second]),
+        "a number without an airport has GSX's"
+    );
+
+    let log = fixtures::logged();
+    let lines: Vec<&String> = log.iter().filter(|l| l.contains("receipt")).collect();
+    let want = [
+        "gsx: receipt \"CATERING\", 16.88 \"€\"",
+        "gsx: a receipt that is not understood",
+        "gsx: receipt \"CATERING\", 1234.56 \"€\"",
+    ];
+    assert_eq!(lines, want);
+    let all = log.join(" ");
+    assert!(
+        !all.contains("Acme") && !all.contains("XAAA") && !all.contains("a lot"),
+        "{all}"
+    );
+    // Another account has nothing of it.
+    r.credential.send_replace(Some("snc_2".into()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.brain.lock().unwrap().snapshot = Some(f.snapshot_at(60_000));
+    r.accept().await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(bills(&r), json!([]));
 }
 
 #[tokio::test(start_paused = true)]

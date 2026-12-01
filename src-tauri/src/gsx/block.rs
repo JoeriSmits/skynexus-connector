@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::latch::Done;
 use super::msg::{active, clean, Count, Parking};
+use super::receipt::GsxBill;
 use super::state::GsxState;
 use crate::sim::SimExtras;
 
@@ -30,6 +31,8 @@ const CHANGE_EVERY: Duration = Duration::from_secs(1);
 const HEARTBEAT: Duration = Duration::from_millis(4500);
 /// The gate list is re-sent this often while GSX is read.
 const PARKINGS_EVERY: Duration = Duration::from_secs(60);
+/// The receipts likewise, when they did not change.
+const BILLS_EVERY: Duration = Duration::from_secs(60);
 /// After the block went away, `null` is repeated on the heartbeat this
 /// long (the relay's frame slot may replace a frame before it is sent),
 /// then the field is left off.
@@ -177,7 +180,7 @@ pub mod double_option {
     }
 }
 
-fn icao(s: &str) -> Option<String> {
+pub fn icao(s: &str) -> Option<String> {
     let u = s.trim().to_ascii_uppercase();
     (u.len() == 4 && u.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(u)
 }
@@ -345,6 +348,7 @@ pub struct Emitter {
     sent: Option<GsxBlock>,
     sent_at: Option<Instant>,
     parkings: Option<(String, Instant)>,
+    bills: Option<(Vec<GsxBill>, Instant)>,
     /// When the block went away, and when `null` last went out.
     gone: Option<(Instant, Instant)>,
 }
@@ -357,6 +361,7 @@ impl Emitter {
         let Some(cur) = current else {
             self.sent_at = None;
             self.parkings = None;
+            self.bills = None;
             if self.sent.take().is_some() {
                 self.gone = Some((now, now));
                 return Some(None);
@@ -385,6 +390,22 @@ impl Emitter {
         self.sent = Some(cur.clone());
         self.sent_at = Some(now);
         Some(Some(cur))
+    }
+
+    /// True when the receipts should go on this frame: they changed, or 60 s
+    /// passed. Never without one.
+    pub fn bills_due(&mut self, bills: &[GsxBill], now: Instant) -> bool {
+        if bills.is_empty() {
+            return false;
+        }
+        let due = match &self.bills {
+            Some((sent, at)) if sent == bills => now.saturating_duration_since(*at) >= BILLS_EVERY,
+            _ => true,
+        };
+        if due {
+            self.bills = Some((bills.to_vec(), now));
+        }
+        due
     }
 
     /// True when the gate list of `apt` should go on this frame: the
@@ -918,6 +939,36 @@ mod tests {
         assert!(e.parkings_due("EGLL", at(62)), "airport changed");
     }
 
+    fn bill(op: &str, at: u64) -> GsxBill {
+        GsxBill {
+            at,
+            apt: "XAAA".into(),
+            k: "CATERING".into(),
+            op: op.into(),
+            cur: "€".into(),
+            amt: 16.88,
+        }
+    }
+
+    #[test]
+    fn receipts_go_out_on_change_and_every_60_s() {
+        let (mut e, t0) = (Emitter::default(), Instant::now());
+        let at = |s| t0 + Duration::from_secs(s);
+        let one = [bill("Acme", 1)];
+        let two = [bill("Acme", 1), bill("Acme", 2)];
+        assert!(!e.bills_due(&[], at(0)));
+        assert!(e.bills_due(&one, at(1)));
+        assert!(!e.bills_due(&one, at(2)));
+        assert!(!e.bills_due(&one, at(60)));
+        assert!(e.bills_due(&one, at(61)));
+        assert!(e.bills_due(&two, at(62)), "another one");
+        assert!(!e.bills_due(&two, at(63)));
+        assert!(!e.bills_due(&[], at(64)));
+        // GSX was away: a viewer may have joined.
+        assert_eq!(e.on_frame(at(65), None), None);
+        assert!(e.bills_due(&two, at(66)));
+    }
+
     #[test]
     fn a_list_too_big_for_the_efb_is_no_list() {
         let list = |n: usize, len: usize| {
@@ -1027,12 +1078,17 @@ mod tests {
         );
         let before = f.gsx.clone();
         let parkings_before = f.gsx_parkings.clone();
+        f.gsx_bills = Some((0..8).map(|i| bill(&"\u{20ac}".repeat(24), u64::MAX - i)).collect());
+        let bills = f.gsx_bills.clone();
         let f = f.fit_to_budget();
         assert!(f.to_json().len() <= MAX_FRAME_BYTES);
         assert!(f.to_json().contains("\"gsxParkings\":{\"apt\":\"EHAM\""));
         assert!(f.to_json_with_tl(Some("0123456789ab")).contains("\"gsxParkings\""));
         assert_eq!(f.gsx, before);
         assert_eq!(f.gsx_parkings, parkings_before);
+        assert_eq!(f.gsx_bills, bills);
+        let v: Value = serde_json::from_str(&f.to_json_with_tl(Some("0123456789ab"))).unwrap();
+        assert_eq!(v["gsxBills"][7]["amt"], 16.88);
         assert!(f.traffic.as_ref().is_some_and(|t| t.len() < 150), "traffic trimmed");
     }
 }

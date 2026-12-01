@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::bgl::BglList;
 use super::detect::Hello;
 use super::hands::GateNames;
+use super::receipt::{self, Receipt};
 
 /// The most of a menu page that is kept.
 const MENU_ENTRIES: usize = 64;
@@ -126,6 +127,8 @@ pub struct Update {
     pub simbrief: Change<Simbrief>,
     /// The entries of the menu page GSX shows; none when no menu is open.
     pub menu: Change<Vec<String>>,
+    /// A receipt GSX has; it is never removed.
+    pub receipt: Option<Receipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,11 +200,12 @@ fn snapshot(v: &Value) -> Msg {
         handler: v.get("handlerData").and_then(handler),
         simbrief: v.get("simbrief").and_then(simbrief),
         menu: v.get("menu").and_then(menu),
+        receipt: v.get("receipt").and_then(receipt::parse),
     };
     if u.services.is_some() || u.handler.is_some() {
         return Msg::Update(u);
     }
-    if u.menu.is_none() {
+    if u.menu.is_none() && u.receipt.is_none() {
         return Msg::Other;
     }
     Msg::Update(Update { simbrief: None, ..u })
@@ -218,6 +222,7 @@ fn patch(v: &Value) -> Msg {
         "/handlerData" => u.handler = handler(value),
         "/simbrief" => u.simbrief = simbrief(value),
         "/menu" => u.menu = menu(value),
+        "/receipt" => u.receipt = receipt::parse(value),
         _ => {}
     }
     if u == Update::default() {
@@ -692,6 +697,28 @@ mod tests {
         assert!(u.menu.is_some() && u.services.is_some());
         let only = update(json!({"type":"snapshot","menu":{"entries":["a"]},"simbrief":{"gen":1}}));
         assert_eq!((only.menu, only.simbrief), (Some(Some(vec!["a".into()])), None));
+    }
+
+    #[test]
+    fn a_receipt_comes_in_a_patch_or_a_snapshot_already_read() {
+        let html = "<title>FUEL RECEIPT</title><tr><td>Total</td><td>€5.00</td></tr>";
+        let v = json!({"operator":"Acme Fuel","html":html,"logo":"x".repeat(1_000)});
+        let want = receipt::parse(&v);
+        assert!(matches!(want, Some(Receipt::Read(_))));
+        let patch = json!({"type":"patch","path":"/receipt","value":v});
+        let u = update(patch);
+        assert_eq!((&u.receipt, u.services, u.menu), (&want, None, None));
+        assert_eq!(update(json!({"type":"snapshot","receipt":v})).receipt, want);
+        assert_eq!(
+            update(json!({"type":"snapshot","services":[],"receipt":v})).receipt,
+            want
+        );
+        for none in [json!(null), json!("x"), json!({"operator":"Acme Fuel","html":null})] {
+            let patch = json!({"type":"patch","path":"/receipt","value":none});
+            assert_eq!(Msg::parse(&patch), Msg::Other, "{none}");
+        }
+        let u = update(json!({"type":"patch","path":"/receipt","value":{"html":html}}));
+        assert_eq!(u.receipt, Some(Receipt::Unread));
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod latch;
 pub mod msg;
 pub mod own_menu;
 pub mod port;
+pub mod receipt;
 pub mod record;
 pub mod runner;
 pub mod setting;

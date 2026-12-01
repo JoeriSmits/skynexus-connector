@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::gsx::block::{GsxBlock, GsxParkings};
+use crate::gsx::receipt::GsxBill;
 
 /// The schema version this connector speaks.
 pub const FRAME_VERSION: u8 = 1;
@@ -127,6 +128,9 @@ pub struct Frame {
     pub gsx: Option<Option<GsxBlock>>,
     #[serde(rename = "gsxParkings", default, skip_serializing_if = "Option::is_none")]
     pub gsx_parkings: Option<GsxParkings>,
+    /// GSX's receipts, the newest last.
+    #[serde(rename = "gsxBills", default, skip_serializing_if = "Option::is_none")]
+    pub gsx_bills: Option<Vec<GsxBill>>,
 }
 
 impl Frame {
@@ -139,6 +143,7 @@ impl Frame {
             traffic: None,
             gsx: None,
             gsx_parkings: None,
+            gsx_bills: None,
         }
     }
 
@@ -249,6 +254,8 @@ impl Frame {
             gsx: &'a Option<Option<GsxBlock>>,
             #[serde(rename = "gsxParkings", skip_serializing_if = "Option::is_none")]
             gsx_parkings: &'a Option<GsxParkings>,
+            #[serde(rename = "gsxBills", skip_serializing_if = "Option::is_none")]
+            gsx_bills: &'a Option<Vec<GsxBill>>,
         }
         let view = View {
             v: self.v,
@@ -258,6 +265,7 @@ impl Frame {
             traffic: &self.traffic,
             gsx: &self.gsx,
             gsx_parkings: &self.gsx_parkings,
+            gsx_bills: &self.gsx_bills,
         };
         serde_json::to_string(&view).expect("frame serialises")
     }

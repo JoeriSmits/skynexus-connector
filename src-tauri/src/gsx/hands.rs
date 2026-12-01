@@ -1174,6 +1174,16 @@ mod tests {
         t.stop();
         t.hd(A, None);
         assert!(!t.off());
+        // Those of an airport before its parkings count with them.
+        let mut t = T::new();
+        t.put(&json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XAAA"}}}));
+        for n in 0..LINES_MAX + 50 {
+            t.page(&[&format!("Line {n}")]);
+        }
+        t.page(&[]);
+        assert_eq!(t.hands.here.len(), LINES_MAX);
+        t.hd(A, None);
+        assert!(t.off());
     }
 
     #[test]
@@ -1266,6 +1276,23 @@ mod tests {
         assert_eq!(t.hd(A, Some("Gate B1")), None);
         t.hd(A, None);
         assert!(!t.off());
+        // The same of a page before the parkings of its airport.
+        for (closed, off) in [(true, false), (false, true)] {
+            for bare in [true, false] {
+                let mut t = T::new();
+                t.hands.stands = Duration::ZERO;
+                if bare {
+                    t.put(&json!({"type":"patch","path":"/handlerData","value":{"airport":{"icao":"XAAA"}}}));
+                }
+                t.page(&GATES);
+                if closed {
+                    t.page(&[]);
+                }
+                t.hd(A, Some("Gate B1"));
+                t.hd(A, None);
+                assert_eq!(t.off(), off, "one that is still shown is judged when it leaves");
+            }
+        }
         // A page before the first data of a socket has no airport either.
         let mut t = T::taxiing();
         t.redial(60_000);

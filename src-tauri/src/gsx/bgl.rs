@@ -284,9 +284,8 @@ impl BglList {
     /// is not the one with this index.
     pub fn names_another(&self, v: &str, i: usize) -> bool {
         let v = normal(v).to_lowercase();
-        let own = self.found.get(i).map_or(&[][..], |f| &f.of);
         let others = self.found.iter().enumerate().filter(|(j, _)| *j != i);
-        let of = others.flat_map(|(_, f)| &f.of).filter(|b| !own.contains(b));
+        let of = others.flat_map(|(_, f)| &f.of);
         of.flat_map(Bgl::names).any(|n| n.to_lowercase() == v)
     }
 }
@@ -426,6 +425,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_without_a_number_is_unclear() {
+        let v = json!({"22": {"None": entry("T|Gate 1")}});
+        assert_eq!(says(&v, &["T|Gate 1"]), [["?"]]);
+    }
+
+    #[test]
+    fn a_template_without_an_area_is_the_name_behind_it() {
+        let v = json!({"22": {"35": entry("Gate #"), "36": entry(" ")}});
+        let got = says(&v, &["T|Gate 35", "T | "]);
+        assert_eq!(got, [vec!["Gate K 35"], vec![]]);
+        assert_eq!(says(&v, &["Gate 35"]), [["Gate K 35"]]);
+        let v = json!({"22": {"35": entry("T|Gate #")}});
+        assert_eq!(says(&v, &["Gate 35", "N|Gate 35"]), [vec![""; 0], vec![]]);
+    }
+
+    #[test]
     fn a_suffix_letter_is_one_capital() {
         let v = json!({"22": {"None": entry("T|Gate #§"), "7": entry("T|Seven§")}});
         let got = says(
@@ -560,7 +575,11 @@ mod tests {
         let unclear =
             json!({"22": {"None": entry("f")}, "23": {"7": entry("N|Gate #")}, "24": {"7": entry("N|Gate #")}});
         assert!(may(&unclear, &["E|Gate K7", "N|Gate 7"], "K", "7"));
+        let unclear =
+            json!({"22": {"None": entry("f")}, "23": {"7": entry("N|Gate #")}, "24": {"None": entry("N|Gate 7")}});
+        assert!(may(&unclear, &["E|Gate K7", "N|Gate 7"], "K", "7"));
         // Understood by one of its gates: the others are not of it.
+        assert!(!may(&v, &["E|Gate K7", "T|Gate 1", "N|Gate 7"], "K", "7"));
         assert!(!may(&v, &["E|Gate K7", "N|Gate 7", "T|Gate 1"], "K", "7"));
         // One that only gives numbers with an entry of their own is not.
         let own = json!({"22": {"None": entry("T|Gate #"), "1": entry("f")}});

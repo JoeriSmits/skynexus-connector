@@ -1183,6 +1183,11 @@ mod tests {
         assert_eq!(why(list(), json!({"12":{"1":entry("T|Gate #")}})), None);
         let own = json!([{"uiGateName":"Gate 1","uiName":"T | Gate 1","bglName":"Gate X"}]);
         assert_eq!(why(own, json!({"12":{"1":entry("T|Gate #")}})), Some("not needed"));
+        // What is derived is not looked for then.
+        let all = gates(json!([named("T", "Gate K1")]));
+        let bgl = BglList::parse(Some(&json!({"22":{"1":entry("T|Gate K#")}})), &all);
+        let p = plan("Gate K1", Some(&shown(&all)), &all, &bgl).unwrap();
+        assert_eq!(p.unused.last(), Some(&(BGL_DERIVED, ABSENT)));
         let twice = json!([named("T", "Gate 1"), {"uiGateName":"Gate A 1"}]);
         assert_eq!(why(twice, json!({"12":{"1":entry("T|Gate #")}})), Some(NOT_UNIQUE));
     }

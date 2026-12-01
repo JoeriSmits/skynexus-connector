@@ -1035,6 +1035,19 @@ async fn what_gsx_asks_rides_on_the_block_for_a_minute_after_it_is_shown() {
         "each showing once"
     );
 
+    // One that the next connection does not have goes a minute after the drop.
+    snap.as_object_mut().unwrap().remove("message");
+    r.brain.lock().unwrap().snapshot = Some(snap.clone());
+    r.close().await;
+    r.pass(1).await;
+    r.accept_within(40).await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(r.block()["msg"], want(first));
+    r.pass(60).await;
+    assert_eq!(r.block().get("msg"), None);
+
     // Another airport ends it, and so does a GSX that stops.
     let mut hd = f.handler_data();
     hd["value"]["airport"]["icao"] = json!("XAAA");
@@ -1054,8 +1067,10 @@ async fn what_gsx_asks_rides_on_the_block_for_a_minute_after_it_is_shown() {
     r.close().await;
     r.again(2, false, &[engine(true), services()]).await;
     assert_eq!(r.block().get("msg"), None);
-    // Another account has nothing of it.
+    // Another account has nothing of it, at the same airport.
+    r.send(&f.handler_data()).await;
     r.send(&message("Please set the brake")).await;
+    assert!(r.block().get("msg").is_some());
     r.credential.send_replace(Some("snc_2".into()));
     r.until("no block", |r| r.feed().is_none()).await;
     snap.as_object_mut().unwrap().remove("message");

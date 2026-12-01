@@ -181,6 +181,10 @@ mod tests {
             shown(" Please\r\n set\tthe brake ").unwrap().text,
             "Please set the brake"
         );
+        assert_eq!(
+            shown("Please\u{7}set\u{0} the brake").unwrap().text,
+            "Please set the brake"
+        );
         for (letter, n) in [("e", 100), ("\u{e9}", 100), ("\u{1F6EB}", 50)] {
             let t = shown(&letter.repeat(5_000)).unwrap().text;
             assert_eq!((t.chars().count(), t.encode_utf16().count()), (n, 100));
@@ -341,10 +345,9 @@ mod tests {
         t.see(1_005, "Please wait");
         t.m.reset();
         assert_eq!(t.now(1_006), None);
-        t.m.at(Some("XCCC"));
         t.see(1_007, "Please wait");
         t.m.at(Some("XCCC"));
-        assert_eq!(t.now(1_008), of("Please wait", 1_007));
+        assert_eq!(t.now(1_008), of("Please wait", 1_007), "the first airport again");
     }
 
     #[test]

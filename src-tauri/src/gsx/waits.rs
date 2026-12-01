@@ -402,6 +402,12 @@ mod tests {
         t.boards(70_000, &[]);
         assert_eq!(t.news[3..], [over(19)]);
         assert_eq!(t.w.deadline(), None);
+        // Of two the one that went first.
+        let mut two = T::new();
+        two.boards(0, &["open 1L", "open 2L"]);
+        two.boards(1_000, &["open 2L"]);
+        two.boards(3_000, &[]);
+        assert_eq!(two.w.deadline(), Some(two.t0 + Duration::from_millis(6_001)));
         // Forgotten is no news.
         t.boards(80_000, &["open 1L"]);
         t.w.reset();

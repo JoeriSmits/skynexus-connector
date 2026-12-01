@@ -61,7 +61,7 @@ impl Gate {
 
 /// The letter of a group of gates that have one.
 fn letter(group: u64) -> Option<char> {
-    let i = group.checked_sub(GATE_A).filter(|_| group <= GATE_Z)?;
+    let i = group.checked_sub(GATE_A)?;
     Some(char::from(b'A' + u8::try_from(i).ok()?))
 }
 
@@ -146,9 +146,6 @@ impl BglList {
                 continue;
             }
             self.gates.push(Gate { group, number, name });
-            if self.gates.len() > ENTRIES_MAX {
-                return;
-            }
         }
     }
 
@@ -299,6 +296,10 @@ mod tests {
             assert!(l.may_have("K", "35") && !l.may_have("K", "36"), "{e}");
             assert_eq!(l.of(&parking("Gate 35", None)), Says::Nothing, "{e}");
         }
+        let l = list(json!({"22": {"35": entry(&long), "36": entry("Gate # #")}}));
+        for name in [&long, "Gate 36 36", "Gate # #"] {
+            assert_eq!(l.of(&parking(name, None)), Says::Nothing, "{name}");
+        }
         // A group that is no number, or none the sim has; and no object.
         for v in [
             json!({"38": {"1": entry("a | Gate #")}}),
@@ -319,6 +320,8 @@ mod tests {
             json!([]),
             json!({"22": {"None": [], "35": []}}),
             json!({"22": {}}),
+            json!({"22": null}),
+            json!({"22": []}),
             // Parkings, gates without a letter and docks have other names.
             json!({"0": {"1": [1]}, "1": {"x": 1}, "10": 7, "11": {"1": entry(" ")}}),
         ] {

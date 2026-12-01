@@ -146,8 +146,7 @@ fn undecimal(s: &str) -> String {
 /// What a menu page can call a parking in brackets.
 fn names(p: &Parking) -> Vec<String> {
     let all = [&p.name, &p.name_ps, &p.gate_name];
-    let names = all.into_iter().flatten().map(|n| single_spaces(n));
-    names.filter(|n| !n.is_empty()).collect()
+    all.into_iter().flatten().map(|n| single_spaces(n)).collect()
 }
 
 /// The texts in brackets.
@@ -183,10 +182,10 @@ pub struct Hands {
     missed: bool,
     /// The airport at which it came at a gate where the aircraft may or may
     /// not be parked.
-    unsure: Option<String>,
+    unsure: Option<Of<()>>,
     /// Which socket this is.
     socket: u64,
-    /// When the one before it was gone, until this one's first data.
+    /// When the last one with data was gone.
     gone: Option<Instant>,
     /// The airport GSX had then.
     followed: Option<String>,
@@ -281,6 +280,7 @@ impl Hands {
         }
         follow(&mut self.off, airport, now);
         follow(&mut self.own, airport, now);
+        follow(&mut self.unsure, airport, now);
         let since = self.gate.take();
         self.gate = st.gate().map(|g| {
             let stays = since.filter(|(name, _)| same && name == g);
@@ -288,16 +288,14 @@ impl Hands {
         });
         self.airport = airport.map(String::from);
         if std::mem::take(&mut self.missed) {
-            let followed = airport.is_some() && self.followed.as_deref() == airport;
+            let followed = self.followed.as_deref() == airport;
             if !(followed && self.short_gap(now)) {
-                self.unsure = self.airport.clone();
+                self.unsure = airport.map(|a| Of::new(a, ()));
             }
         }
-        self.gone = None;
         self.followed = self.airport.clone();
-        self.unsure
-            .take_if(|a| airport.is_some_and(|b| b != a.as_str()) || (airport.is_some() && st.gate().is_none()))
-            .is_some_and(|a| airport == Some(a.as_str()))
+        let unparked = |o: &mut Of<()>| Some(o.airport.as_str()) == airport && st.gate().is_none();
+        self.unsure.take_if(unparked).is_some()
     }
 
     /// Looks at what GSX sent: whether its handlerData (then in `st`), and its
@@ -368,7 +366,7 @@ impl Hands {
     pub fn off(&self, now: Instant) -> Option<&'static str> {
         let airport = self.airport.as_deref()?;
         let off = self.off.as_ref().filter(|o| o.airport == airport).map(|o| o.what);
-        let unsure = self.unsure.as_deref() == Some(airport);
+        let unsure = self.unsure.as_ref().is_some_and(|o| o.airport == airport);
         off.or(unsure.then_some(UNKNOWN)).filter(|_| !self.at_gate(now))
     }
 }
@@ -672,6 +670,7 @@ mod tests {
         t.pass(2_000);
         assert!(!t.off());
         // A moment without a gate there, and it is as before again.
+        t.page(&[]);
         t.hd(A, None);
         assert!(t.off());
         t.hd(A, Some("Gate B2"));
@@ -867,6 +866,19 @@ mod tests {
         assert!(!t.off());
         t.hd(B, None);
         assert!(!t.off());
+        // Back there: for a moment as before, later it is over.
+        for (away, off) in [(5_000, true), (FLICK.as_millis() as u64, false)] {
+            for other in [None, B] {
+                let mut t = T::connected(true);
+                t.hd(A, Some("Gate B1"));
+                t.hd(other, None);
+                t.pass(away);
+                t.hd(A, Some("Gate B1"));
+                assert_eq!(t.off(), off, "{other:?} {away}");
+                t.hd(A, None);
+                assert_eq!(t.off(), off, "{other:?} {away}");
+            }
+        }
         // A GSX that stops has nothing to know.
         let mut t = T::connected(true);
         t.hd(A, Some("Gate B1"));
@@ -999,6 +1011,14 @@ mod tests {
             t.redial(gap);
             t.hd(A, None);
             assert_eq!(!t.off(), kept, "{gap}");
+            // Not the first socket of the Connector.
+            let mut t = T::taxiing();
+            t.redial(1_000);
+            t.hd(A, None);
+            t.stop();
+            t.redial(gap);
+            t.hd(A, None);
+            assert_eq!(!t.off(), kept, "{gap}");
         }
     }
 
@@ -1107,6 +1127,10 @@ mod tests {
             t.page(&["Stand 1 - Medium", "Change [West | Stand 1]"]);
             t.put(&hd);
             assert!(t.off(), "{page}");
+            // And on a page that comes after its parkings.
+            let mut t = T::new();
+            t.put(&hd);
+            assert!(t.page(&[page]).is_some(), "{page}");
         }
     }
 
@@ -1129,6 +1153,7 @@ mod tests {
         for n in 0..LINES_MAX {
             t.page(&[&format!("Line {n}")]);
         }
+        t.page(&["Line 7"]);
         t.page(&[]);
         assert_eq!(t.hands.lines.len(), LINES_MAX);
         let full = |mut t: T| {

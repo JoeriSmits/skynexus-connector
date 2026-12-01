@@ -7,6 +7,7 @@
 use serde_json::Value;
 
 use super::bgl::BglList;
+use super::billing::{self, Builder, Operators};
 use super::detect::Hello;
 use super::hands::GateNames;
 use super::message::{self, Shown};
@@ -128,6 +129,9 @@ pub struct Update {
     pub simbrief: Change<Simbrief>,
     /// The entries of the menu page GSX shows; none when no menu is open.
     pub menu: Change<Vec<String>>,
+    /// The bills GSX is making, and the operators.
+    pub billing: Change<Vec<Builder>>,
+    pub operators: Change<Operators>,
     /// The message GSX shows; none when it shows nothing.
     pub message: Change<Shown>,
     /// A receipt GSX has; it is never removed.
@@ -203,6 +207,8 @@ fn snapshot(v: &Value) -> Msg {
         handler: v.get("handlerData").and_then(handler),
         simbrief: v.get("simbrief").and_then(simbrief),
         menu: v.get("menu").and_then(menu),
+        billing: v.get("billing").and_then(billing::parse),
+        operators: v.get("operators").and_then(billing::operators),
         message: v.get("message").and_then(message::parse),
         receipt: v.get("receipt").and_then(receipt::parse),
     };
@@ -212,7 +218,12 @@ fn snapshot(v: &Value) -> Msg {
     if u.menu.is_none() && u.receipt.is_none() && u.message.is_none() {
         return Msg::Other;
     }
-    Msg::Update(Update { simbrief: None, ..u })
+    Msg::Update(Update {
+        simbrief: None,
+        billing: None,
+        operators: None,
+        ..u
+    })
 }
 
 /// `{path, value}`: the new value of one whole top-level key.
@@ -226,6 +237,8 @@ fn patch(v: &Value) -> Msg {
         "/handlerData" => u.handler = handler(value),
         "/simbrief" => u.simbrief = simbrief(value),
         "/menu" => u.menu = menu(value),
+        "/billing" => u.billing = billing::parse(value),
+        "/operators" => u.operators = billing::operators(value),
         "/message" => u.message = message::parse(value),
         "/receipt" => u.receipt = receipt::parse(value),
         _ => {}
@@ -720,6 +733,32 @@ mod tests {
         assert_eq!(u.message, Some(None));
         let wrong = json!({"type":"patch","path":"/message","value":{"text":"Please wait"}});
         assert_eq!(Msg::parse(&wrong), Msg::Other);
+    }
+
+    #[test]
+    fn billing_and_operators_come_in_a_patch_or_a_snapshot() {
+        let bill = json!({"builders":[{"friendly":"Fuel","subtotal":1.5}],"timers":[1]});
+        let ops = json!({"fuel":"Acme Fuels"});
+        let (b, o) = (billing::parse(&bill), billing::operators(&ops));
+        assert!(matches!((&b, &o), (Some(Some(_)), Some(Some(_)))));
+        let u = update(json!({"type":"patch","path":"/billing","value":bill}));
+        assert_eq!((&u.billing, &u.operators), (&b, &None));
+        let u = update(json!({"type":"patch","path":"/operators","value":ops}));
+        assert_eq!((&u.billing, &u.operators), (&None, &o));
+        let u = update(json!({"type":"snapshot","services":[],"billing":bill,"operators":ops}));
+        assert_eq!((u.billing, u.operators), (b, o));
+        // One without services and handlerData says nothing of them.
+        let only = json!({"type":"snapshot","billing":bill,"operators":ops});
+        assert_eq!(Msg::parse(&only), Msg::Other);
+        let u = update(json!({"type":"snapshot","menu":{"entries":["a"]},"billing":bill,"operators":ops}));
+        assert_eq!((u.billing, u.operators), (None, None));
+        for path in ["/billing", "/operators"] {
+            let u = update(json!({"type":"patch","path":path,"value":null}));
+            assert_eq!(u.billing.is_some(), path == "/billing");
+            assert_eq!(u.operators.is_some(), path == "/operators");
+            let wrong = json!({"type":"patch","path":path,"value":"x"});
+            assert_eq!(Msg::parse(&wrong), Msg::Other);
+        }
     }
 
     #[test]

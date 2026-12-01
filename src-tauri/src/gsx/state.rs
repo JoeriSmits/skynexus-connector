@@ -1,6 +1,7 @@
 //! The merged GSX state of one connection: the snapshots and patches of the
 //! Remote API, cut down to what SkyNexus uses ([`super::msg`]).
 
+use super::billing::{Builder, Operators};
 use super::msg::{Handler, Parking, Service, Simbrief, Update};
 
 /// A snapshot sets the keys it carries and a patch one key; a key that is
@@ -12,6 +13,9 @@ pub struct GsxState {
     services: Option<Vec<Service>>,
     handler: Option<Box<Handler>>,
     simbrief: Option<Simbrief>,
+    /// None until GSX said something of it.
+    billing: Option<Vec<Builder>>,
+    operators: Option<Operators>,
 }
 
 impl GsxState {
@@ -24,6 +28,12 @@ impl GsxState {
         }
         if let Some(v) = u.simbrief {
             self.simbrief = v;
+        }
+        if let Some(v) = u.billing {
+            self.billing = Some(v.unwrap_or_default());
+        }
+        if let Some(v) = u.operators {
+            self.operators = v;
         }
     }
 
@@ -78,6 +88,15 @@ impl GsxState {
 
     pub fn handler(&self) -> Option<&Handler> {
         self.handler.as_deref()
+    }
+
+    /// The bills GSX is making; None when it did not say.
+    pub fn billing(&self) -> Option<&[Builder]> {
+        self.billing.as_deref()
+    }
+
+    pub fn operators(&self) -> Option<&Operators> {
+        self.operators.as_ref()
     }
 
     pub fn simbrief(&self) -> Option<&Simbrief> {

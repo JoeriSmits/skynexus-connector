@@ -48,7 +48,7 @@ pub struct Latch {
 }
 
 /// GSX raw states in which a service is being performed, not only requested.
-fn performs(state: u8) -> bool {
+pub(super) fn performs(state: u8) -> bool {
     matches!(state, 5 | 7)
 }
 

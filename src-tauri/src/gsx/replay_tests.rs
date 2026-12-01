@@ -1215,6 +1215,111 @@ async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
     assert_eq!(bills(&r), json!([]));
 }
 
+/// The bills GSX is making, and its timers, as it sends them every second.
+fn billing(ground: f64, second: u64) -> Value {
+    json!({"v":1,"type":"patch","path":"/billing","value":{
+        "builders":[{"friendly":"Ground Handling","subtotal":ground,
+            "lines":[{"amount":ground,"description":"Made up"}]}],
+        "timers":[{"amount":0,"friendly":"A bus","hours":second as f64 / 3600.0,"running":true}],
+        "fxSnapshot":{"fxRate":0.5,"localCurrency":"EUR","canonicalCurrency":null}}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bill_gsx_is_making_goes_out_when_its_amount_changes() {
+    let f = fixtures::board();
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    let bills = |r: &Rig| serde_json::to_value(r.feed().unwrap().bills).unwrap();
+    let ops = json!({"v":1,"type":"patch","path":"/operators","value":{"handling":"Acme Ground"}});
+    r.send(&ops).await;
+    r.send(&billing(20.0, 0)).await;
+    let first = r.now();
+    let of = |at: u64, amt: f64| json!({"at":EPOCH_MS + at,"apt":"EHAM","k":"GROUND HANDLING","op":"Acme Ground","cur":"€","amt":amt});
+    assert_eq!(bills(&r), json!([of(first, 10.0)]));
+    // Every second the same again is no news.
+    let (mut em, std0) = (Emitter::default(), std::time::Instant::now());
+    let mut seen = r.out.clone();
+    seen.borrow_and_update();
+    let mut sent = 0;
+    for s in 1..=30u64 {
+        r.pass(1).await;
+        r.send(&billing(20.0, s)).await;
+        let now = std0 + Duration::from_secs(s);
+        let frame = frame_json(&own(), None, &mut em, r.feed().as_ref(), now);
+        sent += usize::from(frame.contains("gsxBills"));
+    }
+    assert!(!seen.has_changed().unwrap());
+    assert_eq!(sent, 1);
+    r.send(&billing(30.0, 31)).await;
+    let frame = frame_json(&own(), None, &mut em, r.feed().as_ref(), std0 + Duration::from_secs(31));
+    assert!(frame.contains("\"amt\":15.0"), "{frame}");
+
+    // Over a dropped socket it is the same one, with the amount of now.
+    r.close().await;
+    r.accept_within(4).await;
+    let mut snap = f.snapshot_at(60_000);
+    snap["billing"] = billing(32.0, 40)["value"].clone();
+    r.brain.lock().unwrap().snapshot = Some(snap.clone());
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    assert_eq!(bills(&r), json!([of(first, 16.0)]));
+    // It goes, and its receipt takes its place.
+    r.send(&json!({"v":1,"type":"patch","path":"/billing","value":null}))
+        .await;
+    assert_eq!(bills(&r), json!([of(first, 16.0)]));
+    let mut paid = receipt("GSX-20260102T030405Z-EHAM", "€19.36");
+    let html = paid["value"]["html"]
+        .as_str()
+        .unwrap()
+        .replace("CATERING", "GROUND HANDLING");
+    paid["value"]["html"] = json!(html);
+    r.send(&paid).await;
+    assert_eq!(bills(&r), json!([of(first, 19.36)]));
+    let log = fixtures::logged();
+    let lines: Vec<&String> = log.iter().filter(|l| l.contains("HANDLING")).collect();
+    let want = [
+        "gsx: bill \"GROUND HANDLING\", 10.00 \"€\"",
+        "gsx: bill \"GROUND HANDLING\", 16.00 \"€\"",
+        "gsx: receipt \"GROUND HANDLING\", 19.36 \"€\"",
+    ];
+    assert_eq!(lines, want);
+    assert!(!log.join(" ").contains("Acme"));
+
+    // GSX stops while it makes one: its last amount is in the log.
+    let next = f.handler_data();
+    let mut there = next.clone();
+    there["value"]["airport"]["icao"] = json!("XAAA");
+    r.send(&there).await;
+    r.send(&billing(2.0, 50)).await;
+    let second = r.now();
+    r.send(&billing(4.0, 51)).await;
+    r.brain.lock().unwrap().snapshot = None;
+    r.send(&engine(false)).await;
+    assert_eq!(
+        fixtures::logged().iter().filter(|l| l.contains("2.00 \"€\"")).count(),
+        1
+    );
+    r.send(&engine(true)).await;
+    r.send(&there).await;
+    assert_eq!(bills(&r)[1]["at"], json!(EPOCH_MS + second));
+    assert_eq!(
+        (&bills(&r)[1]["apt"], &bills(&r)[1]["amt"]),
+        (&json!("XAAA"), &json!(2.0))
+    );
+    // Another account has nothing of it, and what still runs is new to it.
+    r.credential.send_replace(Some("snc_2".into()));
+    r.until("no block", |r| r.feed().is_none()).await;
+    r.brain.lock().unwrap().snapshot = Some(snap);
+    r.accept().await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    let only =
+        json!({"at":EPOCH_MS + r.now(),"apt":"EHAM","k":"GROUND HANDLING","op":"Ground Handling","cur":"€","amt":16.0});
+    assert_eq!(bills(&r), json!([only]));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_dropped_socket_is_redialled_and_keeps_what_got_done() {
     let f = fixtures::board();

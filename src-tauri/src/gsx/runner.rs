@@ -65,6 +65,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
+use super::billing::Told;
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings, Kept};
 use super::client::GsxClient;
 use super::commands::{
@@ -442,6 +443,7 @@ impl Session {
             lock(&self.cfg.latch).pause();
             lock(&self.cfg.waits).pause(Instant::now());
             lock(&self.cfg.messages).stopped();
+            self.log_bills(lock(&self.cfg.bills).stopped(Instant::now()));
             lock(&self.cfg.hands).stopped();
         }
     }
@@ -615,6 +617,16 @@ impl Session {
                 Said::New { id, t } => log::info!("gsx: {id} waits for the pilot: \"{t}\""),
                 Said::Over { id, secs } => log::info!("gsx: {id} no longer waits ({secs} s)"),
             }
+        }
+        let told = lock(&self.cfg.bills).observe(&self.state, now, epoch_ms);
+        self.log_bills(told);
+    }
+
+    /// The amounts of the bills GSX is making, when they are news.
+    fn log_bills(&self, told: Vec<Told>) {
+        for t in told {
+            let kind = brief(&json!(t.k), LOG_VALUE);
+            log::info!("gsx: bill {kind}, {:.2} \"{}\"", t.cents as f64 / 100.0, t.cur);
         }
     }
 

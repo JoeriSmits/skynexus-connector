@@ -13,14 +13,17 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
 
+use super::billing::{Builders, Told};
 use super::block::icao;
 use super::msg::clean;
+use super::state::GsxState;
 
 /// The most the EFB takes, and of each of its texts.
 const MAX: usize = 8;
-const MAX_KIND: usize = 16;
-const MAX_OPERATOR: usize = 24;
+pub(super) const MAX_KIND: usize = 16;
+pub(super) const MAX_OPERATOR: usize = 24;
 const MAX_CURRENCY: usize = 3;
 const MAX_MILLI: u64 = 10_000_000_000;
 /// A receipt's own time is taken when it is this close to now.
@@ -453,6 +456,10 @@ const CODES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD
     PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD \
     TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG";
 
+pub(super) fn is_code(s: &str) -> bool {
+    CODES.split(' ').any(|c| c == s)
+}
+
 /// A sign, a code, or one of the abbreviations in letters: not any word, as
 /// "3 trucks" is no amount.
 fn is_currency(s: &str) -> bool {
@@ -460,7 +467,7 @@ fn is_currency(s: &str) -> bool {
         "kr", "kr.", "Kr", "zł", "Kč", "Ft", "lei", "Fr", "Fr.", "R", "Rs", "RM", "Rp", "S/.",
     ];
     let sign = |c: char| matches!(c, '$' | '£' | '¥' | '₣' | '\u{20A0}'..='\u{20CF}' | '฿' | '﷼');
-    let code = CODES.split(' ').any(|c| c == s);
+    let code = is_code(s);
     let signed = s.contains(sign) && s.chars().all(|c| sign(c) || c.is_alphabetic());
     let short = s.encode_utf16().count() <= MAX_CURRENCY;
     short && (code || signed || LETTERS.contains(&s))
@@ -529,13 +536,24 @@ pub enum Added {
     Nowhere,
 }
 
-/// The receipts that go out: one per number, the newest last.
+/// Puts a bill with the others: the newest last, at most eight.
+pub(super) fn put(list: &mut Vec<GsxBill>, b: GsxBill) {
+    list.push(b);
+    list.sort_by_key(|b| b.at);
+    if list.len() > MAX {
+        list.remove(0);
+    }
+}
+
+/// The bills that go out, the newest last: the receipts, one per number, and
+/// those GSX is making that have no receipt.
 #[derive(Debug, Default)]
 pub struct Bills {
     list: Vec<GsxBill>,
     seen: VecDeque<String>,
     /// Those that did not go out and are in the log.
     told: VecDeque<String>,
+    builders: Builders,
 }
 
 /// Keeps `key`; false when it was there.
@@ -574,24 +592,36 @@ impl Bills {
         if !remember(&mut self.seen, key) {
             return Added::Same;
         }
-        self.list.push(GsxBill {
+        if let Some(i) = self.builders.receipt(&r.kind, &apt, &self.list) {
+            (self.list[i].amt, self.list[i].cur) = (amt, r.currency);
+            return Added::New;
+        }
+        let bill = GsxBill {
             at,
             apt,
             k: r.kind,
             op: r.operator,
             cur: r.currency,
             amt,
-        });
-        self.list.sort_by_key(|b| b.at);
-        if self.list.len() > MAX {
-            self.list.remove(0);
-        }
+        };
+        put(&mut self.list, bill);
         Added::New
     }
 
     /// A receipt that is not understood; whether it is the first time.
     pub fn unread(&mut self, key: String) -> bool {
         remember(&mut self.told, key)
+    }
+
+    /// Takes the state of a GSX that runs, after every message: what it is
+    /// making. The amounts that are new, for the log.
+    pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64) -> Vec<Told> {
+        self.builders.observe(&mut self.list, st, now, epoch_ms)
+    }
+
+    /// GSX stopped.
+    pub fn stopped(&mut self, now: Instant) -> Vec<Told> {
+        self.builders.stopped(now)
     }
 
     pub fn list(&self) -> &[GsxBill] {

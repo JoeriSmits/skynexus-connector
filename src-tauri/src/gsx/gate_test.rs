@@ -27,8 +27,10 @@ use std::time::Duration;
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::WebSocketStream;
 
 use super::commands::{answers_to, brief, digits_mean, may_have_number};
 use super::msg::{parking, Parking};
@@ -150,6 +152,19 @@ pub async fn run_until(
     t: &Timing,
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    let connect = async { Ok(tokio_tungstenite::connect_async(url).await?.0) };
+    run_over(connect, path, url, watch, t, stop).await
+}
+
+/// [`run_until`] over any connection.
+async fn run_over<S: AsyncRead + AsyncWrite + Unpin>(
+    connect: impl Future<Output = Result<WebSocketStream<S>, Error>>,
+    path: &Path,
+    url: &str,
+    watch: bool,
+    t: &Timing,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
     let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
     let mut report = Report {
         file: file.with_context(|| format!("open {}", path.display()))?,
@@ -165,9 +180,8 @@ pub async fn run_until(
     ));
     tokio::pin!(stop);
     let hard = report.started + t.hard;
-    let connect = tokio::time::timeout(t.connect, tokio_tungstenite::connect_async(url));
-    let ws = match connect.await {
-        Ok(Ok((ws, _))) => ws,
+    let ws = match tokio::time::timeout(t.connect, connect).await {
+        Ok(Ok(ws)) => ws,
         _ => {
             report.line(&format!("MISSING: nothing answers at {url}. Is GSX running?"));
             return Ok(());
@@ -199,7 +213,7 @@ pub async fn run_until(
             end = End::Gone;
         }
     }
-    let end_of = |s: &Session, end: End| if s.prepared { End::Prepared } else { end };
+    let end_of = |s: &Session<S>, end: End| if s.prepared { End::Prepared } else { end };
     if watch && end_of(&s, end).watches() {
         s.summary();
         s.say_if_open();
@@ -814,8 +828,6 @@ impl World {
     }
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 /// The menu that is shown, if any.
 #[derive(Debug, Clone, PartialEq)]
 enum Menu {
@@ -827,8 +839,8 @@ enum Menu {
     Lost,
 }
 
-struct Session<'a> {
-    ws: Ws,
+struct Session<'a, S> {
+    ws: WebSocketStream<S>,
     t: &'a Timing,
     report: Report,
     world: World,
@@ -847,7 +859,7 @@ struct Session<'a> {
     answers: Vec<String>,
 }
 
-impl Session<'_> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
     /// Reads until `end`, or until the result with this id.
     async fn hear(&mut self, end: Instant, id: Option<&str>) -> Result<Option<Value>, End> {
         let mut yielded = false;
@@ -1272,56 +1284,15 @@ impl World {
 mod tests {
     use super::super::fixtures;
     use super::*;
-    use futures_util::FutureExt;
     use std::sync::{Arc, Mutex};
-    use tokio::net::TcpListener;
+    use tokio::io::DuplexStream;
 
-    /// What fails a test at once, also in [`steady`]: something was sent that
-    /// may never be.
-    struct Never;
-
-    fn never(sent: bool, what: &str) {
-        if sent {
-            eprintln!("sent, and may never be: {what}");
-            std::panic::panic_any(Never);
-        }
-    }
-
-    /// Runs a test of real times that only checks what must come. A busy PC
-    /// can hold a message or a timer up for longer than such a test allows
-    /// for, so it may fail twice; what is really wrong fails every time. One
-    /// that checks what may not come runs [`once`], with times far apart.
-    async fn steady(test: impl AsyncFn()) {
-        for _ in 0..2 {
-            let run = std::panic::AssertUnwindSafe(test()).catch_unwind();
-            match fixtures::limit(run).await {
-                Ok(()) => return,
-                Err(e) if e.is::<Never>() => std::panic::resume_unwind(e),
-                Err(_) => eprintln!("once more: the PC may have been too busy"),
-            }
-        }
-        fixtures::limit(test()).await;
-    }
-
-    /// Runs a test that may not fail at all.
-    async fn once(test: impl std::future::Future<Output = ()>) {
-        let long = Duration::from_secs(240);
+    /// Runs a test. They run in virtual time over a connection in memory: the
+    /// clock only moves when there is nothing left to do, so how busy the PC
+    /// is changes nothing. One that hangs comes to its end at once.
+    async fn once(test: impl Future<Output = ()>) {
+        let long = Duration::from_secs(24 * 3_600);
         tokio::time::timeout(long, test).await.expect("the test hangs");
-    }
-
-    #[tokio::test]
-    async fn what_may_never_be_sent_fails_a_test_at_once() {
-        for (is_never, runs) in [(true, 1), (false, 3)] {
-            let n = std::sync::atomic::AtomicUsize::new(0);
-            let test = steady(async || {
-                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                never(is_never, "x");
-                panic!("y");
-            });
-            let end = std::panic::AssertUnwindSafe(test).catch_unwind().await;
-            assert!(end.is_err());
-            assert_eq!(n.into_inner(), runs);
-        }
     }
 
     fn ms(n: u64) -> Duration {
@@ -1402,18 +1373,17 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        got: Vec<(Instant2, Value)>,
+        got: Vec<(Instant, Value)>,
         prepared: usize,
         menu: bool,
         /// What it sent of `menuShown`, and when.
-        shown: Vec<(Instant2, bool)>,
+        shown: Vec<(Instant, bool)>,
     }
-
-    type Instant2 = std::time::Instant;
 
     #[derive(Clone)]
     struct Gsx {
-        port: u16,
+        /// The client's end of the connection, until it connects.
+        end: Arc<Mutex<Option<DuplexStream>>>,
         fake: Arc<Mutex<Fake>>,
     }
 
@@ -1506,18 +1476,16 @@ mod tests {
     }
 
     async fn start(s: Spec) -> Gsx {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = l.local_addr().unwrap().port();
+        let (client, server) = tokio::io::duplex(1 << 20);
         let fake = Arc::new(Mutex::new(Fake::default()));
         let (f, w) = (fake.clone(), fake.clone());
         tokio::spawn(async move {
-            let (c, _) = l.accept().await.unwrap();
-            let (mut sink, mut stream) = tokio_tungstenite::accept_async(c).await.unwrap().split();
+            let (mut sink, mut stream) = tokio_tungstenite::accept_async(server).await.unwrap().split();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
             let writer = tokio::spawn(async move {
                 while let Some(v) = rx.recv().await {
                     if let Some(on) = v["value"].as_bool().filter(|_| v["path"] == "/menuShown") {
-                        w.lock().unwrap().shown.push((Instant2::now(), on));
+                        w.lock().unwrap().shown.push((Instant::now(), on));
                     }
                     if sink.send(Message::text(v.to_string())).await.is_err() {
                         return;
@@ -1545,7 +1513,7 @@ mod tests {
             while let Some(Ok(m)) = stream.next().await {
                 let Message::Text(t) = m else { continue };
                 let v: Value = serde_json::from_str(&t).unwrap();
-                f.lock().unwrap().got.push((Instant2::now(), v.clone()));
+                f.lock().unwrap().got.push((Instant::now(), v.clone()));
                 let ok = |id: &Value| json!({"type":"result","id":id,"ok":true,"payload":{"code":"ok"}});
                 match v["verb"].as_str().unwrap_or("") {
                     "state.get" => {
@@ -1633,7 +1601,10 @@ mod tests {
                 }
             }
         });
-        Gsx { port, fake }
+        Gsx {
+            end: Arc::new(Mutex::new(Some(client))),
+            fake,
+        }
     }
 
     fn menu(title: &str, entries: &[&str]) -> Value {
@@ -1700,10 +1671,17 @@ mod tests {
         p
     }
 
+    /// Runs it against `g` until `stop`.
+    async fn drive(path: &Path, g: &Gsx, watch: bool, t: &Timing, stop: impl Future<Output = ()>) {
+        let url = "ws://127.0.0.1/";
+        let end = g.end.lock().unwrap().take().expect("one connection per GSX");
+        let connect = async { Ok(tokio_tungstenite::client_async(url, end).await?.0) };
+        run_over(connect, path, url, watch, t, stop).await.unwrap();
+    }
+
     async fn run_on(name: &str, g: &Gsx, t: &Timing, watch: bool) -> String {
         let path = file(name);
-        let url = format!("ws://127.0.0.1:{}", g.port);
-        run_until(&path, &url, watch, t, std::future::pending()).await.unwrap();
+        drive(&path, g, watch, t, std::future::pending()).await;
         std::fs::read_to_string(&path).unwrap()
     }
 
@@ -1729,7 +1707,7 @@ mod tests {
                 }
                 Some(_) => false,
             };
-            never(!ok, &v.to_string());
+            assert!(ok, "sent, and may never be: {v}");
         }
     }
 
@@ -1738,8 +1716,7 @@ mod tests {
         at("Gate H1", vec![json!({"uiGateName":"Gate H1"})])
     }
 
-    /// Times for a test of what may not be sent: what a busy PC holds up for
-    /// a quarter of a second changes nothing in it.
+    /// Times with room for what comes late on purpose.
     fn roomy() -> Timing {
         Timing {
             connect: ms(10_000),
@@ -1762,9 +1739,9 @@ mod tests {
         of.map(|l| l.to_string()).collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_form_is_asked_for_in_three_rounds() {
-        steady(async || {
+        once(async {
             let (text, g) = run_at("guide", Model::Guide, "Gate H1", plain()).await;
             only_allowed(&g);
             let asked = g.asked();
@@ -1825,9 +1802,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_gsx_that_only_finds_a_gate_with_its_menu_open_shows_as_that() {
-        steady(async || {
+        once(async {
             let (text, g) = run_at("menu", Model::GuideInMenu, "Gate H1", plain()).await;
             only_allowed(&g);
             let found = summary(&text);
@@ -1844,9 +1821,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_ambiguous_answer_is_written_with_its_candidates() {
-        steady(async || {
+        once(async {
             let (text, g) = run_at("search", Model::Search, "Gate H1", plain()).await;
             only_allowed(&g);
             assert_eq!(g.fake.lock().unwrap().prepared, 0);
@@ -1858,7 +1835,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_ok_ends_the_test_at_once_in_capitals() {
         once(async {
             // Gate H10 comes before Gate H1, and this GSX takes the first.
@@ -1874,7 +1851,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_another_parking_could_be_meant_by_is_not_sent() {
         once(async {
             let mut list = plain();
@@ -1983,9 +1960,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_airport_profile_is_in_the_file() {
-        steady(async || {
+        once(async {
             let custom = [json!(["Gate H1", "Gate H2"]), json!({"a":1,"b":2}), json!(2)];
             for (i, c) in custom.into_iter().enumerate() {
                 let mut hd = at("Gate H1", plain());
@@ -2008,7 +1985,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_is_missing_is_written_and_nothing_is_asked() {
         once(async {
             let mut no_gate = at("Gate H1", plain());
@@ -2037,7 +2014,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn another_gate_or_a_gsx_that_stops_ends_the_test() {
         once(async {
             let patch = |hd: Value| json!({"type":"patch","path":"/handlerData","value":hd});
@@ -2073,7 +2050,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_gsx_a_long_test_and_ctrl_c_end_it_with_the_menu_closed() {
         once(async {
             let t = Timing {
@@ -2110,10 +2087,7 @@ mod tests {
             assert_eq!(g.verbs().last().unwrap(), "menu.close");
             let g = gsx(Model::Nothing, hd(), json!(null), vec![]).await;
             let path = file("ctrlc");
-            let (url, t) = (format!("ws://127.0.0.1:{}", g.port), slow());
-            run_until(&path, &url, true, &t, tokio::time::sleep(ms(3_000)))
-                .await
-                .unwrap();
+            drive(&path, &g, true, &slow(), tokio::time::sleep(ms(3_000))).await;
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(
                 text.contains("stopped by you") && !text.contains("watching: pick"),
@@ -2124,7 +2098,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_that_was_open_already_is_left_alone() {
         once(async {
             let open = json!({"type":"patch","path":"/menuShown","value":true});
@@ -2146,7 +2120,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_ok_that_comes_too_late_ends_the_test_too() {
         once(async {
             let late = json!({"type":"result","id":"gt.3","ok":true,"payload":{"code":"ok"}});
@@ -2179,7 +2153,7 @@ mod tests {
         assert_eq!(t.watch, Duration::from_secs(30 * 60));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn there_is_a_gap_between_any_two_messages() {
         once(async {
             let t = Timing { gap: ms(80), ..fast() };
@@ -2188,16 +2162,14 @@ mod tests {
             run_on("gap", &g, &t, false).await;
             let got = g.fake.lock().unwrap();
             assert!(got.got.len() > 10);
-            // All of them together: a busy PC may deliver two close to each
-            // other, but none of the gaps can be missing.
-            let n = got.got.len() as u32;
-            let all = got.got[n as usize - 1].0 - got.got[0].0;
-            assert!(all >= t.gap * (n - 2), "{n} in {all:?}");
+            for w in got.got.windows(2) {
+                assert!(w[1].0 - w[0].0 >= t.gap, "{:?} {:?}", w[0], w[1]);
+            }
         })
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn watching_writes_what_changes_and_nothing_personal() {
         once(async {
             let mut hd = at("Gate H1", plain());
@@ -2232,12 +2204,11 @@ mod tests {
             let after = after.into_iter().map(|m| (last, m)).collect();
             let g = gsx(Model::Nothing, hd, json!("H-Pier | Gate H1 "), after).await;
             let path = file("watch");
-            let url = format!("ws://127.0.0.1:{}", g.port);
             let t = Timing {
                 watch: ms(1_000),
                 ..fast()
             };
-            run_until(&path, &url, true, &t, std::future::pending()).await.unwrap();
+            drive(&path, &g, true, &t, std::future::pending()).await;
             let text = std::fs::read_to_string(&path).unwrap();
             only_allowed(&g);
             for want in [
@@ -2271,15 +2242,15 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn it_appends_and_every_line_is_there_when_it_is_cut_off() {
-        steady(async || {
+        once(async {
             let hd = at("Gate H1", plain());
             let g = gsx(Model::Nothing, hd, json!(null), vec![]).await;
             let path = file("cut");
             std::fs::write(&path, "before\n").unwrap();
-            let (url, t) = (format!("ws://127.0.0.1:{}", g.port), fast());
-            let run = run_until(&path, &url, false, &t, std::future::pending());
+            let t = fast();
+            let run = drive(&path, &g, false, &t, std::future::pending());
             // Dropped in the middle, as when the process is killed.
             let asked = async {
                 while g.asked().len() < 5 {
@@ -2317,7 +2288,7 @@ mod tests {
         all
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_aircraft_that_is_not_parked_is_never_asked_for() {
         once(async {
             for (k, v) in not_parked() {
@@ -2345,9 +2316,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn parked_is_by_either_name_whatever_the_spaces() {
-        steady(async || {
+        once(async {
             for key in ["H-Pier | Gate H1", "  H-Pier  |  Gate H1 ", "Gate H1", " Gate  H1 "] {
                 let mut s = spec(Model::Nothing, at("Gate H1", plain()));
                 s.parking = json!(key);
@@ -2359,7 +2330,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_that_leaves_its_gate_is_not_asked_for_again() {
         once(async {
             let hd = alone();
@@ -2402,7 +2373,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_gsx_that_restarts_is_not_parked_until_it_says_so() {
         once(async {
             for m in [
@@ -2446,8 +2417,7 @@ mod tests {
 
     async fn run_stopped(name: &str, g: &Gsx, t: &Timing, n: usize, more: u64) -> String {
         let path = file(name);
-        let url = format!("ws://127.0.0.1:{}", g.port);
-        run_until(&path, &url, true, t, when_asked(g, n, more)).await.unwrap();
+        drive(&path, g, true, t, when_asked(g, n, more)).await;
         std::fs::read_to_string(&path).unwrap()
     }
 
@@ -2455,7 +2425,7 @@ mod tests {
         g.verbs().iter().filter(|v| *v == verb).count()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_menu_is_closed_also_when_a_late_ok_comes_first() {
         once(async {
             let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
@@ -2479,9 +2449,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_socket_that_drops_with_the_menu_open_is_said() {
-        steady(async || {
+        once(async {
             let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
             let n = forms_sent(&hd);
             for (at, open) in [(1, false), (n + 2, true), (2 * n + 1, false)] {
@@ -2497,7 +2467,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_that_is_not_the_tests_own_is_never_closed() {
         once(async {
             let hd = at("Gate H1", plain());
@@ -2542,11 +2512,10 @@ mod tests {
             s.after_menu = vec![(400, shown(false)), (410, shown(true)), (411, question())];
             let g = start(s).await;
             let wait = Timing { menu: ms(60_000), ..t };
-            let url = format!("ws://127.0.0.1:{}", g.port);
             let stop = async {
                 when_asked(&g, n, 1_200).await;
             };
-            run_until(&file("lostc"), &url, false, &wait, stop).await.unwrap();
+            drive(&file("lostc"), &g, false, &wait, stop).await;
             assert_eq!((times(&g, "menu.open"), times(&g, "menu.close")), (1, 0));
             let mut s = spec(Model::Nothing, hd.clone());
             s.after = vec![
@@ -2573,9 +2542,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_that_gsx_draws_anew_is_still_the_tests() {
-        steady(async || {
+        once(async {
             let hd = at("Gate H1", plain());
             let n = forms_sent(&hd);
             let shown = |on: bool| patch("menuShown", json!(on));
@@ -2604,7 +2573,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nothing_is_sent_while_the_menu_is_away_or_just_back() {
         once(async {
             let hd = alone();
@@ -2641,7 +2610,7 @@ mod tests {
                 let in_it = got
                     .got
                     .iter()
-                    .filter(|(at, _)| *at > from + ms(300) && *at < back + ms(880))
+                    .filter(|(at, _)| *at > from && *at < back + ms(900))
                     .count();
                 drop(got);
                 assert_eq!(in_it, 0, "{text}");
@@ -2654,21 +2623,20 @@ mod tests {
                 s.after_menu = away(back);
                 let g = start(s).await;
                 let wait = Timing { menu: ms(60_000), ..t };
-                let url = format!("ws://127.0.0.1:{}", g.port);
                 let stop = async {
                     while times(&g, "menu.open") == 0 {
                         tokio::time::sleep(ms(2)).await;
                     }
                     tokio::time::sleep(ms(1_700)).await;
                 };
-                run_until(&file("awayc"), &url, false, &wait, stop).await.unwrap();
+                drive(&file("awayc"), &g, false, &wait, stop).await;
                 assert_eq!(times(&g, "menu.close"), closed);
             }
         })
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_late_ok_while_the_menu_is_away_ends_it_too() {
         once(async {
             let hd = alone();
@@ -2697,7 +2665,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_that_never_shows_or_says_nothing_is_not_closed() {
         once(async {
             let hd = at("Gate H1", plain());
@@ -2722,7 +2690,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_menu_is_opened_over_another_or_when_that_is_not_known() {
         once(async {
             let hd = alone();
@@ -2767,7 +2735,7 @@ mod tests {
 
     /// The pilot opens GSX's menu while the test asks without one, and picks
     /// a gate.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_the_pilot_opens_ends_the_rounds_without_one() {
         once(async {
             let hd = alone();
@@ -2821,7 +2789,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn between_the_close_and_the_last_round_the_menu_stays_closed() {
         once(async {
             let hd = alone();
@@ -2858,7 +2826,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_question_that_is_drawn_anew_is_not_opened_over() {
         once(async {
             let hd = alone();
@@ -2903,7 +2871,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_that_stays_open_is_said_also_at_ctrl_c() {
         once(async {
             let hd = alone();
@@ -2941,7 +2909,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_shows_a_selected_gate_is_written_by_name_only() {
         once(async {
             let mut hd = at("Gate H1", plain());
@@ -3033,7 +3001,7 @@ mod tests {
         assert!(total > 100 && total <= 2_100, "{total}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_text_of_an_answer_is_redacted_but_for_code_and_gate() {
         once(async {
             let e = json!({"code":"assigned_to_other","message":"KLM1234 of Captain Jansen is at Gate H1",
@@ -3071,7 +3039,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_ok_after_the_last_gate_is_in_the_file_too() {
         once(async {
             let hd = at("Gate H1", vec![json!({"uiGateName":"Gate H1"})]);
@@ -3101,9 +3069,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_to_do_is_said_first() {
-        steady(async || {
+        once(async {
             for (watch, want) in [(true, "until it says \"watching\""), (false, "until it says \"done\"")] {
                 let g = start(spec(Model::Nothing, at("Gate H1", plain()))).await;
                 let text = run_on("said", &g, &fast(), watch).await;

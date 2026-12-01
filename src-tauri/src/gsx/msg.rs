@@ -80,6 +80,9 @@ pub struct Parking {
     /// `bglName`.
     pub bgl: Option<String>,
     pub number: Option<u32>,
+    /// The largest wingspan it takes, in whole metres; 0 when that is unknown
+    /// or no limit (GSX's 999).
+    pub span: u8,
 }
 
 impl Parking {
@@ -330,6 +333,16 @@ fn menu(v: &Value) -> Change<Vec<String>> {
     Some(Some(texts.take(MENU_ENTRIES).map(start).collect()))
 }
 
+/// A wingspan of 200 m and up is no limit.
+fn span(v: Option<&Value>) -> u8 {
+    let m = v.and_then(Value::as_f64).map_or(0.0, f64::round);
+    if (1.0..200.0).contains(&m) {
+        m as u8
+    } else {
+        0
+    }
+}
+
 pub fn parking(v: &Value) -> Option<Parking> {
     let p = Parking {
         gate_name: text(v.get("uiGateName")),
@@ -337,8 +350,10 @@ pub fn parking(v: &Value) -> Option<Parking> {
         name_ps: text(v.get("uiNameWithParkingSystem")),
         bgl: text(v.get("bglName")),
         number: num(v.get("number")),
+        span: span(v.get("maxWingspan")),
     };
-    (p != Parking::default()).then_some(p)
+    let without = Parking { span: 0, ..p.clone() };
+    (without != Parking::default()).then_some(p)
 }
 
 fn handler(v: &Value) -> Change<Box<Handler>> {
@@ -609,6 +624,7 @@ mod tests {
                 name_ps: t("Gates   Gate 16 "),
                 bgl: t("Gate"),
                 number: Some(16),
+                span: 0,
             },
             Parking {
                 gate_name: t(" Gate 17 "),
@@ -624,6 +640,24 @@ mod tests {
             },
         ];
         assert_eq!(got, want);
+        let spans = |v: Value| of(json!([{"uiName":"x","maxWingspan":v}]))[0].span;
+        for (v, want) in [
+            (json!(36), 36),
+            (json!(28.4), 28),
+            (json!(28.5), 29),
+            (json!(0.6), 1),
+            (json!(199.4), 199),
+            (json!(199.6), 0),
+            (json!(200), 0),
+            (json!(999.0), 0),
+            (json!(0), 0),
+            (json!(-36), 0),
+            (json!("36"), 0),
+            (json!(null), 0),
+        ] {
+            assert_eq!(spans(v.clone()), want, "{v}");
+        }
+        assert!(of(json!([{"maxWingspan":36}])).is_empty(), "nothing to tell it by");
         for odd in [json!("16"), json!(-1), json!(1.5), json!(null), json!([16])] {
             assert_eq!(of(json!([{"uiName":"x","number":odd}]))[0].number, None, "{odd}");
         }

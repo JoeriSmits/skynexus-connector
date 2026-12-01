@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::latch::Done;
-use super::msg::{active, clean, Count};
+use super::msg::{active, clean, Count, Parking};
 use super::state::GsxState;
 use crate::sim::SimExtras;
 
@@ -154,6 +154,10 @@ pub struct GsxBlock {
 pub struct GsxParkings {
     pub apt: String,
     pub names: Vec<String>,
+    /// Beside `names`: the largest wingspan in whole metres, 0 when unknown.
+    /// Left out when all are, or when the list has no room for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<u8>>,
 }
 
 /// Serde for `Option<Option<T>>`: absent (outer None), `null` (Some(None))
@@ -304,16 +308,21 @@ pub fn gate_list(state: &GsxState) -> GateList {
     let Some(apt) = state.airport().and_then(icao) else {
         return GateList::Nothing;
     };
-    let names: Vec<String> = {
-        let names = state.parkings().iter().filter_map(|p| p.gate_name.as_deref());
-        names.filter_map(gate_name).collect()
+    let (names, spans): (Vec<String>, Vec<u8>) = {
+        let named = |p: &Parking| Some((gate_name(p.gate_name.as_deref()?)?, p.span));
+        state.parkings().iter().filter_map(named).unzip()
     };
     if names.is_empty() {
         return GateList::Nothing;
     }
-    let p = GsxParkings { apt, names };
-    let bytes = serde_json::to_string(&p).map(|s| s.len()).unwrap_or(usize::MAX);
-    if p.names.len() > PARKINGS_MAX_NAMES || bytes > PARKINGS_MAX_BYTES {
+    let spans = spans.iter().any(|s| *s > 0).then_some(spans);
+    let mut p = GsxParkings { apt, names, spans };
+    let fits = |p: &GsxParkings| serde_json::to_string(p).is_ok_and(|s| s.len() <= PARKINGS_MAX_BYTES);
+    // The names go before: without the wingspans the list is still whole.
+    if !fits(&p) {
+        p.spans = None;
+    }
+    if p.names.len() > PARKINGS_MAX_NAMES || !fits(&p) {
         return GateList::TooBig {
             names: p.names.len(),
             apt: p.apt,
@@ -745,6 +754,57 @@ mod tests {
         let names = [" D 7 ", "D 7", "D 8", "d 8"].map(String::from).to_vec();
         let p = parkings(&state_with(json!([]), names)).unwrap();
         assert_eq!(p.names, ["D 7", "D 7", "D 8", "d 8"]);
+    }
+
+    /// Gates of this name and wingspan, in GSX's handlerData.
+    fn spanned(gates: &[(&str, Value)]) -> Option<GsxParkings> {
+        let of = |(n, s): &(&str, Value)| json!({"uiGateName":n,"maxWingspan":s});
+        let pk: Vec<Value> = gates.iter().map(of).collect();
+        let mut st = GsxState::default();
+        let hd = json!({"airport":{"icao":"XAAA","parkings":pk}});
+        put(&mut st, &json!({"type":"snapshot","handlerData":hd}));
+        parkings(&st)
+    }
+
+    #[test]
+    fn the_wingspans_are_beside_the_names() {
+        let long = "x".repeat(25);
+        let p = spanned(&[
+            (" D 7 ", json!(36)),
+            (&long, json!(24)),
+            ("D 8", json!(999.0)),
+            ("", json!(24)),
+            ("D 9", json!(79.6)),
+        ]);
+        let v = serde_json::to_value(p.unwrap()).unwrap();
+        let want = json!({"apt":"XAAA","names":["D 7","D 8","D 9"],"spans":[36, 0, 80]});
+        assert_eq!(v, want, "of the names that are sent only");
+        let p = spanned(&[("D 7", json!(999.0)), ("D 8", json!(null)), (&long, json!(24))]);
+        assert!(!serde_json::to_string(&p).unwrap().contains("spans"), "all unknown");
+    }
+
+    #[test]
+    fn a_list_that_is_too_big_with_the_wingspans_goes_without() {
+        let list = |n: usize, last: usize| {
+            let names: Vec<String> = (0..n)
+                .map(|i| format!("{i:03}{}", "y".repeat(if i == 0 { last } else { 21 })))
+                .collect();
+            let gates: Vec<(&str, Value)> = names.iter().map(|n| (n.as_str(), json!(36))).collect();
+            spanned(&gates)
+        };
+        // Each of 24 is 27 bytes as a name and 3 as a wingspan; with the frame
+        // of both 25 + 11 bytes, less a comma each.
+        let p = list(271, 21).unwrap();
+        let bytes = serde_json::to_string(&p).unwrap().len();
+        assert_eq!((p.spans.map(|s| s.len()), bytes), (Some(271), 25 + 11 + 271 * 30 - 2));
+        assert!(bytes <= PARKINGS_MAX_BYTES && bytes + 30 > PARKINGS_MAX_BYTES);
+        assert!(list(272, 19).unwrap().spans.is_some(), "8192 bytes");
+        assert!(list(272, 20).unwrap().spans.is_none(), "8193");
+        for n in [272, 302] {
+            let p = list(n, 21).unwrap();
+            assert_eq!((p.names.len(), p.spans), (n, None));
+        }
+        assert_eq!(list(303, 21), None, "as before");
     }
 
     #[test]

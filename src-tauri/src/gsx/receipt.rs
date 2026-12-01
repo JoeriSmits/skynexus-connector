@@ -705,6 +705,8 @@ mod tests {
         let logo = "<svg><title>CATERING RECEIPT</title></svg>";
         let first = doc("€1.00").replace("<title>FUEL", &format!("{logo}<svg /><title>FUEL"));
         assert_eq!(got(&first).kind, "FUEL", "a logo has a title too");
+        let two = doc("€1.00").replace("<title>FUEL", "<title>Acme</title><title>FUEL");
+        assert_eq!(got(&two).kind, "Service", "the first title is the document's");
         let without = doc("€1.00").replace("<title>FUEL RECEIPT - Acme Fuels</title>", "");
         assert_eq!(got(&without).kind, "Service");
     }
@@ -794,6 +796,11 @@ mod tests {
             "<table><th>Total</th><td>€5.00</td></table>",
             "<tr><td>Total</td><td><table><tr><td>€5.00</td></tr></table></td></tr>",
             "<tr><td>Total</td></tr></table><p>€5.00</p>",
+            "<tr><td>Total</td></table><td>€5.00</td>",
+            "<tr><td>Total</td></thead><td>€5.00</td>",
+            "<tr><td>Total</td></tbody><td>€5.00</td>",
+            "<tr><td>Total</td></tfoot><td>€5.00</td>",
+            "<tr></tr><td>Total</td><td>€5.00</td>",
             // Without a row there is no row of the total.
             "<p>Total</p><p>€5.00</p>",
             "<div>Item</div><div>Total</div><div>Fuel</div><div>€5.00</div>",
@@ -805,6 +812,9 @@ mod tests {
             assert!(unread(html), "{html}");
         }
         assert_eq!(got("<tr><td>Total<td>€5.00<tr><td>x").milli, 5_000, "no end tags");
+        assert_eq!(got("<tr><td>Total<td>€5.00").milli, 5_000);
+        let logo = "<tr><td>Total</td><svg></tr><tr></svg><td>€5.00</td></tr>";
+        assert_eq!(got(logo).milli, 5_000, "what is in it is no tag of the table");
         assert_eq!(got("<tr><th><b>To</b>tal</th><td>€5.00</td></tr>").milli, 5_000);
         // Two that differ: which one it is, is not known.
         let two = |a: &str, b: &str| format!("<tr><td>Total</td><td>{a}</td></tr><tr><td>Total</td><td>{b}</td></tr>");
@@ -919,6 +929,7 @@ mod tests {
             ("<a title='", "'>"),
             ("<title>", "</title>"),
             ("<svg>", "</svg>"),
+            ("<svg><svg></svg>", "</svg>"),
             ("<svg a=\">\"><svg/><g><svg>", "</svg></g></SVG>"),
         ] {
             let hidden = format!("{}{row}{}", wrap.0, wrap.1);
@@ -1079,6 +1090,9 @@ mod tests {
             ("GSX-2026o102T030405Z-XAAA", "XBBB"),
             ("GSX-20260102T03o405Z-XAAA", "XBBB"),
             ("GSX-20260102T030405-XAAA", "XBBB"),
+            ("GSX-2026010T030405Z-XAAA", "XBBB"),
+            ("GSX-202601021T030405Z-XAAA", "XBBB"),
+            ("GSX-20260102T030405Z-XA_1", "XBBB"),
             ("INV-XAAA", "XBBB"),
             ("12345-FUEL", "XBBB"),
             ("XAAA", "XBBB"),

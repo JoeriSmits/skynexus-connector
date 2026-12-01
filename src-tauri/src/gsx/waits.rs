@@ -244,6 +244,10 @@ mod tests {
         assert_eq!(got, [("trip 3".to_string(), 1_000), ("trip 2".to_string(), 1_000)]);
         let got = t.boards(3_000, &["trip 2", "trip 4", "trip 5"]);
         assert_eq!(ats(got), [1_000, 1_000, 3_000], "a third one");
+        let mut t = T::new();
+        t.boards(1_000, &["trip 1"]);
+        t.boards(2_000, &["trip 1", "trip 2"]);
+        assert_eq!(t.boards(3_000, &["trip 2"]), one("trip 2", 2_000), "not the older one");
         // Of another service it is another one.
         t.at(4_000, json!([svc("Catering", 5, &["trip 6"])]));
         assert_eq!(ats(t.said()), [4_000]);

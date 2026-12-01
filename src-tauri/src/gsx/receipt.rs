@@ -99,6 +99,9 @@ const SOFT: char = '\u{1}';
 /// Where anything else does that ends a text.
 const HARD: char = '\u{2}';
 
+/// Where a tag begins or ends over which the text goes on.
+const JOIN: char = '\u{3}';
+
 /// The texts of a document, without the tags between them: of table cells,
 /// and of what else ends a line.
 #[derive(Debug, Default)]
@@ -187,7 +190,7 @@ impl Reader {
             "title" => self.in_title = !close && self.doc.title.is_empty(),
             // These go on with the text. Not `sup`: it can be the cents.
             "a" | "abbr" | "b" | "bdi" | "bdo" | "big" | "code" | "data" | "em" | "font" | "i" | "label" | "mark"
-            | "nobr" | "small" | "strong" | "time" | "tt" | "u" | "var" | "wbr" => {}
+            | "nobr" | "small" | "strong" | "time" | "tt" | "u" | "var" | "wbr" => self.text.push(JOIN),
             "span" => self.text.push(SOFT),
             // Struck out: a number next to it is not to be read for sure.
             "s" | "del" | "strike" => self.text.push(char::REPLACEMENT_CHARACTER),
@@ -254,7 +257,7 @@ fn single_spaced(s: &str) -> String {
 
 /// The texts in a cell.
 fn parts(cell: &str) -> impl Iterator<Item = String> + '_ {
-    let all = cell.split([SOFT, HARD]).map(single_spaced);
+    let all = cell.split([SOFT, HARD]).map(|s| single_spaced(&s.replace(JOIN, "")));
     all.filter(|s| !s.is_empty())
 }
 
@@ -382,6 +385,10 @@ fn is_total(cell: &str) -> bool {
 /// is what that is about in another currency. Else a part of a number could be
 /// taken for all of it.
 fn cell_amount(cell: &str) -> Option<(String, u64)> {
+    if cut_number(cell) {
+        return None;
+    }
+    let cell = &cell.replace(JOIN, "");
     let p: Vec<String> = parts(cell).collect();
     // Two spans with a space between them are two texts.
     let whole = p.len() == 1 || !(cell.contains(HARD) || spaced(cell));
@@ -395,6 +402,23 @@ fn cell_amount(cell: &str) -> Option<(String, u64)> {
     let (first, next) = (amount(&p[0])?, amount(next)?);
     let about = p[1].contains(['~', '\u{2248}']);
     (about || first.0 != next.0).then_some(first)
+}
+
+/// A digit, a tag and right behind it a digit: the second can be the cents, a
+/// footnote or another number.
+fn cut_number(cell: &str) -> bool {
+    let (mut digit, mut tag) = (false, false);
+    for c in cell.chars() {
+        if matches!(c, SOFT | HARD | JOIN) {
+            tag = true;
+            continue;
+        }
+        if digit && tag && c.is_numeric() {
+            return true;
+        }
+        (digit, tag) = (c.is_numeric(), false);
+    }
+    false
 }
 
 /// There is a space where a span begins or ends, between texts.
@@ -424,7 +448,7 @@ fn amount(s: &str) -> Option<(String, u64)> {
 /// The codes of ISO 4217: not any three capitals are a currency.
 const CODES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN \
     BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ \
-    GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL \
+    GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL \
     LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN \
     PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD \
     TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG";
@@ -864,11 +888,12 @@ mod tests {
             }
         };
         for cell in [
-            "€1<b>234</b>.50",
-            "€<i>1</i>234<!-- x -->.50",
+            "€<b>1234</b>.50",
+            "<i>€</i>1234<!-- x -->.50",
+            "€1<!-- x -->234.50",
             "€1,<!---->234<wbr>.<small>50</small>",
             "<span>€</span><span>1234</span><span>.50</span>",
-            "€1<span>234.50</span>",
+            "€1<span>,234.50</span>",
             "<span>€1234.50</span><span>~$ 1357.95</span>",
             "<span> €1234.50 </span> <span>(&asymp;$1357.95)</span>"
                 .replace("&asymp;", "\u{2248}")
@@ -885,6 +910,15 @@ mod tests {
         for cell in [
             // Cents set small, or two texts: what the number is, is not sure.
             "€1234<sup>50</sup>",
+            "€1234<small>50</small>",
+            "<span>€1234</span><span>50</span>",
+            "€1234.50<a>1</a>",
+            "€1<b>234</b>.50",
+            "€1<b></b>234.50",
+            "€1<wbr>234.50",
+            "€1<b><!-- x --><i>234.50</i></b>",
+            "<span>€1234.5</span><b>0</b>",
+            "<span>€1234.50</span><span>1357.95 $</span>",
             "€1<br>234",
             "<p>€1</p><p>234.50</p>",
             "<span>€1</span> <span>234</span>",
@@ -907,13 +941,15 @@ mod tests {
         for code in ["EUR", "USD", "JPY", "CHF", "XPF", "AED", "ZWG"] {
             assert_eq!(total_of(&format!("{code} 7")), Some((code.into(), 7_000)));
         }
-        for word in ["PAX", "VAT", "QTY", "ULD", "eur", "Eur", "AED AFN", "XXX", "ED A"] {
+        for word in [
+            "PAX", "KGS", "VAT", "QTY", "ULD", "eur", "Eur", "AED AFN", "XXX", "ED A",
+        ] {
             assert_eq!(total_of(&format!("7 {word}")), None, "{word}");
         }
         assert!(CODES
             .split(' ')
             .all(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase())));
-        assert_eq!(CODES.split(' ').count(), 156);
+        assert_eq!(CODES.split(' ').count(), 155);
     }
 
     #[test]

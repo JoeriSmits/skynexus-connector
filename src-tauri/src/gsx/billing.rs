@@ -91,12 +91,15 @@ fn builder(v: &Value, rate: Option<&(String, f64)>) -> Option<Builder> {
     let k = clean(&name.to_uppercase(), MAX_KIND)?;
     let usd = v.get("subtotal").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
     let cents = |(_, rate): &(String, f64)| (usd * rate * 100.0).round();
-    let cents = rate.map(cents).filter(|c| *c <= MAX_CENTS);
+    // Too much stays too much in a sum, which then is not sent.
+    let cents = rate
+        .map(cents)
+        .map(|c| if c <= MAX_CENTS { c as u64 } else { u64::MAX });
     Some(Builder {
         k,
         name: clean(&name, MAX_OPERATOR)?,
         micro: (usd * 1e6).round() as u64,
-        cents: cents.unwrap_or(0.0) as u64,
+        cents: cents.unwrap_or(0),
         cur: rate.map_or(String::new(), |(cur, _)| cur.clone()),
         line: v
             .pointer("/lines/0/description")
@@ -461,25 +464,37 @@ impl Builders {
     ) -> Option<usize> {
         self.begins(epoch_ms);
         let what = kind(what);
-        // Of two the one whose turnaround it was then, that was there then,
-        // and the last.
+        // GSX's clock may be the sim's, hours from ours: a time that fits no
+        // turnaround that ended says nothing, and the receipt is of this one.
+        let of_one_that_ended = |time: u64| {
+            self.turns.iter().any(|(n, t)| {
+                let from = t.begin.saturating_sub(EARLY_MS);
+                let ends = t.end.unwrap_or(u64::MAX).saturating_add(LATE_MS);
+                *n != self.turn && from <= time && time <= ends
+            })
+        };
+        // Of two the one whose turnaround it was then by its time, that was
+        // there then, and the last; else one of this turnaround.
         let fits = |(i, o): (usize, &Open)| {
             let t = self.turns.get(&o.turn)?;
             let runs = o.turn == self.turn || o.goes_on;
             let Some(time) = time else {
-                return runs.then_some((true, true, i));
+                return runs.then_some((true, true, true, i));
             };
             let from = t.first.unwrap_or(o.key.at).min(o.key.at).saturating_sub(EARLY_MS);
             let ends = t.end.filter(|_| !o.goes_on).unwrap_or(u64::MAX);
             let in_it = from <= time && time <= ends.saturating_add(LATE_MS);
-            in_it.then_some((t.begin <= time && time < ends, o.key.at <= time, i))
+            if !in_it {
+                return (runs && !of_one_that_ended(time)).then_some((false, false, false, i));
+            }
+            Some((true, t.begin <= time && time < ends, o.key.at <= time, i))
         };
         let same = |(_, o): &(usize, &Open)| kind(&o.key.k) == what && o.key.apt == apt;
         let Some((.., i)) = self.open.iter().enumerate().filter(same).filter_map(fits).max() else {
             let now = self
                 .turns
                 .get(&self.turn)
-                .is_some_and(|t| time.is_none_or(|at| at >= t.begin));
+                .is_some_and(|t| time.is_none_or(|at| at >= t.begin || !of_one_that_ended(at)));
             let one = (what, apt.to_string());
             if now && !self.receipts.contains(&one) {
                 self.receipts.push(one);
@@ -545,7 +560,10 @@ impl Builders {
             (o.turn, o.goes_on) = (self.turn, false);
         }
         self.turns.entry(self.turn).or_default().end = Some(epoch_ms);
-        self.turns.retain(|id, _| self.open.iter().any(|o| o.turn == *id));
+        // The one that ended is kept to tell a late receipt of it.
+        let ended = self.turn;
+        self.turns
+            .retain(|id, _| *id == ended || self.open.iter().any(|o| o.turn == *id));
         // What it made goes with the turnaround, unless GSX still has it.
         self.running.retain(|r| r.here);
         let of = if elsewhere { Of::Elsewhere } else { Of::Before };
@@ -711,6 +729,11 @@ mod tests {
         let got = parse(&v).unwrap().unwrap();
         let got: Vec<_> = got.iter().map(|b| (b.k.as_str(), b.cents, b.micro)).collect();
         assert_eq!(got, [("FUEL", 350, 3_500_000), ("A", 100, 1_000_000)]);
+        // One that is too much makes the sum of the same too much.
+        for over in [[2e7, 1.0], [1.0, 2e7]] {
+            let v = json!({"builders":[builder("a", over[0]), builder("A", over[1])],"fxSnapshot":fx("EUR", 1.0)});
+            assert_eq!(parse(&v).unwrap().unwrap()[0].cents, 0, "{over:?}");
+        }
         let many: Vec<Value> = (0..200).map(|i| builder(&format!("n{i}"), 1.0)).collect();
         let line = json!({"friendly":"x".repeat(1_000_000),"lines":[{"description":"x".repeat(1_000_000)}]});
         let all = [vec![line], many].concat();
@@ -1221,8 +1244,8 @@ mod tests {
             (3_000, Some(old())),
             (3_001, Some(old())),
             (4_800, Some(old())),
-            (4_801, None),
-            (5_399, None),
+            (4_801, Some(new())),
+            (5_399, Some(new())),
             (5_400, Some(new())),
             (6_000, Some(new())),
             (6_100, Some(new())),
@@ -1301,6 +1324,43 @@ mod tests {
     }
 
     #[test]
+    fn a_time_that_fits_no_turnaround_is_of_the_one_that_runs() {
+        // GSX's clock may be the sim's, hours from ours.
+        for at in [410, 3_000, 8_000, -30_000, 30_000] {
+            let mut t = T::new();
+            t.now = 3_998;
+            t.makes(&[(GH, 11.0)]);
+            t.makes(&[(GH, 11.0)]);
+            t.receipt(GH, &number(at), 12_000);
+            assert_eq!(t.sent(), [(3_999, 12.0)], "{at}");
+            assert_eq!(t.makes(&[(GH, 13.0)]), [(3_999, 12.0)], "{at}: no more");
+        }
+        // Before its builder, too.
+        for at in [-30_000, 30_000] {
+            let mut t = T::new();
+            t.now = 1_000;
+            next_turnaround(&mut t);
+            t.now = 1_100;
+            t.receipt(GH, &number(at), 12_000);
+            assert_eq!(t.makes(&[(GH, 13.0)]).len(), 1, "{at}");
+        }
+        // A time that fits an ended one is still of that one.
+        let mut t = T::new();
+        t.now = 999;
+        t.makes(&[(GH, 10.0)]);
+        t.now = 3_000;
+        t.gone();
+        next_turnaround(&mut t);
+        t.now = 5_999;
+        t.makes(&[(GH, 20.0)]);
+        t.receipt(GH, &number(1_500), 1_000);
+        assert_eq!(t.sent(), [(1_000, 1.0), (6_000, 20.0)]);
+        // Also once its bill has its receipt: then it is one of its own.
+        t.receipt(GH, &number(4_000), 2_000);
+        assert_eq!(t.sent(), [(1_000, 1.0), (4_000, 2.0), (6_000, 20.0)]);
+    }
+
+    #[test]
     fn a_bill_that_goes_on_is_open_until_its_turnaround_ends() {
         let mut t = T::new();
         t.makes(&[(GH, 10.0)]);
@@ -1342,8 +1402,8 @@ mod tests {
         t.now = 1_100;
         t.receipt("FUEL", &number(1_000), 1_000);
         assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), 1);
-        // The first turnaround began ten minutes before it was looked at.
-        for (at, n) in [(-601, 2), (-600, 1)] {
+        // Before the first turnaround that was looked at is of this one.
+        for (at, n) in [(-30_000, 1), (-601, 1), (-600, 1)] {
             let mut t = T::new();
             t.receipt("FUEL", &number(at), 1_000);
             assert_eq!(t.makes(&[("Fuel", 2.0)]).len(), n, "{at}");

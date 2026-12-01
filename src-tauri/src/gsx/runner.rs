@@ -78,7 +78,7 @@ use super::msg::Msg;
 use super::receipt::{Added, Bills, GsxBill, Receipt};
 use super::state::GsxState;
 use super::timeline::Timeline;
-use super::waits::Waits;
+use super::waits::{Said, Waits};
 use crate::api::{ApiClient, ApiError};
 use crate::config::{credential_fingerprint, load_gsx_posted, save_gsx_posted, GsxPosted};
 use crate::frame::{Frame, SimKind};
@@ -554,7 +554,8 @@ impl Session {
     fn deadline(&self) -> Option<Instant> {
         let latch = lock(&self.cfg.latch).deadline().filter(|_| self.shows());
         let line = self.timeline.deadline().filter(|_| self.shows());
-        [self.next_poll, latch, line].into_iter().flatten().min()
+        let waits = lock(&self.cfg.waits).deadline().filter(|_| self.shows());
+        [self.next_poll, latch, line, waits].into_iter().flatten().min()
     }
 
     fn on_timer(&mut self) -> Ask {
@@ -583,9 +584,12 @@ impl Session {
                 log::info!("gsx: de-iced, fluid type {fluid}");
             }
         }
-        let new = lock(&self.cfg.waits).observe(&self.state, now, epoch_ms);
-        for id in new {
-            log::info!("gsx: {id} waits for the pilot");
+        let news = lock(&self.cfg.waits).observe(&self.state, now, epoch_ms);
+        for n in news {
+            match n {
+                Said::New { id, t } => log::info!("gsx: {id} waits for the pilot: \"{t}\""),
+                Said::Over { id, secs } => log::info!("gsx: {id} no longer waits ({secs} s)"),
+            }
         }
     }
 

@@ -916,10 +916,10 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
     r.until("a block", |r| r.feed().is_some()).await;
     r.settle().await;
     assert_eq!(r.block()["wait"], want(first));
-    let lines = |log: Vec<String>| log.iter().filter(|l| l.contains("waits")).count();
-    assert_eq!(lines(fixtures::logged()), 1, "one line, without what it says");
-    assert!(fixtures::logged().contains(&"gsx: Boarding waits for the pilot".to_string()));
-    assert!(!fixtures::logged().join(" ").contains("hold"));
+    let lines = |log: Vec<String>| log.iter().filter(|l| l.contains("waits for")).count();
+    assert_eq!(lines(fixtures::logged()), 1, "one line");
+    let line = "gsx: Boarding waits for the pilot: \"open the nose hold\"";
+    assert!(fixtures::logged().iter().any(|l| l == line));
 
     // GSX restarts: what it waits for after that is new.
     r.brain.lock().unwrap().snapshot = None;
@@ -941,6 +941,33 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
     r.until("a block", |r| r.feed().is_some()).await;
     r.settle().await;
     assert_eq!(r.block()["wait"], want(r.now()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_says_how_long_a_wait_stood_with_no_message_at_all() {
+    let mut r = boarded(60_000).await;
+    fixtures::capture_log();
+    r.send(&boards(&["open the nose hold"])).await;
+    r.pass(41).await;
+    r.send(&boards(&[])).await;
+    r.pass(5).await;
+    let lines = || {
+        let all = fixtures::logged().into_iter();
+        all.filter(|l| l.contains("waits")).collect::<Vec<_>>()
+    };
+    let first = "gsx: Boarding waits for the pilot: \"open the nose hold\"";
+    assert_eq!(lines(), [first]);
+    r.pass(1).await;
+    assert_eq!(lines(), [first, "gsx: Boarding no longer waits (41 s)"]);
+    // At a GSX that stopped it is in the log when GSX is back.
+    r.send(&boards(&["open the nose hold"])).await;
+    r.pass(7).await;
+    r.send(&engine(false)).await;
+    r.pass(30).await;
+    assert_eq!(lines().len(), 3);
+    r.send(&engine(true)).await;
+    r.send(&services()).await;
+    assert_eq!(lines()[3..], ["gsx: Boarding no longer waits (7 s)"]);
 }
 
 #[tokio::test(start_paused = true)]

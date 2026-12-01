@@ -17,9 +17,25 @@ const GAP: Duration = Duration::from_secs(5);
 /// The most the EFB takes.
 const MAX: usize = 3;
 
+/// News of a wait, for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    New {
+        id: &'static str,
+        t: String,
+    },
+    /// It is over; `secs` is how long it stood.
+    Over {
+        id: &'static str,
+        secs: u64,
+    },
+}
+
 #[derive(Debug)]
 struct Kept {
+    id: &'static str,
     wait: GsxWait,
+    since: Instant,
     /// Since when GSX does not say it.
     gone: Option<Instant>,
 }
@@ -44,15 +60,22 @@ pub struct Waits {
 
 impl Waits {
     /// Takes the state of a GSX that runs, after every message. `epoch_ms` is
-    /// the time now. The services that wait for something new, for the log.
-    pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64) -> Vec<&'static str> {
+    /// the time now.
+    pub fn observe(&mut self, st: &GsxState, now: Instant, epoch_ms: u64) -> Vec<Said> {
         let waits = |id: &'static str| {
             let of = st.service(id).filter(|s| active(s.state) || s.state == 6);
             of.into_iter().flat_map(move |s| s.waits.iter().map(move |t| (id, t)))
         };
         let said: Vec<(&'static str, &String)> = SERVICE_IDS.into_iter().flat_map(waits).collect();
-        self.kept
-            .retain(|k| k.gone.is_none_or(|t| now.saturating_duration_since(t) <= GAP));
+        let mut news = vec![];
+        self.kept.retain(|k| {
+            let Some(gone) = k.gone.filter(|t| now.saturating_duration_since(*t) > GAP) else {
+                return true;
+            };
+            let secs = (gone.saturating_duration_since(k.since).as_millis() as u64 + 500) / 1_000;
+            news.push(Said::Over { id: k.id, secs });
+            false
+        });
         // Which of `said` each kept one is, the same text before one that
         // differs in its numbers only.
         let mut is: Vec<Option<usize>> = vec![None; self.kept.len()];
@@ -61,7 +84,7 @@ impl Waits {
             left.retain(|n| {
                 let (id, t) = said[*n];
                 let same = |k: &Kept| {
-                    k.wait.id == id && (k.wait.t == *t || !exact && without_numbers(&k.wait.t) == without_numbers(t))
+                    k.id == id && (k.wait.t == *t || !exact && without_numbers(&k.wait.t) == without_numbers(t))
                 };
                 let at = (0..is.len()).find(|i| is[*i].is_none() && same(&self.kept[*i]));
                 at.inspect(|i| is[*i] = Some(*n)).is_none()
@@ -78,14 +101,27 @@ impl Waits {
                 }
             }
         }
-        let mut new = vec![];
         for (id, t) in left.into_iter().map(|n| said[n]) {
-            new.push(id);
-            let (id, t) = (id.to_string(), t.clone());
-            let wait = GsxWait { id, t, at: epoch_ms };
-            self.kept.push(Kept { wait, gone: None });
+            news.push(Said::New { id, t: t.clone() });
+            let wait = GsxWait {
+                id: id.to_string(),
+                t: t.clone(),
+                at: epoch_ms,
+            };
+            self.kept.push(Kept {
+                id,
+                wait,
+                since: now,
+                gone: None,
+            });
         }
-        new
+        news
+    }
+
+    /// When a wait that GSX does not say any more is over, with no message.
+    pub fn deadline(&self) -> Option<Instant> {
+        let gone = self.kept.iter().filter_map(|k| k.gone).min()?;
+        Some(gone + GAP + Duration::from_millis(1))
     }
 
     /// GSX stopped, or its socket dropped: nothing is said any more.
@@ -117,6 +153,7 @@ mod tests {
     struct T {
         w: Waits,
         t0: Instant,
+        news: Vec<Said>,
     }
 
     impl T {
@@ -124,6 +161,7 @@ mod tests {
             T {
                 w: Waits::default(),
                 t0: Instant::now(),
+                news: vec![],
             }
         }
 
@@ -133,7 +171,14 @@ mod tests {
                 Msg::Update(u) => st.apply(u),
                 other => panic!("{other:?}"),
             }
-            self.w.observe(&st, self.t0 + Duration::from_millis(ms), ms)
+            let news = self.w.observe(&st, self.t0 + Duration::from_millis(ms), ms);
+            let new = news.iter().filter_map(|n| match n {
+                Said::New { id, .. } => Some(*id),
+                Said::Over { .. } => None,
+            });
+            let ids = new.collect();
+            self.news.extend(news);
+            ids
         }
 
         /// Boarding performing, waiting for `texts`.
@@ -326,5 +371,41 @@ mod tests {
         t.w.reset();
         assert_eq!(t.at(300, b(&["a"])), ["Boarding"]);
         assert_eq!(t.said(), one("a", 300));
+    }
+
+    #[test]
+    fn what_a_wait_says_and_how_long_it_stood_is_news() {
+        let mut t = T::new();
+        let new = |text: &str| Said::New {
+            id: "Boarding",
+            t: text.into(),
+        };
+        let over = |secs| Said::Over { id: "Boarding", secs };
+        t.boards(1_000, &["open 1L"]);
+        assert_eq!(t.news, [new("open 1L")]);
+        assert_eq!(t.w.deadline(), None, "it stands");
+        // A flicker is no end, and the time without it is not over yet.
+        t.boards(20_000, &[]);
+        assert_eq!(t.w.deadline(), Some(t.t0 + Duration::from_millis(25_001)));
+        t.boards(25_000, &["open 1L"]);
+        assert_eq!(t.w.deadline(), None);
+        t.boards(42_400, &["open 2L"]);
+        t.boards(47_400, &["open 2L"]);
+        assert_eq!(t.news, [new("open 1L"), new("open 2L")]);
+        // It stood until GSX last said it, and only once.
+        t.boards(47_401, &["open 2L"]);
+        t.boards(60_000, &["open 2L"]);
+        assert_eq!(t.news[2..], [over(41)]);
+        // As long as it was, rounded, and from a drop of the socket on it stood.
+        t.w.pause(t.t0 + Duration::from_millis(60_900));
+        assert_eq!(t.w.deadline(), Some(t.t0 + Duration::from_millis(65_901)));
+        t.boards(70_000, &[]);
+        assert_eq!(t.news[3..], [over(19)]);
+        assert_eq!(t.w.deadline(), None);
+        // Forgotten is no news.
+        t.boards(80_000, &["open 1L"]);
+        t.w.reset();
+        t.boards(90_000, &[]);
+        assert_eq!(t.news.len(), 5);
     }
 }

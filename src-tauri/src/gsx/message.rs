@@ -69,8 +69,9 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Messages {
-    /// What GSX shows from now on. Its text when that is a new showing, for
-    /// the log: not again when only a number in it counts down.
+    /// What GSX shows from now on. Its text when that asks for something and
+    /// is a new showing, for the log: not again when only a number in it
+    /// counts down.
     pub fn observe(&mut self, now_shown: Option<Box<Shown>>, now: Instant, epoch_ms: u64) -> Option<String> {
         let before = std::mem::replace(&mut self.shown, now_shown.as_ref().map(|s| s.text.clone()));
         let asks = now_shown.as_ref().filter(|s| s.asks);
@@ -89,7 +90,7 @@ impl Messages {
             }
             (None, None) => {}
         }
-        let text = now_shown?.text;
+        let text = now_shown.filter(|s| s.asks)?.text;
         before.is_none_or(|b| !same(&b, &text)).then_some(text)
     }
 
@@ -351,15 +352,16 @@ mod tests {
     }
 
     #[test]
-    fn every_text_is_in_the_log_once_per_showing() {
+    fn a_text_that_asks_for_something_is_in_the_log_once_per_showing() {
         let mut t = T::new();
         let line = |t: &str| Some(t.to_string());
         assert_eq!(t.see(0, ""), None);
-        assert_eq!(t.see(1, "Boarding is completed"), line("Boarding is completed"));
-        assert_eq!(t.see(2, "Boarding is completed"), None);
-        assert_eq!(t.see(3, "Please wait"), line("Please wait"));
+        assert_eq!(t.see(1, "Boarding is completed"), None);
+        assert_eq!(t.see(2, "Please wait"), line("Please wait"));
+        assert_eq!(t.see(3, "Please wait"), None);
         assert_eq!(t.see(4, ""), None);
         assert_eq!(t.see(5, "Please wait"), line("Please wait"));
-        assert_eq!(t.see(6, "Boarding is completed"), line("Boarding is completed"));
+        assert_eq!(t.see(6, "Please see your invoice"), None);
+        assert_eq!(t.see(7, "Please wait"), line("Please wait"));
     }
 }

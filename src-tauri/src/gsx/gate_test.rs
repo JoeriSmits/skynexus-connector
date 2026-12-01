@@ -2513,13 +2513,13 @@ mod tests {
                 },
                 ..fast()
             };
-            // Away from 600 to 800 ms after it opened, its text back at 850.
+            // Away from 600 to 700 ms after it opened, its text back at 750.
             let away = |back: Value| {
                 vec![
                     (600, shown(false)),
                     (601, empty_menu()),
-                    (800, shown(true)),
-                    (850, back),
+                    (700, shown(true)),
+                    (750, back),
                 ]
             };
             for (back, ours) in [(own_menu(), true), (question(), false)] {
@@ -2553,7 +2553,7 @@ mod tests {
                     while times(&g, "menu.open") == 0 {
                         tokio::time::sleep(ms(2)).await;
                     }
-                    tokio::time::sleep(ms(700)).await;
+                    tokio::time::sleep(ms(650)).await;
                 };
                 run_until(&file("awayc"), &url, false, &wait, stop).await.unwrap();
                 assert_eq!(times(&g, "menu.close"), closed);

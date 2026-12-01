@@ -163,7 +163,8 @@ impl Latch {
         self.see_deice(st, now, epoch_ms, fluid);
     }
 
-    /// GSX may show its end as completed, or only as available again.
+    /// GSX may show its end as completed, or only as available again after
+    /// completing. From performing to available it was cancelled, or reloaded.
     fn see_deice(&mut self, st: &GsxState, now: Instant, epoch_ms: u64, fluid: Option<u8>) {
         let Some(s) = st.service(DEICE) else { return };
         let before = self.seen.insert(DEICE, s.state).unwrap_or(0);
@@ -171,7 +172,7 @@ impl Latch {
             self.fluid = fluid.or(self.fluid.filter(|_| performs(before)));
         }
         let completed = s.state == 6 && before != 6;
-        if completed || (s.state == 1 && performs(before)) {
+        if completed || (s.state == 1 && before == 7) {
             let kind = fluid.or(self.fluid.filter(|_| performs(before)));
             self.deiced = Some((GsxDeice { at: epoch_ms, kind }, now));
         }
@@ -470,7 +471,9 @@ mod tests {
             (vec![4, 5, 6], true),
             (vec![5, 7, 6], true),
             (vec![6], true),
-            (vec![5, 1], true),
+            (vec![5, 1], false),
+            (vec![5, 1, 5, 1], false),
+            (vec![5, 7, 1], true),
             (vec![7, 1], true),
             (vec![4, 1], false),
             (vec![5, 2], false),

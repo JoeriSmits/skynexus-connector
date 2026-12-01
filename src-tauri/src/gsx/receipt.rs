@@ -29,7 +29,7 @@ const MAX_HTML: usize = 8 * 1024 * 1024;
 /// What a message of GSX has for a receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receipt {
-    Read(Read),
+    Read(Box<Read>),
     /// Not understood.
     Unread,
 }
@@ -61,7 +61,7 @@ pub struct GsxBill {
 /// The payload of `/receipt`; None when there is no receipt in it.
 pub fn parse(v: &Value) -> Option<Receipt> {
     let html = v.get("html")?.as_str().filter(|h| !h.trim().is_empty())?;
-    Some(read(v, html).map_or(Receipt::Unread, Receipt::Read))
+    Some(read(v, html).map_or(Receipt::Unread, |r| Receipt::Read(Box::new(r))))
 }
 
 fn read(v: &Value, html: &str) -> Option<Read> {
@@ -448,7 +448,7 @@ mod tests {
 
     fn got(html: &str) -> Read {
         match of(html) {
-            Some(Receipt::Read(r)) => r,
+            Some(Receipt::Read(r)) => *r,
             other => panic!("{other:?}"),
         }
     }

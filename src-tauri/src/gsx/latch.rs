@@ -1,9 +1,9 @@
 //! What got done at this gate, and when. GSX shows a service as completed
 //! for only 10 s and then as available again, so the moment is kept here:
-//! Boarding, Refueling and Catering, for the measured READY in SkyNexus. The
-//! So is when the aircraft was de-iced, and with which fluid; that goes on
-//! over the push. The runner owns it, so a dropped socket, a restarted GSX or a visit to the
-//! menus of MSFS keeps it; an MSFS that crashed does not.
+//! Boarding, Refueling and Catering, for the measured READY in SkyNexus. So is
+//! when the aircraft was de-iced, and with which fluid; that goes on over the
+//! push. The runner owns it, so a dropped socket, a restarted GSX or a visit to
+//! the menus of MSFS keeps it; an MSFS that crashed does not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;

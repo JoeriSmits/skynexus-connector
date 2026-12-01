@@ -1,11 +1,12 @@
 //! GSX Pro (Virtuali) integration: detection, the health post and the read
 //! loop (`runner`), GSX's messages and what is kept of them (`msg`,
-//! `state`), what got done (`latch`) and what waits for the pilot (`waits`), whether the pilot chooses a gate
-//! (`hands`), the BGL names of a profile (`bgl`), the frame block (`block`), the receipts (`receipt`),
-//! the EFB's writes and how a gate is asked for (`commands`), the local log of
-//! a turnaround (`timeline`), and the capture mode (`--gsx-record`) that
-//! records the local Remote API for fixtures, and the gate test
-//! (`--gsx-gate-test`, `gate_test` and `own_menu`).
+//! `state`), what got done (`latch`), what waits for the pilot (`waits`),
+//! whether the pilot chooses a gate (`hands`), the BGL names of a profile
+//! (`bgl`), the receipts (`receipt`), the frame block (`block`), the EFB's
+//! writes and how a gate is asked for (`commands`), the local log of a
+//! turnaround (`timeline`), and the capture mode (`--gsx-record`) that records
+//! the local Remote API for fixtures, and the gate test (`--gsx-gate-test`,
+//! `gate_test` and `own_menu`).
 
 pub mod bgl;
 pub mod block;

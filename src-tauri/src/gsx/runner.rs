@@ -498,7 +498,7 @@ impl Session {
         };
         let (kind, currency) = (brief(&json!(r.kind), LOG_VALUE), brief(&json!(r.currency), LOG_VALUE));
         let amount = r.milli as f64 / 1_000.0;
-        let added = lock(&self.cfg.bills).add(r, self.state.airport(), (self.cfg.clock)());
+        let added = lock(&self.cfg.bills).add(*r, self.state.airport(), (self.cfg.clock)());
         match added {
             Added::New => log::info!("gsx: receipt {kind}, {amount:.2} {currency}"),
             Added::Nowhere => log::info!("gsx: receipt {kind} not kept: GSX has no airport"),

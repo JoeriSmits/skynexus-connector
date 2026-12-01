@@ -497,7 +497,7 @@ mod tests {
         let p = GsxPosted {
             credential: credential_fingerprint("snc_1"),
             code: GsxCode::Ok,
-            version: "0.1.8".into(),
+            version: "0.1.9".into(),
             reading: true,
         };
         save_gsx_posted(&f, &p).unwrap();

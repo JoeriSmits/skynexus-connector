@@ -52,7 +52,8 @@
 //!   chooses a gate in GSX it is not asked ([`super::hands`]): that outlives
 //!   the socket too, but not GSX, another sim or account.
 //! - The local log has why GSX stopped and what was last sent to it, every
-//!   try of a gate, and what became of a SimBrief reload.
+//!   try of a gate, what became of a SimBrief reload, what GSX waits for and
+//!   says, its bills, and what the aircraft weighs loaded and at the push.
 
 use std::collections::HashSet;
 use std::convert::Infallible;

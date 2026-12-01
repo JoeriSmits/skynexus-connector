@@ -42,6 +42,9 @@ pub const UNKNOWN_GATE: &str = "unknown_gate";
 
 /// More than one gate has this name; GSX was not asked. GSX's own code too.
 pub const AMBIGUOUS: &str = "ambiguous";
+/// GSX's code for a gate that is prepared already. Also ours, where the pilot
+/// chooses one in GSX and it is not asked ([`super::hands`]).
+pub const ALREADY_SELECTED: &str = "already_selected";
 /// GSX said ok, but to another gate than the one asked for.
 pub const WRONG_GATE: &str = "wrong_gate";
 /// The field of a BGL name that GSX did not say, [`derived_bgl`].
@@ -162,8 +165,7 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking]) -> Result<Pla
         1 => {}
         _ => return Err(AMBIGUOUS),
     }
-    let named = |p: &Parking| p.gate_name.as_deref().is_some_and(|n| n.trim() == gate);
-    let Some(p) = all.iter().find(|p| named(p)) else {
+    let Some(p) = all.iter().find(|p| p.is_called(gate)) else {
         return Err(UNKNOWN_GATE);
     };
     let others: Vec<&Parking> = all.iter().filter(|q| !std::ptr::eq(*q, p)).collect();

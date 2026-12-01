@@ -11,6 +11,7 @@ pub mod client;
 pub mod commands;
 pub mod detect;
 pub mod gate_test;
+pub mod hands;
 pub mod latch;
 pub mod msg;
 pub mod own_menu;

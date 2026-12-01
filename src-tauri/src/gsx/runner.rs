@@ -66,9 +66,11 @@ use tokio::time::{sleep_until, Instant};
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings};
 use super::client::GsxClient;
 use super::commands::{
-    brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, BUSY, LOG_VALUE, NOT_FOUND, NOT_READING,
+    brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, ALREADY_SELECTED, BUSY, LOG_VALUE,
+    NOT_FOUND, NOT_READING,
 };
 use super::detect::{classify, GsxCode, Hello};
+use super::hands::Hands;
 use super::latch::Latch;
 use super::msg::{Msg, Simbrief};
 use super::state::GsxState;
@@ -314,9 +316,9 @@ async fn reader_event(reader: &mut Option<Reader>) -> Wake {
     Wake::ReaderEnded
 }
 
-/// The latch, also after a panic elsewhere: it holds plain values only.
-fn lock(latch: &Mutex<Latch>) -> MutexGuard<'_, Latch> {
-    latch.lock().unwrap_or_else(|e| e.into_inner())
+/// What it holds, also after a panic elsewhere: plain values only.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What the read loop must send GSX after a message or a timer.
@@ -335,6 +337,7 @@ struct Reading {
     extras: watch::Receiver<SimExtras>,
     out: watch::Sender<Option<GsxFeed>>,
     latch: Arc<Mutex<Latch>>,
+    hands: Arc<Mutex<Hands>>,
     clock: Clock,
 }
 
@@ -371,6 +374,7 @@ impl Session {
             next_poll: None,
         };
         lock(&s.cfg.latch).pause();
+        lock(&s.cfg.hands).connected(s.runs());
         if s.runs() {
             s.expect_data();
         }
@@ -398,6 +402,7 @@ impl Session {
             self.state.clear();
             self.next_poll = None;
             lock(&self.cfg.latch).pause();
+            lock(&self.cfg.hands).stopped();
         }
     }
 
@@ -417,7 +422,8 @@ impl Session {
                     return Ask::StateGet;
                 }
             }
-            Msg::Update(u) => {
+            Msg::Update(mut u) => {
+                let menu = u.menu.take();
                 let (plan_sent, gate_sent) = (u.simbrief.is_some(), u.handler.is_some());
                 self.state.apply(u);
                 if plan_sent {
@@ -426,6 +432,11 @@ impl Session {
                 if gate_sent {
                     self.log_gate();
                 }
+                let now = Instant::now();
+                let off = lock(&self.cfg.hands).look(&self.state, gate_sent, menu.as_ref(), now);
+                if let (Some(why), Some(apt)) = (off, self.state.airport()) {
+                    log::info!("gsx: hands off at {apt}: {why}");
+                }
                 if self.state.complete() {
                     self.next_poll = None;
                 }
@@ -433,6 +444,11 @@ impl Session {
             Msg::Other => {}
         }
         Ask::Nothing
+    }
+
+    /// Why GSX is not asked for a gate now, if so.
+    fn hands_off(&self) -> Option<&'static str> {
+        lock(&self.cfg.hands).off(Instant::now())
     }
 
     /// GSX's gate in the log, when it changed.
@@ -697,8 +713,8 @@ async fn run_cmd(
 
 /// Asks GSX for `gate` by one identifier after the other, the next only when
 /// GSX did not find the one before. What GSX said meanwhile goes first: no
-/// try on a GSX that stopped or is at another airport, and none by a value
-/// that is not unique any more.
+/// try on a GSX that stopped or is at another airport, none where the pilot
+/// chooses a gate ([`Hands`]), and none by a value that is not unique any more.
 async fn ask_gate(
     client: &mut GsxClient,
     s: &mut Session,
@@ -710,6 +726,10 @@ async fn ask_gate(
         let (name, apt) = (brief(&json!(gate), LOG_VALUE), s.state.airport().unwrap_or("-"));
         format!("gsx.gate {name} at {apt}, {}", s.ground())
     };
+    if let Some(why) = s.hands_off() {
+        log::info!("gsx: {asked}: GSX not asked ({ALREADY_SELECTED}): {why}");
+        return Ok(refused(id.to_string(), ALREADY_SELECTED));
+    }
     let first = match s.plan(gate) {
         Ok(p) => p,
         Err(code) => {
@@ -726,6 +746,12 @@ async fn ask_gate(
     while let Some(t) = tries.into_iter().find(|t| !tried.contains(t)) {
         last = wait(select(client, id, gate, &t, s.ground()), s, cmds).await?;
         tried.push(t);
+        if last.ok {
+            let p = s.state.parkings().iter().find(|p| p.is_called(gate));
+            if let (Some(apt), Some(p)) = (&airport, p) {
+                lock(&s.cfg.hands).answered_ok(apt, p);
+            }
+        }
         if last.code.as_deref() != Some(NOT_FOUND) {
             break;
         }
@@ -736,6 +762,10 @@ async fn ask_gate(
         if s.state.airport() != airport.as_deref() {
             log::info!("gsx: gsx.gate: not tried again, GSX is at another airport");
             break;
+        }
+        if let Some(why) = s.hands_off() {
+            log::info!("gsx: gsx.gate: not tried again, {why}");
+            return Ok(refused(id.to_string(), ALREADY_SELECTED));
         }
         if started.elapsed() >= TRY_AGAIN_FOR {
             log::info!("gsx: gsx.gate: not tried again, GSX answers too slowly");
@@ -953,6 +983,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let mut known: Option<GsxCode> = None;
     let mut code_since: Option<(GsxCode, Instant)> = None;
     let latch = Arc::new(Mutex::new(Latch::default()));
+    let hands = Arc::new(Mutex::new(Hands::default()));
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
     let mut away_since: Option<Instant> = None;
@@ -995,6 +1026,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
         };
         if gone_for_good || other_account {
             lock(&latch).reset();
+            *lock(&hands) = Hands::default();
             latch_of = credential.clone();
         }
         let signed_in_msfs = credential.clone().filter(|_| msfs);
@@ -1036,6 +1068,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     extras: cfg.extras.clone(),
                                     out: out.clone(),
                                     latch: latch.clone(),
+                                    hands: hands.clone(),
                                     clock: cfg.clock.clone(),
                                 };
                                 let session = Session::new(reading, running_tx);

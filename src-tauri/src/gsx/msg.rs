@@ -8,6 +8,10 @@ use serde_json::Value;
 
 use super::detect::Hello;
 
+/// The most of a menu page that is kept.
+const MENU_ENTRIES: usize = 64;
+const MENU_TEXT: usize = 160;
+
 /// `None`: the message did not carry it. `Some(None)`: GSX removed it
 /// (`null`). `Some(Some(_))`: its new value, the whole payload.
 pub type Change<T> = Option<Option<T>>;
@@ -59,9 +63,18 @@ pub struct Parking {
     pub gate_name: Option<String>,
     /// `uiName`, the area and the name.
     pub name: Option<String>,
+    /// `uiNameWithParkingSystem`, which menu pages name a parking by.
+    pub name_ps: Option<String>,
     /// `bglName`.
     pub bgl: Option<String>,
     pub number: Option<u32>,
+}
+
+impl Parking {
+    /// `name` is its gate name, trimmed.
+    pub fn is_called(&self, name: &str) -> bool {
+        self.gate_name.as_deref().is_some_and(|n| n.trim() == name)
+    }
 }
 
 /// `handlerData`: where the aircraft is, and what it is.
@@ -90,6 +103,8 @@ pub struct Update {
     pub services: Change<Vec<Service>>,
     pub handler: Change<Handler>,
     pub simbrief: Change<Simbrief>,
+    /// The entries of the menu page GSX shows; none when no menu is open.
+    pub menu: Change<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,11 +175,15 @@ fn snapshot(v: &Value) -> Msg {
         services: v.get("services").and_then(services),
         handler: v.get("handlerData").and_then(handler),
         simbrief: v.get("simbrief").and_then(simbrief),
+        menu: v.get("menu").and_then(menu),
     };
-    if u.services.is_none() && u.handler.is_none() {
+    if u.services.is_some() || u.handler.is_some() {
+        return Msg::Update(u);
+    }
+    if u.menu.is_none() {
         return Msg::Other;
     }
-    Msg::Update(u)
+    Msg::Update(Update { simbrief: None, ..u })
 }
 
 /// `{path, value}`: the new value of one whole top-level key.
@@ -177,6 +196,7 @@ fn patch(v: &Value) -> Msg {
         "/services" => u.services = services(value),
         "/handlerData" => u.handler = handler(value),
         "/simbrief" => u.simbrief = simbrief(value),
+        "/menu" => u.menu = menu(value),
         _ => {}
     }
     if u == Update::default() {
@@ -249,10 +269,22 @@ fn services(v: &Value) -> Change<Vec<Service>> {
     (list.is_empty() || !got.is_empty()).then_some(Some(got))
 }
 
+/// The texts of the page's entries, the start of them.
+fn menu(v: &Value) -> Change<Vec<String>> {
+    if v.is_null() {
+        return Some(None);
+    }
+    let entries = v.get("entries")?.as_array()?;
+    let texts = entries.iter().filter_map(Value::as_str);
+    let start = |s: &str| s.chars().take(MENU_TEXT).collect();
+    Some(Some(texts.take(MENU_ENTRIES).map(start).collect()))
+}
+
 pub fn parking(v: &Value) -> Option<Parking> {
     let p = Parking {
         gate_name: text(v.get("uiGateName")),
         name: text(v.get("uiName")),
+        name_ps: text(v.get("uiNameWithParkingSystem")),
         bgl: text(v.get("bglName")),
         number: num(v.get("number")),
     };
@@ -434,7 +466,7 @@ mod tests {
         };
         let got = of(json!([
             {"uiGateName":" Gate 16 ","uiName":"Gates N/A | Gate 16 ","bglName":"Gate","number":16,
-             "index":4,"uiType":"Gate Medium","uiNameWithParkingSystem":"x"},
+             "index":4,"uiType":"Gate Medium","uiNameWithParkingSystem":"Gates   Gate 16 "},
             {"uiGateName":" Gate 17 ","uiName":null,"index":5},
             {"uiName":"Apron","uiGateName":" "},
             {"number":0},
@@ -446,6 +478,7 @@ mod tests {
             Parking {
                 gate_name: t(" Gate 16 "),
                 name: t("Gates N/A | Gate 16 "),
+                name_ps: t("Gates   Gate 16 "),
                 bgl: t("Gate"),
                 number: Some(16),
             },
@@ -466,6 +499,37 @@ mod tests {
         for odd in [json!("16"), json!(-1), json!(1.5), json!(null), json!([16])] {
             assert_eq!(of(json!([{"uiName":"x","number":odd}]))[0].number, None, "{odd}");
         }
+    }
+
+    #[test]
+    fn of_a_menu_the_texts_of_its_entries_are_kept_bounded() {
+        let of = |v: Value| match Msg::parse(&json!({"type":"patch","path":"/menu","value":v})) {
+            Msg::Update(u) => {
+                assert_eq!((&u.services, &u.handler, &u.simbrief), (&None, &None, &None));
+                u.menu
+            }
+            other => {
+                assert_eq!(other, Msg::Other);
+                None
+            }
+        };
+        let page = json!({"title":"t","subtitle":"s","entries":[" Gate H1 ", "Back"],"icons":["x"]});
+        assert_eq!(of(page.clone()), Some(Some(vec![" Gate H1 ".into(), "Back".into()])));
+        assert_eq!(of(json!({"entries":[]})), Some(Some(vec![])));
+        assert_eq!(of(json!(null)), Some(None));
+        for odd in [json!("x"), json!(1), json!({}), json!({"entries":"x"}), json!([1])] {
+            assert_eq!(of(odd.clone()), None, "{odd}");
+        }
+        // What is no text in it is left out.
+        assert_eq!(of(json!({"entries":[1, "a", null]})), Some(Some(vec!["a".into()])));
+        let big = json!({"entries":vec!["\u{e9}".repeat(5_000); 5_000]});
+        let got = of(big).unwrap().unwrap();
+        assert_eq!((got.len(), got[0].chars().count()), (MENU_ENTRIES, MENU_TEXT));
+        // In a snapshot too, also in one with nothing else.
+        let u = update(json!({"type":"snapshot","services":[],"menu":page}));
+        assert!(u.menu.is_some() && u.services.is_some());
+        let only = update(json!({"type":"snapshot","menu":{"entries":["a"]},"simbrief":{"gen":1}}));
+        assert_eq!((only.menu, only.simbrief), (Some(Some(vec!["a".into()])), None));
     }
 
     #[test]

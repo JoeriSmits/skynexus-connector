@@ -2781,6 +2781,43 @@ async fn a_port_that_is_closed_for_a_restart_is_not_a_missing_api() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_port_that_is_closed_after_a_restart_was_announced_is_not_a_missing_api() {
+    // `restarting`: GSX said so before its port closed; without it the port
+    // that closes is one without the API at once.
+    for (restarting, first) in [(true, "GSX_NOT_RUNNING"), (false, "GSX_NO_API")] {
+        let mut r = rig_with(no_settle(), Some(true), 1).await;
+        r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;
+        r.posted(&[OK]).await;
+        let mut stop = engine(false);
+        stop["restarting"] = json!(restarting);
+        r.send(&stop).await;
+        r.posted(&[OK, NOT_RUNNING]).await;
+        let t0 = r.now();
+        // MSFS without a flight for a moment, which forgets the drop.
+        let _ = r.sim.send_replace(SimLink::default());
+        real_ms(20).await;
+        r.conn = None;
+        let _ = r.sim.send_replace(SimLink::flying(SimKind::Msfs));
+        real_ms(50).await;
+        assert_eq!(r.dials.lock().unwrap().len(), 2, "it looked again");
+        let mut at = None;
+        for _ in 0..200 {
+            let posts = r.posts().await;
+            if posts.last().unwrap().0 == "GSX_NO_API" {
+                at = Some((r.now() - t0) / 1_000);
+                break;
+            }
+            assert_eq!(posts.last().unwrap().0, "GSX_NOT_RUNNING");
+            advance(Duration::from_secs(1)).await;
+            real_ms(10).await;
+        }
+        // It looks every 30 s.
+        let want = if first == "GSX_NO_API" { 0..=2 } else { 90..=122 };
+        assert!(at.is_some_and(|s| want.contains(&s)), "{at:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_port_that_refuses_after_a_drop_is_redialled_for_two_minutes() {
     let mut r = rig_with(GsxTiming::default(), None, 1).await;
     r.connect(true, Some(fixtures::board().snapshot_at(60_000))).await;

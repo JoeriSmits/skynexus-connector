@@ -22,7 +22,8 @@
 //!   change between `GSX_NOT_RUNNING` and `GSX_OK` is posted only once it
 //!   held for [`GsxTiming::flip_hold`]. For as
 //!   long after a socket dropped, a port that refuses is a GSX that
-//!   restarts (`GSX_NOT_RUNNING`), not one without the Remote API.
+//!   restarts (`GSX_NOT_RUNNING`), not one without the Remote API; so it is
+//!   for 90 s after GSX said that it restarts.
 //! - Nothing is read or posted before the first ticket (or after sign-out
 //!   until the next one).
 //! - Reads while `features.gsx && features.gsxRead && tray`, signed in and
@@ -110,6 +111,8 @@ const MAX_POLLS: u8 = 6;
 /// After a dropped socket a port that refuses is dialled on the redial wait
 /// this long, then every [`GsxTiming::detect_every`].
 const REDIAL_FOR: Duration = Duration::from_secs(120);
+/// After GSX said it restarts its port may be closed for this long.
+const RESTARTS_FOR: Duration = Duration::from_secs(90);
 /// MSFS without a flight (its menus, a stall) keeps what got done for this
 /// long.
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
@@ -370,6 +373,8 @@ struct Reading {
     messages: Arc<Mutex<Messages>>,
     bills: Arc<Mutex<Bills>>,
     hands: Arc<Mutex<Hands>>,
+    /// When GSX last said that it restarts.
+    restart: Arc<Mutex<Option<Instant>>>,
     clock: Clock,
 }
 
@@ -472,6 +477,9 @@ impl Session {
             }
             Msg::Engine { on, restarting } => {
                 let why = ["engine event", "engine event, restarting"][usize::from(restarting)];
+                if restarting {
+                    *lock(&self.cfg.restart) = Some(Instant::now());
+                }
                 self.set_running(on, why);
                 if on {
                     return Ask::StateGet;
@@ -1140,6 +1148,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let messages = Arc::new(Mutex::new(Messages::default()));
     let bills = Arc::new(Mutex::new(Bills::default()));
     let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
+    let restart: Arc<Mutex<Option<Instant>>> = Arc::default();
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
     let mut away_since: Option<Instant> = None;
@@ -1232,6 +1241,7 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     messages: messages.clone(),
                                     bills: bills.clone(),
                                     hands: hands.clone(),
+                                    restart: restart.clone(),
                                     clock: cfg.clock.clone(),
                                 };
                                 let session = Session::new(reading, running_tx);
@@ -1247,7 +1257,8 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                             Some((client, _)) => client.close().await,
                             None => {}
                         }
-                        let restarts = dropped_at.is_some_and(|t0| t0.elapsed() < t.settle);
+                        let said = lock(&restart).is_some_and(|t0| t0.elapsed() < RESTARTS_FOR);
+                        let restarts = said || dropped_at.is_some_and(|t0| t0.elapsed() < t.settle);
                         match code {
                             GsxCode::NoApi if restarts => GsxCode::NotRunning,
                             code => code,

@@ -492,9 +492,14 @@ impl Session {
     /// Keeps a receipt that is new. The log has what it is for and the
     /// amount, and nothing of one that is not understood.
     fn on_receipt(&mut self, r: Receipt) {
-        let Receipt::Read(r) = r else {
-            log::info!("gsx: a receipt that is not understood");
-            return;
+        let r = match r {
+            Receipt::Read(r) => r,
+            Receipt::Unread(key) => {
+                if lock(&self.cfg.bills).unread(key) {
+                    log::info!("gsx: a receipt that is not understood");
+                }
+                return;
+            }
         };
         let (kind, currency) = (brief(&json!(r.kind), LOG_VALUE), brief(&json!(r.currency), LOG_VALUE));
         let amount = r.milli as f64 / 1_000.0;
@@ -2639,10 +2644,10 @@ mod tests {
             k: "CATERING".into(),
             op: "Acme".into(),
             cur: "€".into(),
-            amt: 16.88,
+            amt: 47.25,
         });
         let mut v: Value = serde_json::from_str(&frame_json(&frame(), None, &mut em, Some(&fd), at(250))).unwrap();
-        let want = json!([{"at":7,"apt":"XAAA","k":"CATERING","op":"Acme","cur":"€","amt":16.88}]);
+        let want = json!([{"at":7,"apt":"XAAA","k":"CATERING","op":"Acme","cur":"€","amt":47.25}]);
         assert_eq!(v["gsxBills"].take(), want);
         assert_eq!(v.get("gsx"), None, "the block is not due");
         let next = frame_json(&frame(), None, &mut em, Some(&fd), at(500));

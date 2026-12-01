@@ -1,13 +1,16 @@
 //! GSX's receipts, cut down on arrival to what SkyNexus shows: what it is
-//! for, the operator and the total. A receipt is an HTML document of 33 KB to
+//! for, the operator and the total. A receipt is an HTML document of up to
 //! 1 MB (mostly the operator's logo and the styles), so it is read as text:
-//! scripts, styles and tags are removed first. One that is not understood is
-//! said to be so and nothing of it is kept, as a wrong amount is worse than
-//! none. GSX gives a receipt again, after a reconnect or when the pilot looks
-//! at it, so each number counts once ([`Bills`], which the runner owns).
+//! scripts, styles and tags are removed first. The total is the first cell
+//! with a digit in the table row "Total", and when that is not a clear amount
+//! nothing of the receipt goes out, as a wrong amount is worse than none. GSX
+//! gives a receipt again, after a reconnect or when the pilot looks at it, so
+//! each number counts once ([`Bills`], which the runner owns).
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -20,7 +23,9 @@ const MAX_KIND: usize = 16;
 const MAX_OPERATOR: usize = 24;
 const MAX_CURRENCY: usize = 3;
 const MAX_MILLI: u64 = 10_000_000_000;
-/// Numbers kept to know a receipt by.
+/// A receipt's own time is taken when it is this close to now.
+const NEAR_MS: i64 = 24 * 3_600_000;
+/// Receipts kept to know one by.
 const MAX_SEEN: usize = 64;
 const MAX_NUMBER: usize = 64;
 /// A document over this is not read.
@@ -30,8 +35,8 @@ const MAX_HTML: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receipt {
     Read(Box<Read>),
-    /// Not understood.
-    Unread,
+    /// Not understood; what to know it by.
+    Unread(String),
 }
 
 /// A receipt that is understood.
@@ -48,7 +53,7 @@ pub struct Read {
 /// A receipt on the frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GsxBill {
-    /// Epoch ms, when it was first seen.
+    /// Epoch ms: the time in its number, else when it was first seen.
     pub at: u64,
     pub apt: String,
     /// What it is for, in GSX's words ("CATERING").
@@ -61,18 +66,24 @@ pub struct GsxBill {
 /// The payload of `/receipt`; None when there is no receipt in it.
 pub fn parse(v: &Value) -> Option<Receipt> {
     let html = v.get("html")?.as_str().filter(|h| !h.trim().is_empty())?;
-    Some(read(v, html).map_or(Receipt::Unread, |r| Receipt::Read(Box::new(r))))
+    let doc = if html.len() > MAX_HTML {
+        Doc::default()
+    } else {
+        Doc::of(html)
+    };
+    let number = number(&doc);
+    let unread = || {
+        let mut h = DefaultHasher::new();
+        html.hash(&mut h);
+        Receipt::Unread(number.clone().unwrap_or_else(|| format!("{:x}", h.finish())))
+    };
+    Some(read(v, &doc, number.clone()).map_or_else(unread, |r| Receipt::Read(Box::new(r))))
 }
 
-fn read(v: &Value, html: &str) -> Option<Read> {
-    if html.len() > MAX_HTML {
-        return None;
-    }
+fn read(v: &Value, doc: &Doc, number: Option<String>) -> Option<Read> {
     let operator = clean(v.get("operator")?.as_str()?, MAX_OPERATOR)?;
-    let doc = Doc::of(html);
-    let (currency, milli) = total(&doc.texts)?;
+    let (currency, milli) = total(doc)?;
     let kind = kind(&doc.title).unwrap_or_else(|| "Service".into());
-    let number = number(&doc.texts);
     Some(Read {
         number,
         kind,
@@ -82,19 +93,20 @@ fn read(v: &Value, html: &str) -> Option<Read> {
     })
 }
 
-/// A piece of the document.
-#[derive(Debug, PartialEq, Eq)]
-enum Piece {
-    Text(String),
-    /// A table row ends (or another begins).
-    Row,
-}
+/// Where a `<span>` begins or ends in the text of a cell: one text may go on
+/// over it, or another begin.
+const SOFT: char = '\u{1}';
+/// Where anything else does that ends a text.
+const HARD: char = '\u{2}';
 
-/// The texts of a document, without the tags between them.
+/// The texts of a document, without the tags between them: of table cells,
+/// and of what else ends a line.
 #[derive(Debug, Default)]
 struct Doc {
     title: String,
-    texts: Vec<Piece>,
+    cells: Vec<String>,
+    /// The cells of each table row.
+    rows: Vec<Vec<usize>>,
 }
 
 /// Where `what` (lower case) begins in `s`, whatever its case.
@@ -118,24 +130,96 @@ fn tag_end(s: &str) -> usize {
     s.len()
 }
 
+/// Reads a document into a [`Doc`].
+#[derive(Default)]
+struct Reader {
+    doc: Doc,
+    /// The text of the cell so far.
+    text: String,
+    /// The row that is open.
+    row: Option<Vec<usize>>,
+    in_cell: bool,
+    in_title: bool,
+    /// How many `<svg>` deep. What is in one is no text, its title neither.
+    svg: usize,
+}
+
+impl Reader {
+    fn text(&mut self, t: &str) {
+        if self.svg > 0 {
+            return;
+        }
+        let to = if self.in_title {
+            &mut self.doc.title
+        } else {
+            &mut self.text
+        };
+        to.extend(decode(t).chars().filter(|c| c.is_whitespace() || !c.is_control()));
+    }
+
+    /// The cell's text is over.
+    fn cell(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        if parts(&text).next().is_some() {
+            if let Some(row) = &mut self.row {
+                row.push(self.doc.cells.len());
+            }
+            self.doc.cells.push(text);
+        }
+    }
+
+    /// The row is over, if there was one.
+    fn row(&mut self) {
+        self.cell();
+        self.in_cell = false;
+        self.doc.rows.extend(self.row.take());
+    }
+
+    fn tag(&mut self, name: &str, close: bool, empty: bool) {
+        if name == "svg" {
+            let more = usize::from(!close && !empty);
+            self.svg = self.svg.saturating_sub(usize::from(close)) + more;
+        }
+        if self.svg > 0 {
+            return;
+        }
+        match name {
+            "title" => self.in_title = !close && self.doc.title.is_empty(),
+            // These go on with the text. Not `sup`: it can be the cents.
+            "a" | "abbr" | "b" | "bdi" | "bdo" | "big" | "code" | "data" | "em" | "font" | "i" | "label" | "mark"
+            | "nobr" | "small" | "strong" | "time" | "tt" | "u" | "var" | "wbr" => {}
+            "span" => self.text.push(SOFT),
+            // Struck out: a number next to it is not to be read for sure.
+            "s" | "del" | "strike" => self.text.push(char::REPLACEMENT_CHARACTER),
+            "td" | "th" => {
+                self.cell();
+                self.in_cell = !close && self.row.is_some();
+            }
+            "tr" => {
+                self.row();
+                self.row = (!close).then(Vec::new);
+            }
+            "table" | "thead" | "tbody" | "tfoot" => self.row(),
+            _ if self.in_cell => self.text.push(HARD),
+            _ => self.cell(),
+        }
+    }
+}
+
 impl Doc {
     fn of(html: &str) -> Doc {
-        let mut d = Doc::default();
+        let mut r = Reader::default();
         let mut rest = html;
-        let mut in_title = false;
         while !rest.is_empty() {
             let at = rest.find('<').unwrap_or(rest.len());
             let (text, from) = rest.split_at(at);
-            if in_title {
-                d.title += &decode(text);
-            } else {
-                d.push(text);
-            }
+            r.text(text);
             if from.is_empty() {
                 break;
             }
             // A "<" that begins no tag is text.
             if !from[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+                r.text("<");
                 rest = &from[1..];
                 continue;
             }
@@ -143,36 +227,35 @@ impl Doc {
                 rest = find(from, "-->").map_or("", |i| &from[i + 3..]);
                 continue;
             }
-            let end = tag_end(from);
-            let (tag, after) = from.split_at(end);
+            let (tag, after) = from.split_at(tag_end(from));
             rest = after;
-            let name = tag[1..].trim_end_matches('>');
-            let close = name.starts_with('/');
-            let name: String = {
-                let letters = name.trim_start_matches('/').chars();
-                letters.take_while(char::is_ascii_alphanumeric).collect()
-            };
+            let inside = tag[1..].trim_end_matches('>');
+            let close = inside.starts_with('/');
+            let letters = inside.trim_start_matches('/').chars();
+            let name: String = letters.take_while(char::is_ascii_alphanumeric).collect();
             match name.to_ascii_lowercase().as_str() {
                 // Up to its end: what is in there is no text.
                 skip @ ("script" | "style") if !close => {
                     let end = find(rest, &format!("</{skip}"));
                     rest = end.map_or("", |i| &rest[i..]);
                 }
-                "title" => in_title = !close && d.title.is_empty(),
-                "tr" => d.texts.push(Piece::Row),
-                _ => {}
+                "script" | "style" => {}
+                name => r.tag(name, close, inside.ends_with('/')),
             }
         }
-        d
+        r.row();
+        r.doc
     }
+}
 
-    fn push(&mut self, text: &str) {
-        let text = decode(text);
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if !words.is_empty() {
-            self.texts.push(Piece::Text(words.join(" ")));
-        }
-    }
+fn single_spaced(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The texts in a cell.
+fn parts(cell: &str) -> impl Iterator<Item = String> + '_ {
+    let all = cell.split([SOFT, HARD]).map(single_spaced);
+    all.filter(|s| !s.is_empty())
 }
 
 /// Text with the entities that receipts can have in it replaced.
@@ -232,46 +315,99 @@ fn kind(title: &str) -> Option<String> {
 }
 
 /// What stands behind "Receipt #:", in the same text or the next.
-fn number(texts: &[Piece]) -> Option<String> {
-    let is = |s: &str| ["receipt #", "invoice #"].iter().any(|w| find(s, w) == Some(0));
-    let at = texts.iter().position(|p| matches!(p, Piece::Text(s) if is(s)))?;
-    let of = |p: Option<&Piece>| match p {
-        Some(Piece::Text(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let label = of(texts.get(at))?;
+fn number(doc: &Doc) -> Option<String> {
+    let is = |s: &String| ["receipt #", "invoice #"].iter().any(|w| find(s, w) == Some(0));
+    let mut texts = doc.cells.iter().flat_map(|c| parts(c)).skip_while(|s| !is(s));
+    let label = texts.next()?;
     let same = label.split_once('#')?.1.trim_start_matches(':').trim().to_string();
-    let n = Some(same).filter(|s| !s.is_empty()).or_else(|| of(texts.get(at + 1)))?;
+    let n = Some(same).filter(|s| !s.is_empty()).or_else(|| texts.next())?;
     let ok = n.len() <= MAX_NUMBER && n.bytes().all(|b| b.is_ascii_graphic());
     ok.then_some(n)
 }
 
-/// The first amount in the row of the total. None when there is none, or
-/// another one in another row of that name.
-fn total(texts: &[Piece]) -> Option<(String, u64)> {
+/// The time and the airport in a number as GSX makes them
+/// ("GSX-20260102T030405Z-XAAA"). The time is UTC, in epoch ms.
+fn stamp(number: &str) -> Option<(Option<i64>, String)> {
+    let (time, apt) = number.strip_prefix("GSX-")?.split_once('-')?;
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let (day, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let form = day.len() == 8 && digits(day) && clock.len() == 6 && digits(clock);
+    let letters = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    let icao = apt.len() == 4 && apt.bytes().all(letters) && apt.starts_with(|c: char| c.is_ascii_uppercase());
+    if !form || !icao {
+        return None;
+    }
+    let at = NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok();
+    Some((at.map(|t| t.and_utc().timestamp_millis()), apt.to_string()))
+}
+
+/// The amount in the row of the total: its first cell with a digit. None when
+/// that is no clear amount, with a minus before it, or when another row of
+/// that name has another.
+fn total(doc: &Doc) -> Option<(String, u64)> {
     let mut found: Option<(String, u64)> = None;
-    for (i, p) in texts.iter().enumerate() {
-        let Piece::Text(label) = p else { continue };
-        if !label.trim_end_matches(':').trim_end().eq_ignore_ascii_case("total") {
+    for row in &doc.rows {
+        let mut cells = row.iter().map(|i| doc.cells[*i].as_str());
+        if !cells.any(is_total) {
             continue;
         }
-        let row = texts[i + 1..].iter().map_while(|p| match p {
-            Piece::Text(s) => Some(s),
-            Piece::Row => None,
-        });
-        // A document without rows goes on; the amount is right behind.
-        let Some(a) = row.take(3).find_map(|s| amount(s)) else {
-            continue;
-        };
-        if found.as_ref().is_some_and(|f| *f != a) {
-            return None;
+        for c in cells {
+            let digit = c.contains(char::is_numeric);
+            let minus = c.contains([
+                '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2212}', '\u{fe63}', '\u{ff0d}',
+            ]);
+            if minus && !digit {
+                return None;
+            }
+            if digit {
+                let a = cell_amount(c)?;
+                if found.as_ref().is_some_and(|f| *f != a) {
+                    return None;
+                }
+                found = Some(a);
+                break;
+            }
         }
-        found = Some(a);
     }
     found
 }
 
-/// "€16.88", "1.234,56 €", "USD 5": the currency and the thousandths.
+fn is_total(cell: &str) -> bool {
+    let mut p = parts(cell);
+    let one = p.next().filter(|_| p.next().is_none());
+    one.is_some_and(|s| s.trim_end_matches(':').trim_end().eq_ignore_ascii_case("total"))
+}
+
+/// The amount of a cell: all of its text, or its first part when the next one
+/// is what that is about in another currency. Else a part of a number could be
+/// taken for all of it.
+fn cell_amount(cell: &str) -> Option<(String, u64)> {
+    let p: Vec<String> = parts(cell).collect();
+    // Two spans with a space between them are two texts.
+    let whole = p.len() == 1 || !(cell.contains(HARD) || spaced(cell));
+    if whole {
+        let all: String = cell.chars().filter(|c| !matches!(*c, SOFT | HARD)).collect();
+        if let Some(a) = amount(&single_spaced(&all)) {
+            return Some(a);
+        }
+    }
+    let next = p.get(1)?.trim_matches(['~', '\u{2248}', '(', ')', ' ']);
+    let (first, next) = (amount(&p[0])?, amount(next)?);
+    let about = p[1].contains(['~', '\u{2248}']);
+    (about || first.0 != next.0).then_some(first)
+}
+
+/// There is a space where a span begins or ends, between texts.
+fn spaced(cell: &str) -> bool {
+    let texts: Vec<&str> = cell
+        .trim_matches(|c: char| c == SOFT || c.is_whitespace())
+        .split(SOFT)
+        .collect();
+    let edge = |s: &str| s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
+    texts.len() > 1 && texts.iter().any(|s| edge(s))
+}
+
+/// "€47.25", "9.876,50 €", "USD 7": the currency and the thousandths.
 fn amount(s: &str) -> Option<(String, u64)> {
     let digit = |c: char| c.is_ascii_digit();
     let (from, to) = (s.find(digit)?, s.rfind(digit)? + 1);
@@ -285,14 +421,22 @@ fn amount(s: &str) -> Option<(String, u64)> {
     (milli <= MAX_MILLI).then(|| (currency.to_string(), milli))
 }
 
-/// A sign, a code of three capitals, or one of the abbreviations in letters:
-/// not any word, as "11 pax" is no amount.
+/// The codes of ISO 4217: not any three capitals are a currency.
+const CODES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN \
+    BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ \
+    GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL \
+    LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN \
+    PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD \
+    TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG";
+
+/// A sign, a code, or one of the abbreviations in letters: not any word, as
+/// "3 trucks" is no amount.
 fn is_currency(s: &str) -> bool {
     const LETTERS: [&str; 14] = [
         "kr", "kr.", "Kr", "zł", "Kč", "Ft", "lei", "Fr", "Fr.", "R", "Rs", "RM", "Rp", "S/.",
     ];
     let sign = |c: char| matches!(c, '$' | '£' | '¥' | '₣' | '\u{20A0}'..='\u{20CF}' | '฿' | '﷼');
-    let code = s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase());
+    let code = CODES.split(' ').any(|c| c == s);
     let signed = s.contains(sign) && s.chars().all(|c| sign(c) || c.is_alphabetic());
     let short = s.encode_utf16().count() <= MAX_CURRENCY;
     short && (code || signed || LETTERS.contains(&s))
@@ -320,7 +464,7 @@ fn thousandths(s: &str, three_decimals: bool) -> Option<u64> {
             let (sep, part) = (s.as_bytes()[i] as char, &s[i + 1..]);
             let alone = s.matches(sep).count() == 1;
             let only = !s[..i].contains(|c: char| c != sep && !c.is_ascii_digit());
-            // "1.234" and "1,234,567", but "0.500" and "1 234,567".
+            // "1.234" and "1,234,567", but "0.500" and "9 876,507".
             let groups = !alone || (only && part.len() == 3 && !s.starts_with('0'));
             if groups && alone && three_decimals {
                 return None;
@@ -355,7 +499,7 @@ fn thousandths(s: &str, three_decimals: bool) -> Option<u64> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Added {
     New,
-    /// It was there already.
+    /// It was there, or said to be nowhere, already.
     Same,
     /// GSX has no airport.
     Nowhere,
@@ -366,38 +510,64 @@ pub enum Added {
 pub struct Bills {
     list: Vec<GsxBill>,
     seen: VecDeque<String>,
+    /// Those that did not go out and are in the log.
+    told: VecDeque<String>,
+}
+
+/// Keeps `key`; false when it was there.
+fn remember(keys: &mut VecDeque<String>, key: String) -> bool {
+    if keys.contains(&key) {
+        return false;
+    }
+    keys.push_back(key);
+    if keys.len() > MAX_SEEN {
+        keys.pop_front();
+    }
+    true
 }
 
 impl Bills {
-    /// `airport`: the one GSX has; the receipt's own number goes before, as
-    /// GSX can give a receipt of the airport the aircraft left.
+    /// `airport`: the one GSX has. What the receipt's own number says goes
+    /// before: GSX can give a receipt of the airport the aircraft left, and
+    /// gives one again to a Connector that restarted.
     pub fn add(&mut self, r: Read, airport: Option<&str>, epoch_ms: u64) -> Added {
-        let of = r.number.as_deref().and_then(|n| n.rsplit('-').next()).and_then(icao);
-        let Some(apt) = of.or_else(|| airport.and_then(icao)) else {
-            return Added::Nowhere;
-        };
+        let (time, of) = r.number.as_deref().and_then(stamp).unzip();
+        let near = |t: &i64| (epoch_ms as i64).abs_diff(*t) <= NEAR_MS as u64;
+        let at = time.flatten().filter(near).map_or(epoch_ms, |t| t as u64);
         let amt = r.milli as f64 / 1_000.0;
+        let Some(apt) = of.or_else(|| airport.and_then(icao)) else {
+            let key = r
+                .number
+                .unwrap_or_else(|| format!("{} {} {} {amt}", r.kind, r.operator, r.currency));
+            return if remember(&mut self.told, key) {
+                Added::Nowhere
+            } else {
+                Added::Same
+            };
+        };
         let what = || format!("{apt} {} {} {} {amt}", r.kind, r.operator, r.currency);
         let key = r.number.clone().unwrap_or_else(what);
-        if self.seen.contains(&key) {
+        if !remember(&mut self.seen, key) {
             return Added::Same;
         }
-        self.seen.push_back(key);
-        if self.seen.len() > MAX_SEEN {
-            self.seen.pop_front();
-        }
         self.list.push(GsxBill {
-            at: epoch_ms,
+            at,
             apt,
             k: r.kind,
             op: r.operator,
             cur: r.currency,
             amt,
         });
+        self.list.sort_by_key(|b| b.at);
         if self.list.len() > MAX {
             self.list.remove(0);
         }
         Added::New
+    }
+
+    /// A receipt that is not understood; whether it is the first time.
+    pub fn unread(&mut self, key: String) -> bool {
+        remember(&mut self.told, key)
     }
 
     pub fn list(&self) -> &[GsxBill] {
@@ -415,35 +585,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const CATERING: &str = r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<title>CATERING RECEIPT - Acme Catering</title>
-<style>.total::after { content: "Total"; } /* <td>Total</td><td>€1.00</td> */</style>
-</head><body class="">
+    const FUEL: &str = r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>FUEL RECEIPT - Acme Fuels</title>
+<style>.sum::after { content: "Total"; } /* <tr><td>Total</td><td>€1.00</td></tr> */</style>
+</head><body>
 <!-- <tr><td>Total</td><td>€2.00</td></tr> -->
-<img class="logo" src="data:image/png;base64,AAAA" alt="a > b Total">
-<h1>CATERING RECEIPT</h1>
-<div class="receipt-id">Receipt #:<span class="receipt-id-num">GSX-20260101T101010Z-XAAA</span></div>
-<div class="name"><div class="primary">Example Air</div></div>
-<table class="items">
-<thead><tr><th>Item</th><th>Qty</th><th>Unit Price</th><th>Amount</th></tr></thead>
+<svg viewBox="0 0 1 1"><title>Total</title><text>€4.00</text></svg>
+<img src="data:image/png;base64,AAAA" alt="a > b Total">
+<h1>FUEL RECEIPT</h1>
+<div id="no">Receipt #:<span>GSX-20260102T030405Z-XAAA</span></div>
+<table>
+<thead><tr><th>What</th><th>How many</th><th>Each</th><th>Sum</th></tr></thead>
 <tbody>
-<tr><td class="item">Beverages</td><td><span>11 pax</span></td><td><span>€1.00/pax</span><span>~$1.10/pax</span></td>
-<td class="amount"><span class="primary">€11.00</span><span class="secondary">~$ 12.10</span></td></tr>
-<tr class="subtotal"><td colspan="3">Subtotal</td><td><span>€11.00</span><span>~$ 12.10</span></td></tr>
-<tr class="tax-item"><td>VAT</td><td></td><td>21%</td><td><span>€2.31</span><span>~$ 2.54</span></td></tr>
-<tr class="total"><td colspan="3" class="summary-label">Total</td><td class="amount"><span class="primary">@</span><span class="secondary">~$ 14.64</span></td></tr>
+<tr><td>Truck</td><td>3</td><td><span>€14.00/truck</span></td><td><span>€42.00</span><span>~$ 46.20</span></td></tr>
+<tr><td colspan="3">Subtotal</td><td><span>€42.00</span><span>~$ 46.20</span></td></tr>
+<tr><td>Tax</td><td></td><td>12.5%</td><td><span>€5.25</span><span>~$ 5.78</span></td></tr>
+<tr class="sum"><td colspan="3">Total</td><td><span class="a">@</span><span class="b">~$ 51.98</span></td></tr>
 </tbody></table>
-<div>1 USD = 0.9091 EUR &nbsp;&middot;&nbsp; Generated</div>
 <script>var s = "<tr><td>Total</td><td>€3.00</td></tr>"; if (1 < 2) {}</script>
 </body></html>"#;
 
     fn doc(amount: &str) -> String {
-        CATERING.replace('@', amount)
+        FUEL.replace('@', amount)
     }
 
     fn of(html: &str) -> Option<Receipt> {
-        parse(&json!({"operator":"Acme Catering","html":html,"logo":"data:","canPrint":false}))
+        parse(&json!({"operator":"Acme Fuels","html":html,"logo":"data:","canPrint":false}))
     }
 
     fn got(html: &str) -> Read {
@@ -454,7 +622,7 @@ mod tests {
     }
 
     fn unread(html: &str) -> bool {
-        of(html) == Some(Receipt::Unread)
+        matches!(of(html), Some(Receipt::Unread(_)))
     }
 
     fn total_of(amount: &str) -> Option<(String, u64)> {
@@ -467,14 +635,14 @@ mod tests {
     #[test]
     fn a_receipt_is_its_kind_operator_and_total() {
         let want = Read {
-            number: Some("GSX-20260101T101010Z-XAAA".into()),
-            kind: "CATERING".into(),
-            operator: "Acme Catering".into(),
+            number: Some("GSX-20260102T030405Z-XAAA".into()),
+            kind: "FUEL".into(),
+            operator: "Acme Fuels".into(),
             currency: "€".into(),
-            milli: 13_310,
+            milli: 47_250,
         };
-        assert_eq!(got(&doc("€13.31")), want);
-        assert_eq!(got(&doc("€13.31").to_uppercase()).milli, 13_310);
+        assert_eq!(got(&doc("€47.25")), want);
+        assert_eq!(got(&doc("€47.25").to_uppercase()).milli, 47_250);
     }
 
     #[test]
@@ -501,19 +669,16 @@ mod tests {
             (json!("Acme"), doc("€1.00").replace(">Total<", ">Gesamt<")),
         ] {
             let v = json!({"operator":operator,"html":html});
-            assert_eq!(parse(&v), Some(Receipt::Unread), "{operator}");
+            assert!(matches!(parse(&v), Some(Receipt::Unread(_))), "{operator}");
         }
-        assert_eq!(
-            parse(&json!({"html":doc("€1.00")})),
-            Some(Receipt::Unread),
-            "no operator"
-        );
+        let v = json!({"html":doc("€1.00")});
+        assert!(matches!(parse(&v), Some(Receipt::Unread(_))), "no operator");
     }
 
     #[test]
     fn the_texts_fit_the_wire() {
         let v = json!({"operator":"\u{1F6EB}".repeat(40),"html":doc("€1.00")
-            .replace("CATERING RECEIPT -", "VERY LONG GROUND HANDLING RECEIPT -")});
+            .replace("FUEL RECEIPT -", "VERY LONG GROUND HANDLING RECEIPT -")});
         let Some(Receipt::Read(r)) = parse(&v) else { panic!() };
         assert_eq!(r.operator.encode_utf16().count(), MAX_OPERATOR);
         assert_eq!(r.kind, "VERY LONG GROUND");
@@ -521,9 +686,9 @@ mod tests {
 
     #[test]
     fn the_kind_is_what_the_title_says_before_the_word() {
-        let of = |title: &str| got(&doc("€1.00").replace("CATERING RECEIPT - Acme Catering", title)).kind;
+        let of = |title: &str| got(&doc("€1.00").replace("FUEL RECEIPT - Acme Fuels", title)).kind;
         for (title, want) in [
-            ("CATERING RECEIPT - Acme", "CATERING"),
+            ("FUEL RECEIPT - Acme", "FUEL"),
             ("Fuel Delivery Invoice", "Fuel Delivery"),
             ("GROUND HANDLING RECEIPT: Acme", "GROUND HANDLING"),
             ("CREW  BUS\n RECEIPT", "CREW BUS"),
@@ -533,29 +698,32 @@ mod tests {
             ("FUEL CALL-OUT FEE", "Service"),
             ("Receipts", "Service"),
             ("", "Service"),
-            ("CATERING RECEIPT - The Invoice Company", "CATERING"),
+            ("FUEL RECEIPT - The Invoice Company", "FUEL"),
         ] {
             assert_eq!(of(title), want, "{title}");
         }
-        let without = doc("€1.00").replace("<title>CATERING RECEIPT - Acme Catering</title>", "");
+        let logo = "<svg><title>CATERING RECEIPT</title></svg>";
+        let first = doc("€1.00").replace("<title>FUEL", &format!("{logo}<svg /><title>FUEL"));
+        assert_eq!(got(&first).kind, "FUEL", "a logo has a title too");
+        let without = doc("€1.00").replace("<title>FUEL RECEIPT - Acme Fuels</title>", "");
         assert_eq!(got(&without).kind, "Service");
     }
 
     #[test]
     fn amounts_as_any_country_writes_them() {
         let cases = [
-            ("€16.88", "€", 16_880),
-            ("$ 15.29", "$", 15_290),
-            ("USD 5", "USD", 5_000),
-            ("5 USD", "USD", 5_000),
-            ("EUR16.88", "EUR", 16_880),
-            ("1.234,56 €", "€", 1_234_560),
-            ("1.234,56&nbsp;&euro;", "€", 1_234_560),
-            ("&#8364;1,234.56", "€", 1_234_560),
+            ("€47.25", "€", 47_250),
+            ("$ 8.40", "$", 8_400),
+            ("USD 7", "USD", 7_000),
+            ("7 USD", "USD", 7_000),
+            ("EUR47.25", "EUR", 47_250),
+            ("9.876,50 €", "€", 9_876_500),
+            ("9.876,50&nbsp;&euro;", "€", 9_876_500),
+            ("&#8364;9,876.50", "€", 9_876_500),
             ("&#x20AC; 1,234.5", "€", 1_234_500),
             ("£1,234,567.89", "£", 1_234_567_890),
-            ("1 234,56 €", "€", 1_234_560),
-            ("1\u{202f}234,56\u{a0}€", "€", 1_234_560),
+            ("9 876,50 €", "€", 9_876_500),
+            ("9\u{202f}876,50\u{a0}€", "€", 9_876_500),
             ("CHF 1'234.50", "CHF", 1_234_500),
             ("CHF 1’234.50", "CHF", 1_234_500),
             ("₹1,23,456.00", "₹", 123_456_000),
@@ -579,17 +747,17 @@ mod tests {
     #[test]
     fn what_is_no_clear_amount_is_not_sent() {
         for text in [
-            "16.88",
+            "47.25",
             "€",
-            "-€16.88",
-            "€-16.88",
-            "~€16.88",
-            "€16.88/pax",
-            "11 pax",
-            "21%",
+            "-€47.25",
+            "€-47.25",
+            "~€47.25",
+            "€47.25/truck",
+            "3 trucks",
+            "12.5%",
             // Twelve and a half, or twelve thousand five hundred.
             "KWD 12.500",
-            "€16.88 EUR",
+            "€47.25 EUR",
             "€1.2345",
             "€1,2,3",
             "€1.23.456,7.8",
@@ -598,9 +766,9 @@ mod tests {
             "€1 2",
             "€10,000,000.01",
             "€99999999999999999999",
-            "16,88 Euros",
+            "47,25 Euros",
             "WXYZ 5",
-            "€16.88 incl. 2.93 VAT",
+            "€47.25 incl. 5.25 tax",
             "€1234,567.00",
             "€1,23,4,567.00",
             "€1,234'567.00",
@@ -611,27 +779,131 @@ mod tests {
 
     #[test]
     fn only_the_row_of_the_total_counts() {
-        // In a table the amount of another row is not taken for it.
-        let html = "<tr><th>Item</th><th>Total</th></tr><tr><td>Fuel</td><td>€5.00</td></tr>";
-        assert!(unread(html));
+        // A heading: the amount of another row is not taken for it.
+        let head = "<tr><th>Item</th><th>Total</th></tr><tr><td>Fuel</td><td>€5.00</td></tr>";
+        assert!(unread(head));
         assert_eq!(
-            got(&format!("{html}<tr><td>TOTAL:</td><td>€6.00</td></tr>")).milli,
+            got(&format!("{head}<tr><td>TOTAL :</td><td>€6.00</td></tr>")).milli,
             6_000
         );
-        assert!(unread("<tr><th>Total</th></tr><tr><td>€5.00</td></tr>"));
-        // Cells in between that are no amount.
-        let html = "<tr><td>Total</td><td>2 trucks</td><td>€5.00</td><td>$6.00</td></tr>";
-        assert_eq!(got(html).milli, 5_000);
-        // Without a table, right behind it.
-        assert_eq!(got("<p>Total :</p><p>€5.00</p>").milli, 5_000);
-        assert!(unread("<p>Total</p><p>a</p><p>b</p><p>c</p><p>€5.00</p>"));
+        for html in [
+            "<tr><th>Total</th></tr><tr><td>€5.00</td></tr>",
+            "<tr><th>Total<tr><td>€5.00",
+            "<table><thead><tr><th>Total</th></thead><tbody><td>€5.00</td></tbody></table>",
+            "<table><thead><th>Total</th></thead><tbody><td>€5.00</td></tbody></table>",
+            "<table><th>Total</th><td>€5.00</td></table>",
+            "<tr><td>Total</td><td><table><tr><td>€5.00</td></tr></table></td></tr>",
+            "<tr><td>Total</td></tr></table><p>€5.00</p>",
+            // Without a row there is no row of the total.
+            "<p>Total</p><p>€5.00</p>",
+            "<div>Item</div><div>Total</div><div>Fuel</div><div>€5.00</div>",
+            "<tr><td>Subtotal</td><td>€5.00</td></tr>",
+            "<tr><td>Total tax</td><td>€5.00</td></tr>",
+            "<tr><td>Total<br>tax</td><td>€5.00</td></tr>",
+            "<tr><td><span>Total</span><span>tax</span></td><td>€5.00</td></tr>",
+        ] {
+            assert!(unread(html), "{html}");
+        }
+        assert_eq!(got("<tr><td>Total<td>€5.00<tr><td>x").milli, 5_000, "no end tags");
+        assert_eq!(got("<tr><th><b>To</b>tal</th><td>€5.00</td></tr>").milli, 5_000);
         // Two that differ: which one it is, is not known.
         let two = |a: &str, b: &str| format!("<tr><td>Total</td><td>{a}</td></tr><tr><td>Total</td><td>{b}</td></tr>");
         assert!(unread(&two("€5.00", "€6.00")));
         assert!(unread(&two("€5.00", "$5.00")));
+        assert!(unread(&two("€5.00", "5 trucks")));
         assert_eq!(got(&two("€5.00", "€5.00")).milli, 5_000);
-        assert!(unread("<tr><td>Subtotal</td><td>€5.00</td></tr>"));
-        assert!(unread("<tr><td>Total tax</td><td>€5.00</td></tr>"));
+        assert_eq!(got(&two("", "€5.00")).milli, 5_000);
+    }
+
+    #[test]
+    fn the_first_cell_with_a_digit_is_the_amount_or_there_is_none() {
+        let row = |cells: &[&str]| {
+            let cells: String = cells.iter().map(|c| format!("<td>{c}</td>")).collect();
+            format!("<tr><td>Total</td>{cells}</tr>")
+        };
+        assert_eq!(got(&row(&["", "all of it", "€5.00", "$6.00"])).milli, 5_000);
+        for cells in [
+            vec!["2 trucks", "€5.00"],
+            vec!["12.5%", "€5.00"],
+            vec!["5.00", "€5.00"],
+            vec!["\u{0665}", "€5.00"],
+            // A minus, wherever it is.
+            vec!["-", "€5.00"],
+            vec!["\u{2212}", "€5.00"],
+            vec!["\u{2013} €", "€5.00"],
+            vec!["-€5.00", "€5.00"],
+            vec!["€-5.00"],
+            vec!["€5.00-"],
+            vec!["\u{2212}€5.00"],
+            vec!["(€5.00)"],
+            vec!["<span>-</span><span>€5.00</span>"],
+            vec!["<b>-</b>€5.00"],
+            vec!["- <span>€5.00</span>"],
+        ] {
+            assert!(unread(&row(&cells)), "{cells:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_whole_over_tags_and_comments() {
+        let of = |cell: &str| {
+            let html = format!("<tr><td>Total</td><td>{cell}</td></tr>");
+            match of(&html) {
+                Some(Receipt::Read(r)) => Some(r.milli),
+                _ => None,
+            }
+        };
+        for cell in [
+            "€1<b>234</b>.50",
+            "€<i>1</i>234<!-- x -->.50",
+            "€1,<!---->234<wbr>.<small>50</small>",
+            "<span>€</span><span>1234</span><span>.50</span>",
+            "€1<span>234.50</span>",
+            "<span>€1234.50</span><span>~$ 1357.95</span>",
+            "<span> €1234.50 </span> <span>(&asymp;$1357.95)</span>"
+                .replace("&asymp;", "\u{2248}")
+                .as_str(),
+            "<span>1.234,50 €</span><span>1.357,95 $</span>",
+            "<div>€1234.50</div><div>~$ 1357.95</div>",
+            "€1234.50<br>$1357.95",
+            "<div><span>€1234.50</span></div>",
+            "<p>€1234.50</p>",
+            "<svg><title>9</title></svg>€1234.50",
+        ] {
+            assert_eq!(of(cell), Some(1_234_500), "{cell}");
+        }
+        for cell in [
+            // Cents set small, or two texts: what the number is, is not sure.
+            "€1234<sup>50</sup>",
+            "€1<br>234",
+            "<p>€1</p><p>234.50</p>",
+            "<span>€1</span> <span>234</span>",
+            "<span>€1 </span><span>234</span>",
+            "<span>€1234.50</span><span>incl. tax</span>",
+            "<span>€1234.50</span><span>5 trucks</span>",
+            "<s>€2000</s> €1234.50",
+            "<s>€2000</s> $1234.50",
+            "<del>€2000</del><br>$1234.50",
+            "€2000<br>€1234.50",
+            "<b>€1</b> €2",
+            "<span>€</span><br><span>1234</span>",
+        ] {
+            assert_eq!(of(cell), None, "{cell}");
+        }
+    }
+
+    #[test]
+    fn a_code_is_one_of_the_listed() {
+        for code in ["EUR", "USD", "JPY", "CHF", "XPF", "AED", "ZWG"] {
+            assert_eq!(total_of(&format!("{code} 7")), Some((code.into(), 7_000)));
+        }
+        for word in ["PAX", "VAT", "QTY", "ULD", "eur", "Eur", "AED AFN", "XXX", "ED A"] {
+            assert_eq!(total_of(&format!("7 {word}")), None, "{word}");
+        }
+        assert!(CODES
+            .split(' ')
+            .all(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase())));
+        assert_eq!(CODES.split(' ').count(), 156);
     }
 
     #[test]
@@ -646,6 +918,8 @@ mod tests {
             ("<a title=\"", "\">"),
             ("<a title='", "'>"),
             ("<title>", "</title>"),
+            ("<svg>", "</svg>"),
+            ("<svg a=\">\"><svg/><g><svg>", "</svg></g></SVG>"),
         ] {
             let hidden = format!("{}{row}{}", wrap.0, wrap.1);
             assert!(unread(&format!("<p>x</p>{hidden}")), "{wrap:?}");
@@ -657,6 +931,7 @@ mod tests {
             assert!(unread(&format!("{open}{row}")), "{open}");
         }
         assert_eq!(got(&format!("<p>1 < 2 and it's so</p>{row}")).milli, 5_000);
+        assert_eq!(got("<tr><td>Total</td><td>€5.00\u{0}\u{1}\u{2}</td></tr>").milli, 5_000);
         // A document that is broken is read as far as it goes.
         assert_eq!(got(&format!("{row}<")).milli, 5_000);
         assert_eq!(got(&format!("{row}<td")).milli, 5_000);
@@ -666,11 +941,11 @@ mod tests {
     #[test]
     fn a_receipt_of_a_megabyte_is_read_at_once_and_nothing_of_it_is_kept() {
         let logo = "A".repeat(1_000_000);
-        let html = doc("€13.31").replace("base64,AAAA", &format!("base64,{logo}"));
+        let html = doc("€47.25").replace("base64,AAAA", &format!("base64,{logo}"));
         assert!(html.len() > 1_000_000);
         let t0 = std::time::Instant::now();
         let r = got(&html);
-        assert_eq!(r.milli, 13_310);
+        assert_eq!(r.milli, 47_250);
         assert!(format!("{r:?}").len() < 300);
         // And what could take for ever.
         for c in [
@@ -682,7 +957,12 @@ mod tests {
             "Total ",
             "<!-",
             "<tr>",
-            "<p>Total</p>",
+            "<td>",
+            "<svg>",
+            "<svg/>",
+            "<span>1",
+            "<tr><td>Total</td><td>1</td></tr>",
+            "<tr><td>Total</td><td>€1</td></tr>",
         ] {
             let _ = of(&c.repeat(1_000_000 / c.len()));
         }
@@ -694,7 +974,7 @@ mod tests {
     fn the_number_is_behind_its_label() {
         let of = |label: &str| {
             let html = doc("€1.00");
-            let (a, rest) = html.split_once("<div class=\"receipt-id\">").unwrap();
+            let (a, rest) = html.split_once("<div id=\"no\">").unwrap();
             let (_, b) = rest.split_once("</div>").unwrap();
             got(&format!("{a}<div>{label}</div>{b}")).number
         };
@@ -710,29 +990,126 @@ mod tests {
     fn bill(number: Option<&str>, milli: u64) -> Read {
         Read {
             number: number.map(String::from),
-            kind: "CATERING".into(),
-            operator: "Acme Catering".into(),
+            kind: "FUEL".into(),
+            operator: "Acme Fuels".into(),
             currency: "€".into(),
             milli,
         }
     }
 
+    /// 2 January 2026 03:04:05 UTC, the time in `NUMBER`.
+    const AT: u64 = 1_767_323_045_000;
+    const NUMBER: &str = "GSX-20260102T030405Z-XAAA";
+    const DAY: u64 = 24 * 3_600_000;
+
     #[test]
-    fn one_per_number_with_the_moment_it_was_first_seen() {
+    fn one_per_number_with_the_time_in_it() {
         let mut b = Bills::default();
-        let n = Some("GSX-20260101T101010Z-XAAA");
-        assert_eq!(b.add(bill(n, 13_310), Some("XBBB"), 1_000), Added::New);
-        assert_eq!(b.add(bill(n, 13_310), Some("XBBB"), 2_000), Added::Same);
-        assert_eq!(b.add(bill(n, 99_000), None, 3_000), Added::Same);
-        let want = json!([{"at":1_000,"apt":"XAAA","k":"CATERING","op":"Acme Catering","cur":"€","amt":13.31}]);
+        assert_eq!(b.add(bill(Some(NUMBER), 47_250), Some("XBBB"), AT + 900), Added::New);
+        assert_eq!(b.add(bill(Some(NUMBER), 47_250), Some("XBBB"), AT + 2_000), Added::Same);
+        assert_eq!(b.add(bill(Some(NUMBER), 99_000), None, AT + 3_000), Added::Same);
+        let want = json!([{"at":AT,"apt":"XAAA","k":"FUEL","op":"Acme Fuels","cur":"€","amt":47.25}]);
         assert_eq!(json!(b.list()), want, "the airport of its number");
-        let n = Some("GSX-20260101T101011Z-XAAA");
-        assert_eq!(b.add(bill(n, 13_310), None, 4_000), Added::New, "the same amount again");
+        // A Connector that restarted gives it the same time.
+        let mut again = Bills::default();
+        again.add(bill(Some(NUMBER), 47_250), None, AT + 7_200_000);
+        assert_eq!(again.list(), b.list());
+        let n = Some("GSX-20260102T030406Z-XAAA");
+        assert_eq!(
+            b.add(bill(n, 47_250), None, AT + 4_000),
+            Added::New,
+            "the same amount again"
+        );
         let ats: Vec<u64> = b.list().iter().map(|x| x.at).collect();
-        assert_eq!(ats, [1_000, 4_000], "the newest last");
+        assert_eq!(ats, [AT, AT + 1_000], "the newest last");
+        // One from before, looked at again, goes before them.
+        let n = Some("GSX-20260102T030400Z-XAAA");
+        assert_eq!(b.add(bill(n, 1), None, AT + 5_000), Added::New);
+        let ats: Vec<u64> = b.list().iter().map(|x| x.at).collect();
+        assert_eq!(ats, [AT - 5_000, AT, AT + 1_000]);
         b.reset();
-        assert_eq!(b.add(bill(n, 13_310), None, 5_000), Added::New);
+        assert_eq!(b.add(bill(n, 47_250), None, AT), Added::New);
         assert_eq!(b.list().len(), 1);
+    }
+
+    #[test]
+    fn a_time_over_a_day_away_or_none_is_the_time_it_came() {
+        let at = |number: Option<&str>, now: u64| {
+            let mut b = Bills::default();
+            b.add(bill(number, 1), Some("XBBB"), now);
+            b.list()[0].at
+        };
+        for now in [AT - DAY, AT - 1, AT, AT + 1, AT + DAY] {
+            assert_eq!(at(Some(NUMBER), now), AT, "{now}");
+        }
+        for now in [0, AT - DAY - 1, AT + DAY + 1, AT + 400 * DAY] {
+            assert_eq!(at(Some(NUMBER), now), now, "{now}");
+        }
+        for n in [
+            None,
+            Some("A-1"),
+            Some("GSX-20260102T030405-XAAA"),
+            Some("GSX-20260102T250405Z-XAAA"),
+            Some("GSX-20261302T030405Z-XAAA"),
+            Some("gsx-20260102T030405Z-XAAA"),
+        ] {
+            assert_eq!(at(n, AT + 7), AT + 7, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn the_airport_is_that_of_a_number_as_gsx_makes_it_only() {
+        let apt = |number: &str| {
+            let mut b = Bills::default();
+            b.add(bill(Some(number), 1), Some("XBBB"), AT);
+            b.list()[0].apt.clone()
+        };
+        for (n, want) in [
+            (NUMBER, "XAAA"),
+            ("GSX-20260102T030405Z-X1A2", "X1A2"),
+            ("GSX-20261302T990405Z-XAAA", "XAAA"),
+            ("GSX-20260102T030405Z-1AAA", "XBBB"),
+            ("GSX-20260102T030405Z-xaaa", "XBBB"),
+            ("GSX-20260102T030405Z-XAA", "XBBB"),
+            ("GSX-20260102T030405Z-XAAAA", "XBBB"),
+            ("GSX-20260102T030405Z-X-AAAA", "XBBB"),
+            ("GSX-2026010T2030405Z-XAAA", "XBBB"),
+            ("GSX-20260102T0304050Z-XAAA", "XBBB"),
+            ("GSX-20260102T03040Z-XAAA", "XBBB"),
+            ("GSX-2026o102T030405Z-XAAA", "XBBB"),
+            ("GSX-20260102T03o405Z-XAAA", "XBBB"),
+            ("GSX-20260102T030405-XAAA", "XBBB"),
+            ("INV-XAAA", "XBBB"),
+            ("12345-FUEL", "XBBB"),
+            ("XAAA", "XBBB"),
+        ] {
+            assert_eq!(apt(n), want, "{n}");
+        }
+    }
+
+    #[test]
+    fn one_that_does_not_go_out_is_news_once() {
+        let mut b = Bills::default();
+        let key = |html: &str| match of(html) {
+            Some(Receipt::Unread(k)) => k,
+            other => panic!("{other:?}"),
+        };
+        let a = key(&doc("a lot"));
+        assert_eq!(a, NUMBER);
+        assert!(b.unread(a.clone()) && !b.unread(a));
+        // Without a number it is told by all of it.
+        let (x, y) = (key("<p>x</p>"), key("<p>y</p>"));
+        assert!(x.len() <= 16 && x != y && x == key("<p>x</p>"));
+        assert!(b.unread(x.clone()) && b.unread(y) && !b.unread(x));
+        assert_eq!(b.add(bill(Some("A-1"), 1), None, 1), Added::Nowhere);
+        assert_eq!(b.add(bill(Some("A-1"), 1), None, 1), Added::Same);
+        for i in 0..200 {
+            b.unread(i.to_string());
+        }
+        assert!(b.told.len() <= MAX_SEEN);
+        b.reset();
+        assert!(b.unread("1".into()));
+        assert!(b.list().is_empty());
     }
 
     #[test]
@@ -748,13 +1125,13 @@ mod tests {
 
     #[test]
     fn at_no_airport_it_waits_until_gsx_gives_it_again() {
-        let mut b = Bills::default();
         for n in [None, Some("A-1"), Some("12345"), Some("A-TOOLONG")] {
+            let mut b = Bills::default();
             assert_eq!(b.add(bill(n, 1), None, 1), Added::Nowhere);
-            assert_eq!(b.add(bill(n, 1), Some("AMS"), 1), Added::Nowhere, "no such airport");
+            assert_eq!(b.add(bill(n, 1), Some("AMS"), 1), Added::Same, "no such airport");
+            assert!(b.list().is_empty());
+            assert_eq!(b.add(bill(n, 1), Some("XAAA"), 2), Added::New);
         }
-        assert!(b.list().is_empty());
-        assert_eq!(b.add(bill(Some("A-1"), 1), Some("XAAA"), 2), Added::New);
     }
 
     #[test]

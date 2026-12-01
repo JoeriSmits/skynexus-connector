@@ -502,13 +502,13 @@ mod tests {
         };
         let kept = Kept {
             done: Done::from([("Catering", 1_796_000_444_305)]),
-            waits: vec![wait("Boarding", "open AFT Cargo", 1_796_000_444_306)],
+            waits: vec![wait("Boarding", "open the nose hold", 1_796_000_444_306)],
             deice: Some(GsxDeice {
                 at: 1_796_000_444_307,
                 kind: Some(4),
             }),
         };
-        let other = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B";
+        let other = "SimBrief aircraft XX1A is not the one here";
         let sb = json!({"status":"error","error":other,"gen":1});
         put(&mut st, &json!({"type":"patch","path":"/simbrief","value":sb}));
         let v: Value = serde_json::to_value(block(&st, &ex, Some(last), &kept)).unwrap();
@@ -521,8 +521,8 @@ mod tests {
             "pax":{"board":11,"total":11}, "cargo":{"done":1,"total":2}, "cargoPct":54,
             "done":{"Catering":1_796_000_444_305u64},
             "last":{"id":"c1","ok":false,"code":null},
-            "wait":[{"id":"Boarding","t":"open AFT Cargo","at":1_796_000_444_306u64}],
-            "planErr":"SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B",
+            "wait":[{"id":"Boarding","t":"open the nose hold","at":1_796_000_444_306u64}],
+            "planErr":"SimBrief aircraft XX1A is not the one here",
             "deice":{"at":1_796_000_444_307u64,"type":4},
         });
         assert_eq!(rest, want, "no ver, no progress text");
@@ -946,7 +946,7 @@ mod tests {
             k: "CATERING".into(),
             op: op.into(),
             cur: "€".into(),
-            amt: 16.88,
+            amt: 47.25,
         }
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(f.gsx_parkings, parkings_before);
         assert_eq!(f.gsx_bills, bills);
         let v: Value = serde_json::from_str(&f.to_json_with_tl(Some("0123456789ab"))).unwrap();
-        assert_eq!(v["gsxBills"][7]["amt"], 16.88);
+        assert_eq!(v["gsxBills"][7]["amt"], 47.25);
         assert!(f.traffic.as_ref().is_some_and(|t| t.len() < 150), "traffic trimmed");
     }
 }

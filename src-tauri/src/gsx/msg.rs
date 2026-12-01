@@ -585,7 +585,7 @@ mod tests {
             u.simbrief.unwrap().unwrap().error
         };
         let err = |e: Value| of(json!({"status":"error","error":e,"gen":1}));
-        let other = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B / YY3C";
+        let other = "SimBrief aircraft XX1A is not the one here";
         assert_eq!(err(json!(format!(" {other} "))).as_deref(), Some(other));
         for none in [
             json!("No SimBrief plan loaded"),
@@ -719,7 +719,7 @@ mod tests {
             assert_eq!(Msg::parse(&patch), Msg::Other, "{none}");
         }
         let u = update(json!({"type":"patch","path":"/receipt","value":{"html":html}}));
-        assert_eq!(u.receipt, Some(Receipt::Unread));
+        assert!(matches!(u.receipt, Some(Receipt::Unread(_))));
     }
 
     #[test]

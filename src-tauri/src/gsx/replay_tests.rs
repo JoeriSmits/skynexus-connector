@@ -894,15 +894,15 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
     let f = fixtures::board();
     let mut r = boarded(60_000).await;
     fixtures::capture_log();
-    r.send(&boards(&["open AFT Cargo"])).await;
-    let want = |at: u64| json!([{"id":"Boarding","t":"open AFT Cargo","at":EPOCH_MS + at}]);
+    r.send(&boards(&["open the nose hold"])).await;
+    let want = |at: u64| json!([{"id":"Boarding","t":"open the nose hold","at":EPOCH_MS + at}]);
     let first = r.now();
     assert_eq!(r.block()["wait"], want(first));
     r.pass(30).await;
     r.send(&boards(&[])).await;
     assert_eq!(r.block().get("wait"), None);
     r.pass(4).await;
-    r.send(&boards(&["open AFT Cargo"])).await;
+    r.send(&boards(&["open the nose hold"])).await;
     assert_eq!(r.block()["wait"], want(first));
 
     // The socket drops and is back after 2 s.
@@ -910,7 +910,7 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
     r.close().await;
     r.accept_within(4).await;
     let mut snap = f.snapshot_at(60_000);
-    snap["services"] = boards(&["open AFT Cargo"])["value"].clone();
+    snap["services"] = boards(&["open the nose hold"])["value"].clone();
     r.brain.lock().unwrap().snapshot = Some(snap);
     r.raw(Message::text(hello(true).to_string()));
     r.until("a block", |r| r.feed().is_some()).await;
@@ -919,20 +919,20 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
     let lines = |log: Vec<String>| log.iter().filter(|l| l.contains("waits")).count();
     assert_eq!(lines(fixtures::logged()), 1, "one line, without what it says");
     assert!(fixtures::logged().contains(&"gsx: Boarding waits for the pilot".to_string()));
-    assert!(!fixtures::logged().join(" ").contains("AFT"));
+    assert!(!fixtures::logged().join(" ").contains("hold"));
 
     // GSX restarts: what it waits for after that is new.
     r.brain.lock().unwrap().snapshot = None;
     r.send(&engine(false)).await;
     r.pass(30).await;
     r.send(&engine(true)).await;
-    r.send(&boards(&["open AFT Cargo"])).await;
+    r.send(&boards(&["open the nose hold"])).await;
     assert_eq!(r.block()["wait"], want(r.now()));
     assert_eq!(lines(fixtures::logged()), 2);
     // Another account starts with nothing, however short the gap.
     r.pass(10).await;
     let mut snap = f.snapshot_at(60_000);
-    snap["services"] = boards(&["open AFT Cargo"])["value"].clone();
+    snap["services"] = boards(&["open the nose hold"])["value"].clone();
     r.brain.lock().unwrap().snapshot = Some(snap);
     r.credential.send_replace(Some("snc_2".into()));
     r.until("no block", |r| r.feed().is_none()).await;
@@ -946,15 +946,15 @@ async fn a_wait_keeps_its_time_over_a_flicker_and_a_dropped_socket_and_not_over_
 #[tokio::test(start_paused = true)]
 async fn a_wait_after_a_long_drop_is_a_new_one() {
     let mut r = boarded(60_000).await;
-    r.send(&boards(&["open AFT Cargo"])).await;
+    r.send(&boards(&["open the nose hold"])).await;
     let hd = fixtures::board().handler_data();
     r.redial(20, &hd).await;
-    r.send(&boards(&["open AFT Cargo"])).await;
+    r.send(&boards(&["open the nose hold"])).await;
     assert_eq!(r.block()["wait"][0]["at"], EPOCH_MS + r.now());
     // The whole gap counts, also the part without the services.
     r.redial(0, &hd).await;
     r.pass(6).await;
-    r.send(&boards(&["open AFT Cargo"])).await;
+    r.send(&boards(&["open the nose hold"])).await;
     assert_eq!(r.block()["wait"][0]["at"], EPOCH_MS + r.now());
 }
 
@@ -963,8 +963,8 @@ async fn another_plan_rides_on_the_block_and_the_log_has_only_what_differs() {
     let mut r = boarded(60_000).await;
     fixtures::capture_log();
     let sb = |e: &str| json!({"v":1,"type":"patch","path":"/simbrief","value":{"status":"error","error":e,"gen":0}});
-    let aircraft = "SimBrief aircraft XX1A doesn't match MSFS aircraft XX2B / YY3C";
-    let airports = "The loaded flight plan from XAAA doesn't match the one on SimBrief, from XBBB to XCCC";
+    let aircraft = "SimBrief aircraft XX1A is not the one here";
+    let airports = "Another flight plan from XAAA than from XBBB to XCCC";
     r.send(&sb(aircraft)).await;
     assert_eq!(r.block()["planErr"], aircraft);
     r.send(&sb("No SimBrief plan loaded")).await;
@@ -1045,24 +1045,26 @@ async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
     fixtures::capture_log();
     let bills = |r: &Rig| serde_json::to_value(r.feed().unwrap().bills).unwrap();
     assert_eq!(bills(&r), json!([]));
-    r.send(&receipt("GSX-20260101T101010Z-XAAA", "€16.88")).await;
+    r.send(&receipt("GSX-20260102T030405Z-XAAA", "€47.25")).await;
     let one = |at: u64, apt: &str, amt: f64| json!({"at":EPOCH_MS + at,"apt":apt,"k":"CATERING","op":"Acme Catering","cur":"€","amt":amt});
-    let first = one(r.now(), "XAAA", 16.88);
+    let first = one(r.now(), "XAAA", 47.25);
     assert_eq!(bills(&r), json!([first]));
     r.pass(30).await;
-    r.send(&receipt("GSX-20260101T101010Z-XAAA", "€16.88")).await;
+    r.send(&receipt("GSX-20260102T030405Z-XAAA", "€47.25")).await;
     r.send(&json!({"v":1,"type":"patch","path":"/receipt","value":null}))
         .await;
     assert_eq!(bills(&r), json!([first]), "it stays when GSX takes it away");
     // Not understood: nothing goes out.
-    r.send(&receipt("GSX-20260101T101011Z-XAAA", "a lot")).await;
+    for _ in 0..2 {
+        r.send(&receipt("GSX-20260102T030406Z-XAAA", "a lot")).await;
+    }
     assert_eq!(bills(&r), json!([first]));
 
     // Again after a reconnect, in the snapshot.
     r.close().await;
     r.accept_within(4).await;
     let mut snap = f.snapshot_at(60_000);
-    snap["receipt"] = receipt("GSX-20260101T101010Z-XAAA", "€16.88")["value"].clone();
+    snap["receipt"] = receipt("GSX-20260102T030405Z-XAAA", "€47.25")["value"].clone();
     r.brain.lock().unwrap().snapshot = Some(snap);
     r.raw(Message::text(hello(true).to_string()));
     r.until("a block", |r| r.feed().is_some()).await;
@@ -1072,8 +1074,8 @@ async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
     r.send(&engine(false)).await;
     r.pass(30).await;
     r.send(&engine(true)).await;
-    r.send(&receipt("A-2", "1.234,56 €")).await;
-    let second = one(r.now(), "EHAM", 1234.56);
+    r.send(&receipt("A-2", "9.876,50 €")).await;
+    let second = one(r.now(), "EHAM", 9876.50);
     assert_eq!(
         bills(&r),
         json!([first, second]),
@@ -1083,9 +1085,9 @@ async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
     let log = fixtures::logged();
     let lines: Vec<&String> = log.iter().filter(|l| l.contains("receipt")).collect();
     let want = [
-        "gsx: receipt \"CATERING\", 16.88 \"€\"",
+        "gsx: receipt \"CATERING\", 47.25 \"€\"",
         "gsx: a receipt that is not understood",
-        "gsx: receipt \"CATERING\", 1234.56 \"€\"",
+        "gsx: receipt \"CATERING\", 9876.50 \"€\"",
     ];
     assert_eq!(lines, want);
     let all = log.join(" ");
@@ -1093,6 +1095,10 @@ async fn a_receipt_goes_out_once_however_often_gsx_gives_it() {
         !all.contains("Acme") && !all.contains("XAAA") && !all.contains("a lot"),
         "{all}"
     );
+    // One with a time of its own has that time, however late it comes.
+    let late = receipt("GSX-20261129T200000Z-XBBB", "€1.00");
+    r.send(&late).await;
+    assert_eq!(bills(&r)[0]["at"], EPOCH_MS - 17_600_000);
     // Another account has nothing of it.
     r.credential.send_replace(Some("snc_2".into()));
     r.until("no block", |r| r.feed().is_none()).await;

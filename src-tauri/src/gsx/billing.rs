@@ -1045,10 +1045,9 @@ mod tests {
             t.gone();
             t.makes(&[(GH, 1.0 + i as f64)]);
         }
-        assert!(
-            t.sent().len() == 8 && !format!("{:?}", t.bills).contains("at: 1000000000001,"),
-            "bounded"
-        );
+        assert_eq!(t.sent().len(), 8);
+        let keys = format!("{:?}", t.bills).matches("Key {").count();
+        assert!((MAX_OPEN..=MAX_OPEN + 2).contains(&keys), "{keys}");
     }
 
     #[test]

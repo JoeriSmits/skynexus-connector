@@ -230,9 +230,9 @@ pub async fn run(
             last_code = Some(code.clone());
         }
         let snap = match (&code, &state) {
-            (Code::Ok, Some((s, _extras))) => version
+            (Code::Ok, Some((s, extras))) => version
                 .as_deref()
-                .and_then(|v| snapshot::build(s, v, chrono::Utc::now())),
+                .and_then(|v| snapshot::build(s, extras, v, chrono::Utc::now())),
             _ => None,
         };
         let hash = snap.as_ref().map(|s| s.hash.clone());
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn a_big_snapshot_drops_items_from_the_end_until_it_fits() {
         let state = parse_state(&fixture(STATE)).unwrap();
-        let mut snap = snapshot::build(&state, "2.1.2", chrono::Utc::now()).unwrap();
+        let mut snap = snapshot::build(&state, &Default::default(), "2.1.2", chrono::Utc::now()).unwrap();
         let template = snap.items[0].clone();
         snap.items = (0..60)
             .map(|i| snapshot::Item {

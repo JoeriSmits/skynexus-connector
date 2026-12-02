@@ -271,7 +271,7 @@ pub fn parse_extras(body: &str) -> Extras {
                 {
                     match serde_json::from_value(n.clone()) {
                         Ok(n) => a.systems_fh_per_failure = Some(n),
-                        Err(_) => soft(&mut extras.soft, "aircraft"),
+                        Err(_) => soft(&mut extras.soft, "reliability"),
                     }
                 }
                 extras.aircraft = Some(a);
@@ -289,31 +289,17 @@ pub fn parse_extras(body: &str) -> Extras {
 
     if let Some(defects) = root.get("defects").and_then(|d| d.as_array()) {
         for d in defects {
+            // Items without an id are skipped: parse_state already requires ids.
             let Some(id) = d.get("id").and_then(|i| i.as_i64()) else {
                 continue;
             };
             let item = ItemExtra {
                 maint: field(d, "maint", "items[].maint", &mut extras.soft),
                 report: field(d, "report", "items[].report", &mut extras.soft),
-                parts_expected_utc: field(
-                    d,
-                    "partsExpectedUtc",
-                    "items[].partsExpectedUtc",
-                    &mut extras.soft,
-                ),
+                parts_expected_utc: field(d, "partsExpectedUtc", "items[].partsExpectedUtc", &mut extras.soft),
                 fix_hours: field(d, "fixHours", "items[].fixHours", &mut extras.soft),
-                raised_flight_id: field(
-                    d,
-                    "raisedFlightId",
-                    "items[].raisedFlightId",
-                    &mut extras.soft,
-                ),
-                fenix_failure_name: field(
-                    d,
-                    "fenixFailureName",
-                    "items[].fenixFailureName",
-                    &mut extras.soft,
-                ),
+                raised_flight_id: field(d, "raisedFlightId", "items[].raisedFlightId", &mut extras.soft),
+                fenix_failure_name: field(d, "fenixFailureName", "items[].fenixFailureName", &mut extras.soft),
             };
             extras.items.insert(id, item);
         }
@@ -442,6 +428,18 @@ pub(crate) mod tests {
         assert!(e.checks.is_none());
         assert!(e.aircraft.is_some());
         assert_eq!(e.soft, ["checks", "items[].report"]);
+    }
+
+    #[test]
+    fn a_bad_reliability_value_is_soft_as_reliability_and_keeps_the_aircraft() {
+        let body = edit("state-fenix-go-mel.json", |v| {
+            v["reliability"] = serde_json::json!({ "systemsFhPerFailure": "lots" });
+        });
+        let e = parse_extras(&body);
+        let a = e.aircraft.unwrap();
+        assert_eq!(a.systems_fh_per_failure, None);
+        assert_eq!(a.flight_hours, Some(31208.6));
+        assert_eq!(e.soft, ["reliability"]);
     }
 
     #[test]

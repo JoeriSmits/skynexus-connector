@@ -428,13 +428,20 @@ fn answer(id: &str, r: &Result<CommandResult, CommandError>) -> CmdResult {
     }
 }
 
+/// GSX's verb that prepares a gate.
+pub const GATE_SELECT: &str = "gate.select";
+
+/// What `gate.select` is sent with: the value, and never `force` (nor
+/// `revokeServices`), so a gate the pilot picked in GSX is not overridden.
+pub fn select_args(value: &Value) -> Value {
+    json!({ "gate": value, "force": false })
+}
+
 /// Asks GSX once for `gate` and waits for its result (3 s). GSX's own error
 /// code is passed on; no answer in time is `timeout`, a GSX that stopped or a
 /// socket that failed meanwhile `not_reading`. `ground` goes in the log.
 pub async fn select(client: &mut GsxClient, id: &str, gate: &str, t: &Try, ground: &str) -> CmdResult {
-    let r = client
-        .command("gate.select", json!({ "gate": t.value, "force": false }))
-        .await;
+    let r = client.command(GATE_SELECT, select_args(&t.value)).await;
     log_answer(
         &format!("gate.select {} {}, {ground}", t.field, brief(&t.value, LOG_VALUE)),
         &r,

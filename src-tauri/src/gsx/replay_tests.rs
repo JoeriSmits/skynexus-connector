@@ -399,6 +399,10 @@ impl Rig {
 
     async fn posts(&self) -> Vec<(String, bool)> {
         let reqs = self.app.received_requests().await.unwrap();
+        let reqs: Vec<_> = reqs
+            .into_iter()
+            .filter(|r| r.url.path() == "/api/connector/gsx")
+            .collect();
         let health = |r: &wiremock::Request| {
             let v: Value = serde_json::from_slice(&r.body).unwrap();
             let h = v["health"].clone();
@@ -2939,4 +2943,245 @@ async fn with_reading_off_a_gsx_that_does_not_run_is_only_detected() {
     r.posted(&[NOT_RUNNING, ("GSX_OK", false)]).await;
     assert!(r.got().is_empty(), "nothing is sent");
     assert_eq!(r.feed(), None);
+}
+
+// The gate probe: parked at H1, GSX asked for H1 once by what it is known by.
+
+const GATE_PATH: &str = "/api/connector/gsx-gate";
+
+/// The recording's snapshot at H1, parked with every service quiet, and GSX
+/// saying that its menu is not shown.
+fn parked_at_h1() -> Value {
+    let mut snap = fixtures::board().snapshot_at(60_000);
+    assert_eq!(
+        (&snap["state"], &snap["parking"]),
+        (&json!(5), &json!("H-Pier | Gate H1 "))
+    );
+    snap["menuShown"] = json!(false);
+    snap
+}
+
+fn already_parked() -> Value {
+    json!({"v":1,"type":"result","ok":false,"error":{"code":"already_parked","message":"m",
+        "gate":{"uiName":"H-Pier | Gate H1 ","bglName":"GATE_H 1","number":1}}})
+}
+
+/// A rig parked at H1 whose SkyNexus takes gate probes with `answer`.
+async fn probe_rig(answer: ResponseTemplate, answers: Vec<Value>) -> Rig {
+    let mut r = rig().await;
+    Mock::given(method("POST"))
+        .and(path(GATE_PATH))
+        .respond_with(answer)
+        .mount(&r.app)
+        .await;
+    r.brain.lock().unwrap().answers = VecDeque::from(answers);
+    fixtures::capture_log();
+    r.connect(true, Some(parked_at_h1())).await;
+    r.posted(&[OK]).await;
+    r
+}
+
+impl Rig {
+    async fn gate_posts(&self) -> Vec<wiremock::Request> {
+        let reqs = self.app.received_requests().await.unwrap();
+        reqs.into_iter().filter(|r| r.url.path() == GATE_PATH).collect()
+    }
+
+    /// Waits for `n` gate probe posts; their bodies.
+    async fn probes_posted(&mut self, n: usize) -> Vec<Value> {
+        for _ in 0..5_000 {
+            if self.gate_posts().await.len() >= n {
+                break;
+            }
+            real_ms(2).await;
+        }
+        let got = self.gate_posts().await;
+        assert_eq!(got.len(), n);
+        got.iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    }
+
+    fn probe_lines(&self) -> Vec<String> {
+        let log = fixtures::logged();
+        log.into_iter().filter(|l| l.starts_with("gsx: gate probe")).collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_at_a_gate_gsx_is_asked_for_it_once_and_what_it_said_is_posted() {
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![not_found(), already_parked()]).await;
+    r.pass(19).await;
+    assert!(r.commands().is_empty(), "not before it held for 20 s");
+    r.pass(3).await;
+    let posted = r.probes_posted(1).await;
+    let want = json!({
+        "v": 1, "ver": env!("CARGO_PKG_VERSION"), "apt": "EHAM", "parkings": 284,
+        "profile": "5335ed044181a3c6", "gate": "Gate H1", "ui": "H-Pier | Gate H1",
+        "tries": [
+            {"f": "uiGateName", "v": " Gate H1 ", "c": "not_found"},
+            {"f": "uiGateName", "v": "Gate H1", "c": "already_parked"},
+        ],
+        "found": {"bgl": "GATE_H 1", "n": 1},
+    });
+    assert_eq!(posted[0], want);
+    let req = &r.gate_posts().await[0];
+    assert_eq!(req.headers.get("authorization").unwrap(), "Bearer snc_1");
+    assert!(req.body.len() <= 4_096);
+    // Only gate.select, never forced, at least 300 ms apart.
+    let sent = r.commands();
+    assert_eq!(sent.len(), 2);
+    for c in &sent {
+        assert_eq!(c["verb"], "gate.select");
+        assert_eq!(c["args"].as_object().unwrap().len(), 2, "{c}");
+        assert_eq!(c["args"]["force"], false);
+    }
+    // Never the EFB's result.
+    assert_eq!(r.block().get("last"), None);
+    let lines = r.probe_lines();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(
+        lines[0].contains("found bglName \"GATE_H 1\", number 1"),
+        "{}",
+        lines[0]
+    );
+    // Not again for this gate, also not on another socket.
+    r.pass(30).await;
+    r.close().await;
+    r.accept_within(4).await;
+    r.raw(Message::text(hello(true).to_string()));
+    r.until("a block", |r| r.feed().is_some()).await;
+    r.settle().await;
+    r.pass(30).await;
+    assert_eq!(r.commands().len(), 2);
+    // Another gate is another probe.
+    let mut snap = parked_at_h1();
+    snap["handlerData"]["gate"]["uiGateName"] = json!(" Gate H2 ");
+    snap["parking"] = json!("H-Pier | Gate H2 ");
+    r.brain.lock().unwrap().answers = VecDeque::from([already_parked()]);
+    r.send(&json!({"type":"patch","path":"/handlerData","value":snap["handlerData"]}))
+        .await;
+    r.send(&json!({"type":"patch","path":"/parking","value":snap["parking"]}))
+        .await;
+    r.pass(21).await;
+    let posted = r.probes_posted(2).await;
+    assert_eq!(posted[1]["gate"], "Gate H2");
+    assert_eq!(r.commands().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_efb_command_during_the_probe_is_busy_and_runs_after_it() {
+    // GSX does not answer the second try.
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![not_found(), Value::Null]).await;
+    r.pass(20).await;
+    r.until("the first try", |r| r.commands().len() == 1).await;
+    real_ms(50).await;
+    r.settle().await;
+    assert_eq!(r.commands().len(), 1, "300 ms between two messages");
+    advance(Duration::from_millis(400)).await;
+    r.settle().await;
+    r.until("the second try", |r| r.commands().len() == 2).await;
+    r.cmd("c1", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c1", false, Some("busy")).await;
+    r.pass(4).await;
+    let posted = r.probes_posted(1).await;
+    let codes: Vec<&Value> = posted[0]["tries"].as_array().unwrap().iter().map(|t| &t["c"]).collect();
+    assert_eq!(codes, ["not_found", "timeout"]);
+    assert_eq!(posted[0]["found"], Value::Null);
+    r.last_is("c1", false, Some("busy")).await;
+    // After it the EFB is GSX's again.
+    r.cmd("c2", "gsx.gate", json!({"gate":"Gate H2"})).await;
+    r.last_is("c2", true, None).await;
+    assert_eq!(r.commands()[2]["args"]["gate"], " Gate H2 ");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_gsx_says_between_two_tries_can_stop_the_probe() {
+    for (path, v) in [
+        ("/state", json!(8)),
+        ("/menuShown", json!(true)),
+        ("/parking", json!(null)),
+        ("/services", json!([{"id":"Boarding","stateRaw":4}])),
+    ] {
+        let mut r = probe_rig(ResponseTemplate::new(204), vec![not_found()]).await;
+        r.brain.lock().unwrap().after_answer = Some(json!({"v":1,"type":"patch","path":path,"value":v}));
+        r.pass(22).await;
+        let posted = r.probes_posted(1).await;
+        let tries = posted[0]["tries"].as_array().unwrap();
+        assert_eq!(tries.len(), 1, "{path}");
+        assert_eq!(r.commands().len(), 1, "{path}");
+        let lines = r.probe_lines();
+        assert!(lines[0].contains("; stopped: "), "{path}: {}", lines[0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_menu_or_a_command_restarts_the_20_s() {
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![]).await;
+    r.pass(15).await;
+    r.send(&json!({"v":1,"type":"patch","path":"/menuShown","value":true}))
+        .await;
+    r.send(&json!({"v":1,"type":"patch","path":"/menuShown","value":false}))
+        .await;
+    r.pass(15).await;
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    r.last_is("c1", true, None).await;
+    r.brain.lock().unwrap().answers = VecDeque::from([already_parked()]);
+    r.pass(15).await;
+    assert_eq!(r.commands().len(), 1, "only the EFB's");
+    r.pass(6).await;
+    r.probes_posted(1).await;
+    assert_eq!(r.commands().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ok_stops_the_probe_at_once_and_says_so() {
+    let h1 = json!({"uiName":"H-Pier | Gate H1 ","gate":"H1"});
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![took(h1), not_found()]).await;
+    r.pass(22).await;
+    let posted = r.probes_posted(1).await;
+    assert_eq!(posted[0]["tries"], json!([{"f":"uiGateName","v":" Gate H1 ","c":"ok"}]));
+    assert_eq!(posted[0]["found"], Value::Null);
+    assert_eq!(r.commands().len(), 1);
+    let lines = r.probe_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("GSX answered ok") && l.contains("prepared a gate")),
+        "{lines:#?}"
+    );
+    assert_eq!(r.block().get("last"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_404_stops_probing_for_the_run_and_reading_goes_on() {
+    let mut r = probe_rig(ResponseTemplate::new(404), vec![already_parked(), already_parked()]).await;
+    r.pass(22).await;
+    r.probes_posted(1).await;
+    real_ms(20).await;
+    r.send(&json!({"type":"patch","path":"/parking","value":"H-Pier | Gate H2 "}))
+        .await;
+    let mut hd = fixtures::board().handler_data();
+    hd["value"]["gate"]["uiGateName"] = json!(" Gate H2 ");
+    r.send(&hd).await;
+    r.pass(40).await;
+    assert_eq!(r.commands().len(), 1, "no second probe");
+    assert_eq!(r.gate_posts().await.len(), 1, "and no retry");
+    assert_eq!(r.block()["gate"], "Gate H2", "still reading");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hello_forgets_what_gsx_said_of_the_aircraft_and_its_menu() {
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![already_parked()]).await;
+    r.pass(10).await;
+    // GSX starts over on the same socket; its new snapshot does not say
+    // whether a menu is shown.
+    r.brain.lock().unwrap().snapshot = Some(fixtures::board().snapshot_at(60_000));
+    r.send(&hello(true)).await;
+    r.until("a new subscription", |r| r.count("subscribe") == 2).await;
+    r.settle().await;
+    r.pass(30).await;
+    assert!(r.commands().is_empty(), "{:?}", r.commands());
+    r.send(&json!({"v":1,"type":"patch","path":"/menuShown","value":false}))
+        .await;
+    r.pass(21).await;
+    r.probes_posted(1).await;
 }

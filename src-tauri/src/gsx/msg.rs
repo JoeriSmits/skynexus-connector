@@ -136,8 +136,30 @@ pub struct Update {
     pub message: Change<Box<Shown>>,
     /// A receipt GSX has; it is never removed.
     pub receipt: Option<Receipt>,
+    /// GSX's `state` of the aircraft, its `parking` key and `menuShown`;
+    /// none when the message carries none of them.
+    pub spot: Option<Box<SpotUpdate>>,
 }
 
+/// What a message says of the aircraft and the menu ([`super::parked::Spot`]).
+/// A value that is not understood is none: what GSX does not say clearly
+/// counts as not parked, and as a menu shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpotUpdate {
+    pub state: Change<i64>,
+    pub parking: Change<String>,
+    pub menu_shown: Change<bool>,
+}
+
+impl SpotUpdate {
+    fn boxed(self) -> Option<Box<SpotUpdate>> {
+        (self != SpotUpdate::default()).then(|| Box::new(self))
+    }
+}
+
+// A message lives only until it is applied (the client keeps at most 256
+// while a command waits), so an `Update` of some 200 bytes is not boxed.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     /// Also sent again on an open connection, when GSX attaches to the sim.
@@ -211,6 +233,12 @@ fn snapshot(v: &Value) -> Msg {
         operators: v.get("operators").and_then(billing::operators),
         message: v.get("message").and_then(message::parse),
         receipt: v.get("receipt").and_then(receipt::parse),
+        spot: SpotUpdate {
+            state: v.get("state").map(aircraft_state),
+            parking: v.get("parking").map(parking_key),
+            menu_shown: v.get("menuShown").map(menu_shown),
+        }
+        .boxed(),
     };
     if u.services.is_some() || u.handler.is_some() {
         return Msg::Update(u);
@@ -241,6 +269,15 @@ fn patch(v: &Value) -> Msg {
         "/operators" => u.operators = billing::operators(value),
         "/message" => u.message = message::parse(value),
         "/receipt" => u.receipt = receipt::parse(value),
+        "/state" | "/parking" | "/menuShown" => {
+            let mut spot = SpotUpdate::default();
+            match path {
+                "/state" => spot.state = Some(aircraft_state(value)),
+                "/parking" => spot.parking = Some(parking_key(value)),
+                _ => spot.menu_shown = Some(menu_shown(value)),
+            }
+            u.spot = spot.boxed();
+        }
         _ => {}
     }
     if u == Update::default() {
@@ -265,6 +302,20 @@ pub fn clean(s: &str, max: usize) -> Option<String> {
         })
         .collect();
     Some(cut.trim_end().to_string()).filter(|s| !s.is_empty())
+}
+
+/// GSX's `state` of the aircraft: a whole number, or none.
+fn aircraft_state(v: &Value) -> Option<i64> {
+    v.as_i64()
+}
+
+/// The `parking` key: text with something in it, as GSX has it, or none.
+fn parking_key(v: &Value) -> Option<String> {
+    text(Some(v))
+}
+
+fn menu_shown(v: &Value) -> Option<bool> {
+    v.as_bool()
 }
 
 /// A whole number of 0 or more.
@@ -501,6 +552,37 @@ mod tests {
         assert_eq!(Msg::parse(&junk), Msg::Other, "nothing readable in the list");
         let deep = json!({"type":"patch","path":"/services/0/stateRaw","value":5});
         assert_eq!(Msg::parse(&deep), Msg::Other, "only whole top-level keys");
+    }
+
+    #[test]
+    fn state_parking_and_menu_shown_are_read_and_what_is_unclear_is_none() {
+        let of = |path: &str, v: Value| *update(json!({"type":"patch","path":path,"value":v})).spot.unwrap();
+        assert_eq!(of("/state", json!(5)).state, Some(Some(5)));
+        let key = of("/parking", json!("H-Pier | Gate H1 ")).parking;
+        assert_eq!(key, Some(Some("H-Pier | Gate H1 ".into())));
+        assert_eq!(of("/menuShown", json!(false)).menu_shown, Some(Some(false)));
+        for v in [json!(null), json!("5"), json!(5.5), json!([5])] {
+            assert_eq!(
+                of("/state", v.clone()),
+                SpotUpdate {
+                    state: Some(None),
+                    ..SpotUpdate::default()
+                },
+                "{v}"
+            );
+        }
+        for v in [json!(null), json!("  "), json!(7)] {
+            assert_eq!(of("/parking", v.clone()).parking, Some(None), "{v}");
+        }
+        for v in [json!(null), json!("false"), json!(0)] {
+            assert_eq!(of("/menuShown", v.clone()).menu_shown, Some(None), "{v}");
+        }
+        let snap = json!({"type":"snapshot","services":[],"state":5,"parking":"Gate H1","menuShown":true});
+        let u = *update(snap).spot.unwrap();
+        let got = (u.state, u.parking, u.menu_shown);
+        assert_eq!(got, (Some(Some(5)), Some(Some("Gate H1".into())), Some(Some(true))));
+        let u = update(json!({"type":"snapshot","services":[]}));
+        assert_eq!(u.spot, None, "not said");
     }
 
     #[test]

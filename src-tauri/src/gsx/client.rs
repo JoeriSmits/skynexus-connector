@@ -137,6 +137,11 @@ impl GsxClient {
         }
     }
 
+    /// When something was last sent to GSX.
+    pub fn sent_at(&self) -> Option<Instant> {
+        self.sent.as_ref().map(|(_, at)| *at)
+    }
+
     /// Why the connection is gone, for the log; only after `next` said so.
     pub fn gone(&self) -> &str {
         self.gone.as_deref().unwrap_or("-")
@@ -459,6 +464,8 @@ mod tests {
             let r = c.command("gate.select", json!({"gate":"D 7"})).await.unwrap();
             assert!(!r.ok);
             assert_eq!(r.code.as_deref(), Some("not_found"));
+            // `state` too: the gate probe looks at it.
+            assert!(matches!(c.next().await, Some(Msg::Update(u)) if u.spot.as_ref().is_some_and(|s| s.state == Some(Some(1)))));
             assert!(matches!(c.next().await, Some(Msg::Update(_))));
             assert_eq!(
                 c.next().await,

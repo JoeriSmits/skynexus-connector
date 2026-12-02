@@ -96,7 +96,7 @@ fn key(code: &Code, version: Option<String>, title: Option<&str>) -> Key {
 fn body(code: &Code, k: &Key) -> Value {
     json!({
         "mode": "presence",
-        "health": health(code, k.version.as_deref()),
+        "health": health(code, k.version.as_deref(), &[]),
         "present": k.present,
         "simAircraft": k.aircraft,
     })

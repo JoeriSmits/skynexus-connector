@@ -27,6 +27,10 @@ use crate::api::{ApiClient, ApiError, Features};
 
 /// The server refuses bodies above this many bytes.
 pub const MAX_BODY_BYTES: usize = 32_768;
+
+/// The server's caps on `health.soft`.
+const MAX_SOFT: usize = 8;
+const MAX_SOFT_LEN: usize = 40;
 /// The health object's schema version.
 pub const HEALTH_SCHEMA: u8 = 1;
 /// The longest `Retry-After` honoured from the TechLog route.
@@ -121,7 +125,11 @@ fn checked_version(code: Code, version: Option<String>) -> (Code, Option<String>
 }
 
 /// The `health` object. Optional keys are left out, never sent as null.
-pub(super) fn health(code: &Code, techlog_version: Option<&str>) -> Value {
+///
+/// `soft` names the blocks or item fields read as null because TechLog's
+/// shape did not parse. It is sent only when non-empty, deduplicated, at most
+/// [`MAX_SOFT`] names of at most [`MAX_SOFT_LEN`] UTF-16 units (the server's caps).
+pub(super) fn health(code: &Code, techlog_version: Option<&str>, soft: &[String]) -> Value {
     let mut h = Map::new();
     h.insert("code".into(), json!(code.as_str()));
     if let Some(p) = code.path() {
@@ -133,23 +141,68 @@ pub(super) fn health(code: &Code, techlog_version: Option<&str>) -> Value {
     if let Some(v) = techlog_version {
         h.insert("techlogVersion".into(), json!(v));
     }
+    let mut names: Vec<String> = Vec::new();
+    for n in soft {
+        let n = snapshot::clip(n, MAX_SOFT_LEN);
+        if !names.contains(&n) && names.len() < MAX_SOFT {
+            names.push(n);
+        }
+    }
+    if !names.is_empty() {
+        h.insert("soft".into(), json!(names));
+    }
     h.insert("connectorVersion".into(), json!(env!("CARGO_PKG_VERSION")));
     h.insert("schema".into(), json!(HEALTH_SCHEMA));
     Value::Object(h)
 }
 
-/// The POST body, kept under [`MAX_BODY_BYTES`] by dropping items from the
-/// end of the snapshot (the hash is recomputed each time). Returns the body
-/// and the hash of the snapshot it carries.
+/// The extras, in the order they give way when a body is over the cap: the
+/// cheapest to lose first. Each step drops one kind across all items (or one
+/// block of the snapshot).
+const EXTRA_STEPS: [fn(&mut Snapshot); 8] = [
+    |s| s.items.iter_mut().for_each(|i| i.report = None),
+    |s| s.items.iter_mut().for_each(|i| i.maint = None),
+    |s| s.items.iter_mut().for_each(|i| i.fenix_failure_name = None),
+    |s| {
+        s.items.iter_mut().for_each(|i| {
+            i.parts_expected_utc = None;
+            i.fix_hours = None;
+        })
+    },
+    |s| s.items.iter_mut().for_each(|i| i.raised_flight_id = None),
+    |s| {
+        if let Some(a) = s.aircraft.as_mut() {
+            a.last_flight_parts.clear();
+        }
+    },
+    |s| s.checks = None,
+    |s| s.aircraft = None,
+];
+
+/// The POST body, kept under [`MAX_BODY_BYTES`]. Extras give way first, one
+/// step of [`EXTRA_STEPS`] at a time, so a long HIL never loses an item
+/// because of them. Only then are items dropped from the end. The hash is
+/// recomputed after every change. Returns the body and the hash of the
+/// snapshot it carries.
 fn body(health: Value, snapshot: Option<Snapshot>) -> (Value, Option<String>) {
     let Some(mut snap) = snapshot else {
         return (json!({ "health": health }), None);
     };
-    loop {
+    let fits = |snap: &Snapshot| {
         let b = json!({ "health": health, "snapshot": snap });
-        if serde_json::to_vec(&b).map_or(0, |v| v.len()) <= MAX_BODY_BYTES {
+        (serde_json::to_vec(&b).map_or(0, |v| v.len()) <= MAX_BODY_BYTES).then_some(b)
+    };
+    if let Some(b) = fits(&snap) {
+        return (b, Some(snap.hash));
+    }
+    for step in EXTRA_STEPS {
+        step(&mut snap);
+        snap.hash = snapshot::hash(&snap);
+        if let Some(b) = fits(&snap) {
             return (b, Some(snap.hash));
         }
+    }
+    loop {
         if snap.items.pop().is_none() {
             log::warn!(
                 "techlog: the snapshot does not fit in {MAX_BODY_BYTES} bytes even without items; sending health only"
@@ -157,6 +210,9 @@ fn body(health: Value, snapshot: Option<Snapshot>) -> (Value, Option<String>) {
             return (json!({ "health": health }), None);
         }
         snap.hash = snapshot::hash(&snap);
+        if let Some(b) = fits(&snap) {
+            return (b, Some(snap.hash));
+        }
     }
 }
 
@@ -243,7 +299,8 @@ pub async fn run(
         };
         let now = Instant::now();
         if tracker.due(&code, hash.as_deref(), now, timing.keepalive) {
-            let (b, sent_hash) = body(health(&code, version.as_deref()), snap);
+            let soft = state.as_ref().map_or(&[][..], |(_, e)| e.soft.as_slice());
+            let (b, sent_hash) = body(health(&code, version.as_deref(), soft), snap);
             let result = api.post_techlog(&credential, &b).await;
             // A success, or an error that is not retried, ends the streak.
             if !matches!(
@@ -764,10 +821,10 @@ mod tests {
 
     #[test]
     fn health_leaves_out_absent_keys() {
-        let h = health(&Code::Schema("dispatch.status".into()), Some("2.1.2"));
+        let h = health(&Code::Schema("dispatch.status".into()), Some("2.1.2"), &[]);
         assert_eq!(h["path"], "dispatch.status");
         assert!(h.get("httpStatus").is_none());
-        let h = health(&Code::Http(500), None);
+        let h = health(&Code::Http(500), None, &[]);
         assert_eq!(h["code"], "TL_HTTP");
         assert_eq!(h["httpStatus"], 500);
         assert!(h.get("path").is_none() && h.get("techlogVersion").is_none());
@@ -788,7 +845,7 @@ mod tests {
             })
             .collect();
         snap.hash = snapshot::hash(&snap);
-        let (b, hash) = body(health(&Code::Ok, Some("2.1.2")), Some(snap.clone()));
+        let (b, hash) = body(health(&Code::Ok, Some("2.1.2"), &[]), Some(snap.clone()));
         assert!(serde_json::to_vec(&b).unwrap().len() <= MAX_BODY_BYTES);
         let kept = b["snapshot"]["items"].as_array().unwrap().len();
         assert!(kept < 60 && kept > 0, "{kept}");
@@ -801,5 +858,112 @@ mod tests {
         let want = snapshot::hash(&snap);
         assert_eq!(hash.as_deref(), Some(want.as_str()), "hash recomputed");
         assert_eq!(b["snapshot"]["hash"], want);
+    }
+
+    /// A snapshot of `n` items, each carrying every extra at its cap.
+    fn loaded_snapshot(n: i64, text: usize, maint: usize) -> Snapshot {
+        let state = parse_state(&fixture(STATE)).unwrap();
+        let mut snap = snapshot::build(&state, &Default::default(), "2.1.2", chrono::Utc::now()).unwrap();
+        let template = snap.items[0].clone();
+        snap.items = (0..n)
+            .map(|i| snapshot::Item {
+                id: i,
+                title: "t".repeat(text),
+                ops: Some("o".repeat(text)),
+                restrictions: Some("r".repeat(text)),
+                maint: Some("m".repeat(maint)),
+                report: Some(snapshot::Report {
+                    reporter: Some("a".repeat(60)),
+                    phase: Some("b".repeat(60)),
+                    pattern: Some("c".repeat(60)),
+                    action: Some("d".repeat(60)),
+                }),
+                placard: None,
+                performance_note: None,
+                label: None,
+                position: None,
+                parts_expected_utc: Some("2026-12-01T00:00:00.000Z".into()),
+                fix_hours: Some(12.5),
+                raised_flight_id: Some(123456),
+                fenix_failure_name: Some("f".repeat(60)),
+                ..template.clone()
+            })
+            .collect();
+        snap.hash = snapshot::hash(&snap);
+        snap
+    }
+
+    fn size(b: &Value) -> usize {
+        serde_json::to_vec(b).unwrap().len()
+    }
+
+    #[test]
+    fn sixty_long_items_fit_by_dropping_extras_not_items() {
+        // Fits without the extras, not with them.
+        let snap = loaded_snapshot(60, 20, 20);
+        let full = size(&json!({ "health": health(&Code::Ok, Some("2.1.2"), &[]), "snapshot": snap }));
+        assert!(full > MAX_BODY_BYTES, "{full}");
+        let (b, hash) = body(health(&Code::Ok, Some("2.1.2"), &[]), Some(snap));
+        assert!(size(&b) <= MAX_BODY_BYTES);
+        let items = b["snapshot"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 60, "no item is lost to the extras");
+        assert!(items[0]["report"].is_null());
+        assert_eq!(hash.as_deref(), b["snapshot"]["hash"].as_str());
+    }
+
+    #[test]
+    fn extras_drop_in_order() {
+        let health = health(&Code::Ok, Some("2.1.2"), &[]);
+        let snap = loaded_snapshot(60, 20, 20);
+        // One byte of report gone is enough: shrink the cap check by trimming
+        // the snapshot until only the report step is needed.
+        let mut no_report = snap.clone();
+        no_report.items.iter_mut().for_each(|i| i.report = None);
+        let need = size(&json!({ "health": health, "snapshot": no_report }));
+        assert!(need <= MAX_BODY_BYTES, "fixture must fit without reports ({need})");
+        let (b, _) = body(health.clone(), Some(snap.clone()));
+        let i = &b["snapshot"]["items"][0];
+        assert!(i["report"].is_null(), "report goes first");
+        assert!(!i["maint"].is_null(), "maint stays");
+        assert!(!i["fenixFailureName"].is_null());
+        assert!(!i["raisedFlightId"].is_null());
+        assert_eq!(b["snapshot"]["items"].as_array().unwrap().len(), 60);
+
+        // Longer texts: reports and maint both have to go, the rest stays.
+        let snap = loaded_snapshot(60, 20, 120);
+        let (b, _) = body(health.clone(), Some(snap));
+        let items = b["snapshot"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 60);
+        let i = &items[0];
+        assert!(i["report"].is_null() && i["maint"].is_null());
+        assert!(!i["fenixFailureName"].is_null() && !i["raisedFlightId"].is_null());
+        assert!(size(&b) <= MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn items_only_drop_after_every_extra_is_gone() {
+        let snap = loaded_snapshot(60, 300, 200);
+        let (b, hash) = body(health(&Code::Ok, Some("2.1.2"), &[]), Some(snap));
+        assert!(size(&b) <= MAX_BODY_BYTES);
+        let s = &b["snapshot"];
+        assert!(s["aircraft"].is_null() && s["checks"].is_null());
+        let items = s["items"].as_array().unwrap();
+        assert!(items.len() < 60);
+        assert!(items.iter().all(|i| i["report"].is_null() && i["maint"].is_null()));
+        assert_eq!(hash.as_deref(), s["hash"].as_str());
+    }
+
+    #[test]
+    fn soft_goes_into_health() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let h = health(&Code::Ok, Some("2.1.2"), &[]);
+        assert!(h.get("soft").is_none(), "absent when empty");
+        let h = health(&Code::Ok, Some("2.1.2"), &s(&["aircraft", "checks", "aircraft"]));
+        assert_eq!(h["soft"], json!(["aircraft", "checks"]));
+        let many: Vec<String> = (0..12).map(|i| format!("items[].f{i}")).collect();
+        let h = health(&Code::Ok, Some("2.1.2"), &many);
+        assert_eq!(h["soft"].as_array().unwrap().len(), 8);
+        let h = health(&Code::Ok, Some("2.1.2"), &["x".repeat(60)]);
+        assert_eq!(h["soft"][0].as_str().unwrap().len(), 40);
     }
 }

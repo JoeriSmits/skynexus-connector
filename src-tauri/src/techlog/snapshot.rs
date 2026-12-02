@@ -144,9 +144,16 @@ const MAX_PARTS: usize = 8;
 const MAX_CHECKS: usize = 12;
 const MAX_TEXT: usize = 300;
 
-/// Truncates on a char boundary.
-fn clip(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+/// Truncates on a char boundary to at most `max` UTF-16 code units, because
+/// the server's zod `.max()` counts `string.length` (an emoji is 2, not 1).
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    let mut units = 0;
+    s.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max
+        })
+        .collect()
 }
 
 fn text(s: &Option<String>, max: usize) -> Option<String> {
@@ -233,6 +240,7 @@ fn check(c: &CheckExtra) -> Option<Check> {
         interval_days: count(c.interval_days),
         interval_fh: count(c.interval_fh),
         interval_fc: count(c.interval_fc),
+        // False when TechLog omits it.
         overdue: c.overdue.unwrap_or(false),
     })
 }
@@ -347,11 +355,22 @@ pub fn build(state: &State, extras: &Extras, techlog_version: &str, read_at: Dat
 /// unchanged TechLog state gives the same hash. Nothing that changes with the
 /// clock (`hoursLeft`, `today`, `notices`) is ever in the snapshot, so the hash
 /// only moves when TechLog's data does.
+///
+/// In the hash input only, `flightHours` and `apuHours` are rounded to whole
+/// hours: TechLog may tick these counters during a flight, and every hash
+/// change is a POST and an EFB refetch. The snapshot itself keeps 1 decimal.
 pub fn hash(s: &Snapshot) -> String {
     let mut value = serde_json::to_value(s).expect("snapshot serialises");
     let fields = value.as_object_mut().expect("snapshot is an object");
     fields.remove("hash");
     fields.remove("readAt");
+    if let Some(a) = fields.get_mut("aircraft").and_then(|a| a.as_object_mut()) {
+        for key in ["flightHours", "apuHours"] {
+            if let Some(h) = a.get(key).and_then(|h| h.as_f64()) {
+                a.insert(key.into(), h.round().into());
+            }
+        }
+    }
     let json = serde_json::to_vec(&value).expect("snapshot serialises");
     hex::encode(Sha256::digest(&json))
 }
@@ -713,8 +732,31 @@ mod tests {
         });
         let b = built(&body);
         assert_eq!(a.hash, b.hash);
+        // Counters tick in flight: a change inside the hour keeps the hash,
+        // crossing a whole hour changes it. The sent value keeps its decimal.
         let c = built(&edited(|v| v["airframe"]["flightHours"] = 31209.1.into()));
-        assert_ne!(a.hash, c.hash);
+        assert_eq!(a.hash, c.hash);
+        assert_eq!(c.aircraft.as_ref().unwrap().flight_hours, Some(31209.1));
+        let d = built(&edited(|v| v["airframe"]["flightHours"] = 31209.6.into()));
+        assert_ne!(a.hash, d.hash);
+        let e = built(&edited(|v| v["airframe"]["apuHours"] = 9120.9.into()));
+        assert_ne!(a.hash, e.hash);
+    }
+
+    #[test]
+    fn caps_count_utf16_units_like_the_server() {
+        let emoji = "\u{1F600}".repeat(500);
+        assert_eq!(clip(&emoji, 200).encode_utf16().count(), 200);
+        assert_eq!(clip(&emoji, 7).encode_utf16().count(), 6);
+        let body = edited(|v| {
+            v["defects"][0]["maint"] = emoji.clone().into();
+            v["airframe"]["engineLoad"]["lastTakeoff"] = emoji.clone().into();
+            v["checks"][0]["name"] = emoji.clone().into();
+        });
+        let s = built(&body);
+        assert!(s.items[0].maint.as_ref().unwrap().encode_utf16().count() <= 200);
+        assert!(s.aircraft.unwrap().last_takeoff.unwrap().encode_utf16().count() <= 24);
+        assert!(s.checks.unwrap()[0].name.encode_utf16().count() <= 40);
     }
 
     #[test]

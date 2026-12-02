@@ -78,7 +78,8 @@ pub fn full_reader_on(read_switch: bool, features: Features) -> bool {
 /// when empty.
 fn aircraft(title: Option<&str>) -> Option<String> {
     let t = title?.trim();
-    let t: String = t.chars().take(MAX_AIRCRAFT_CHARS).collect();
+    // The server counts UTF-16 units, so clip by those.
+    let t = super::snapshot::clip(t, MAX_AIRCRAFT_CHARS);
     let t = t.trim_end().to_string();
     (!t.is_empty()).then_some(t)
 }
@@ -664,6 +665,8 @@ mod tests {
         let wide = "é".repeat(200);
         let a = aircraft(Some(&wide)).unwrap();
         assert_eq!(a.chars().count(), 120, "characters, not bytes");
+        let astral = "\u{1F600}".repeat(200);
+        assert!(aircraft(Some(&astral)).unwrap().encode_utf16().count() <= 120);
     }
 
     #[test]

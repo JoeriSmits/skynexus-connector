@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use url::Url;
 
-use super::model::{parse_state, Ping, State};
+use super::model::{parse_extras, parse_state, Extras, Ping, State};
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:7720";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,7 +90,7 @@ impl TechlogClient {
 
     /// Ping, then fetch state. The version is returned whenever the ping
     /// identified TechLog, even if the state read then fails.
-    pub async fn read(&self) -> (Code, Option<String>, Option<State>) {
+    pub async fn read(&self) -> (Code, Option<String>, Option<(State, Extras)>) {
         let ping = match self.ping().await {
             Ok(p) => p,
             Err(code) => return (code, None, None),
@@ -133,7 +133,7 @@ impl TechlogClient {
         serde_json::from_str(&body).map_err(|_| Code::NotTechlog)
     }
 
-    async fn state(&self) -> Result<State, Code> {
+    async fn state(&self) -> Result<(State, Extras), Code> {
         let url = self.base.join("api/state").expect("state url");
         let resp = self.http.get(url).send().await.map_err(transport_code)?;
         let status = resp.status();
@@ -144,7 +144,8 @@ impl TechlogClient {
             _ => {}
         }
         let body = resp.text().await.map_err(transport_code)?;
-        parse_state(&body).map_err(|e| Code::Schema(e.path))
+        let state = parse_state(&body).map_err(|e| Code::Schema(e.path))?;
+        Ok((state, parse_extras(&body)))
     }
 }
 

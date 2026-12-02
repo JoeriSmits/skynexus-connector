@@ -23,6 +23,10 @@
 //!   `{health: {code, connectorVersion, schema: 1, reading}}` -> 204;
 //!   400 `{error: "invalid_body", path}`; 401; 429; 503 `disabled` (kill
 //!   switch) or another 503 (transient).
+//! - `POST /api/connector/gsx-gate` with the bearer credential and one gate
+//!   probe ([`crate::gsx::gate_probe::body`]) -> 204; 400 `{error:
+//!   "invalid_body", path}`; 401; 429; 503 `disabled` or `unavailable`. A 404
+//!   (an older SkyNexus) is [`ApiError::NotFound`].
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +39,7 @@ pub const TICKET_PATH: &str = "/api/connector/ticket";
 pub const DEVICES_PATH: &str = "/api/connector/devices";
 pub const TECHLOG_PATH: &str = "/api/connector/techlog";
 pub const GSX_PATH: &str = "/api/connector/gsx";
+pub const GSX_GATE_PATH: &str = "/api/connector/gsx-gate";
 
 /// RFC 8628 section 3.2: the default poll interval when the server sends none.
 pub const DEFAULT_POLL_INTERVAL_S: u64 = 5;
@@ -68,6 +73,9 @@ pub enum ApiError {
     /// 503 `disabled`: the TechLog link is switched off on the server.
     #[error("SkyNexus has the TechLog link switched off")]
     Disabled,
+    /// 404: SkyNexus does not have the route (yet).
+    #[error("SkyNexus does not know this route")]
+    NotFound,
     #[error("unexpected answer from SkyNexus: {0}")]
     Protocol(String),
 }
@@ -603,6 +611,36 @@ impl ApiClient {
         }
     }
 
+    /// Sends one gate probe.
+    pub async fn post_gsx_gate(&self, credential: &str, body: &serde_json::Value) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url(GSX_GATE_PATH))
+            .bearer_auth(credential)
+            .header("X-Connector-Version", env!("CARGO_PKG_VERSION"))
+            .json(body)
+            .send()
+            .await?;
+        let status = res.status().as_u16();
+        let retry_after = retry_after_of(&res);
+        let text = res.text().await?;
+        match status {
+            200..=299 => Ok(()),
+            400 => Err(ApiError::InvalidBody {
+                path: serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("path")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "?".into()),
+            }),
+            401 => Err(ApiError::Unauthorized),
+            404 => Err(ApiError::NotFound),
+            429 => Err(ApiError::RateLimited { retry_after }),
+            503 if error_code(&text).as_deref() == Some("disabled") => Err(ApiError::Disabled),
+            503 => Err(ApiError::Unavailable { retry_after }),
+            s => Err(ApiError::Protocol(format!("gsx-gate answered HTTP {s}"))),
+        }
+    }
+
     /// Tells the server to revoke this device. Best effort: sign-out clears
     /// the local credential whatever the answer.
     pub async fn revoke(&self, credential: &str) -> Result<(), ApiError> {
@@ -901,6 +939,51 @@ mod tests {
             let body = serde_json::json!({ "health": { "code": "GSX_OK" } });
             let r = ApiClient::new(&s.uri()).post_gsx("snc_1", &body).await;
             assert!(ok(&r), "case {i}: {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_gsx_gate_answers() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        type Check = fn(&Result<(), ApiError>) -> bool;
+        let bad = serde_json::json!({ "error": "invalid_body", "path": "tries.0.c" });
+        let off = serde_json::json!({ "error": "disabled" });
+        let down = serde_json::json!({ "error": "unavailable" });
+        let cases: Vec<(ResponseTemplate, Check)> = vec![
+            (ResponseTemplate::new(204), |r| r.is_ok()),
+            (
+                ResponseTemplate::new(400).set_body_json(bad),
+                |r| matches!(r, Err(ApiError::InvalidBody { path }) if path == "tries.0.c"),
+            ),
+            (ResponseTemplate::new(401), |r| matches!(r, Err(ApiError::Unauthorized))),
+            (ResponseTemplate::new(404), |r| matches!(r, Err(ApiError::NotFound))),
+            (ResponseTemplate::new(429), |r| {
+                matches!(r, Err(ApiError::RateLimited { .. }))
+            }),
+            (ResponseTemplate::new(503).set_body_json(off), |r| {
+                matches!(r, Err(ApiError::Disabled))
+            }),
+            (ResponseTemplate::new(503).set_body_json(down), |r| {
+                matches!(r, Err(ApiError::Unavailable { .. }))
+            }),
+            (ResponseTemplate::new(500), |r| matches!(r, Err(ApiError::Protocol(_)))),
+        ];
+        for (i, (resp, ok)) in cases.into_iter().enumerate() {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(GSX_GATE_PATH))
+                .and(header("authorization", "Bearer snc_1"))
+                .and(header("x-connector-version", env!("CARGO_PKG_VERSION")))
+                .respond_with(resp)
+                .expect(1)
+                .mount(&s)
+                .await;
+            let body = serde_json::json!({ "v": 1, "apt": "LPPT" });
+            let r = ApiClient::new(&s.uri()).post_gsx_gate("snc_1", &body).await;
+            assert!(ok(&r), "case {i}: {r:?}");
+            let sent = &s.received_requests().await.unwrap()[0];
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&sent.body).unwrap(), body);
         }
     }
 

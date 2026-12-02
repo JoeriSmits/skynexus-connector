@@ -35,6 +35,7 @@ use tokio_tungstenite::WebSocketStream;
 use super::commands::{answers_to, brief, digits_mean, may_have_number};
 use super::msg::{parking, Parking};
 use super::own_menu::{MenuTimes, OwnMenu};
+use super::parked::{self, quiet, single_spaces, GAP};
 
 /// The most of a small value, and of an answer of GSX, on one line.
 const SMALL: usize = 200;
@@ -77,7 +78,7 @@ impl Default for Timing {
     fn default() -> Self {
         let s = Duration::from_secs;
         Timing {
-            gap: Duration::from_millis(300),
+            gap: GAP,
             connect: s(3),
             data: s(10),
             answer: s(3),
@@ -388,10 +389,6 @@ fn spaced(short: &str) -> Option<String> {
     Some(format!("{} {}", short[..at].trim_end(), &short[at..]))
 }
 
-fn single_spaces(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// A form of the gate's name: what it is, and the value or why it is not sent.
 type Form = (String, Result<Value, String>);
 
@@ -615,15 +612,8 @@ impl World {
     /// Why the aircraft is not parked at `gate`, as far as GSX says: what it
     /// does not say counts as not parked.
     fn not_parked(&self, gate: &Gate) -> Option<&'static str> {
-        let key = self.parking.as_deref().map(single_spaces);
-        let names = [&gate.p.name, &gate.p.gate_name].map(|n| n.as_deref().map(single_spaces));
-        if self.state != Some(5) {
-            return Some("GSX's state is not 5 (parked)");
-        }
-        if key.is_none() || !names.contains(&key) {
-            return Some("GSX's parking key is not the gate it has");
-        }
-        (!self.idle).then_some("a service is requested or runs, or GSX does not say")
+        let names = [&gate.p.name, &gate.p.gate_name].map(|n| n.as_deref());
+        parked::not_parked(self.state, self.parking.as_deref(), names, self.idle)
     }
 
     fn key(&mut self, key: &str, v: &Value, out: &mut Vec<String>) {
@@ -639,7 +629,7 @@ impl World {
                 }
             }
             "services" => {
-                let quiet = |s: &Value| matches!(s["stateRaw"].as_u64(), Some(1 | 2 | 3 | 6));
+                let quiet = |s: &Value| s["stateRaw"].as_u64().is_some_and(quiet);
                 self.idle = v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(quiet));
                 for s in v.as_array().into_iter().flatten() {
                     if let (Some(id), Some(n)) = (s["id"].as_str(), s["stateRaw"].as_u64()) {

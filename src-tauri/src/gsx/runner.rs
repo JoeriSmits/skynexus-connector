@@ -54,6 +54,10 @@
 //! - The local log has why GSX stopped and what was last sent to it, every
 //!   try of a gate, what became of a SimBrief reload, what GSX waits for and
 //!   says, its bills, and what the aircraft weighs loaded and at the push.
+//! - Parked at a gate, with everything quiet for 20 s, the read loop asks GSX
+//!   for that same gate once and posts what it answered ([`super::gate_probe`]):
+//!   it runs as one thing at a time, so an EFB command meanwhile is `busy`,
+//!   and its answers are never `last`.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -71,14 +75,16 @@ use super::billing::Told;
 use super::block::{block, gate_list, parkings, CmdResult, Emitter, GateList, GsxBlock, GsxParkings, Kept};
 use super::client::GsxClient;
 use super::commands::{
-    brief, parse_cmd, plan, refused, reload_simbrief, select, Cmd, Plan, Try, ALREADY_SELECTED, BUSY, LOG_VALUE,
-    NOT_FOUND, NOT_READING, UNKNOWN_GATE,
+    brief, parse_cmd, plan, refused, reload_simbrief, select, select_args, Cmd, Plan, Try, ALREADY_SELECTED, BUSY,
+    GATE_SELECT, LOG_GATE, LOG_VALUE, NOT_FOUND, NOT_READING, UNKNOWN_GATE,
 };
 use super::detect::{classify, GsxCode, Hello};
+use super::gate_probe::{self, Hold, Parked, Probes, Report, Tried};
 use super::hands::{Hands, STANDS};
 use super::latch::Latch;
 use super::message::{Messages, Shown};
 use super::msg::Msg;
+use super::parked::{Spot, GAP};
 use super::receipt::{Added, Bills, GsxBill, Receipt};
 use super::state::GsxState;
 use super::timeline::{Moments, Timeline};
@@ -114,6 +120,9 @@ const MAX_POLLS: u8 = 6;
 const REDIAL_FOR: Duration = Duration::from_secs(120);
 /// After GSX said it restarts its port may be closed for this long.
 const RESTARTS_FOR: Duration = Duration::from_secs(90);
+/// While only [`Hands`] keep the gate probe off, it looks again this often:
+/// hands come back on by time, without a message.
+const PROBE_RECHECK: Duration = Duration::from_secs(5);
 /// MSFS without a flight (its menus, a stall) keeps what got done for this
 /// long.
 const MSFS_AWAY: Duration = Duration::from_secs(5 * 60);
@@ -172,6 +181,10 @@ pub struct GsxTiming {
     pub post_backoff_max: Duration,
     /// How long GSX names a gate before the aircraft is parked there.
     pub gate_stands: Duration,
+    /// How long the gate probe's conditions hold before it runs, and the wait
+    /// before its post is sent once more.
+    pub probe_hold: Duration,
+    pub probe_retry: Duration,
 }
 
 impl Default for GsxTiming {
@@ -186,6 +199,8 @@ impl Default for GsxTiming {
             post_backoff: Duration::from_secs(30),
             post_backoff_max: Duration::from_secs(30 * 60),
             gate_stands: STANDS,
+            probe_hold: gate_probe::HOLD,
+            probe_retry: gate_probe::RETRY,
         }
     }
 }
@@ -377,6 +392,11 @@ struct Reading {
     /// When GSX last said that it restarts.
     restart: Arc<Mutex<Option<Instant>>>,
     clock: Clock,
+    /// What the gate probe did in this run, where its bodies go to be posted,
+    /// and how long its conditions hold first.
+    probes: Arc<Mutex<Probes>>,
+    probe_out: mpsc::Sender<Value>,
+    probe_hold: Duration,
 }
 
 /// One connection that is read: the state GSX sent on it and when to ask
@@ -400,6 +420,11 @@ struct Session {
     next_poll: Option<Instant>,
     /// What [`Hands`] calls this connection.
     socket: u64,
+    /// GSX's `state`, `parking` key and `menuShown`, and since when the gate
+    /// probe could run; when to look again while only hands keep it off.
+    spot: Spot,
+    hold: Hold,
+    recheck: Option<Instant>,
 }
 
 impl Drop for Session {
@@ -427,6 +452,9 @@ impl Session {
             polls_left: 0,
             next_poll: None,
             socket: 0,
+            spot: Spot::default(),
+            hold: Hold::default(),
+            recheck: None,
         };
         lock(&s.cfg.latch).pause();
         s.socket = lock(&s.cfg.hands).connected(s.runs());
@@ -458,6 +486,7 @@ impl Session {
             self.expect_data();
         } else {
             self.state.clear();
+            self.spot.forget();
             self.moments = Moments::default();
             self.next_poll = None;
             lock(&self.cfg.latch).pause();
@@ -471,6 +500,8 @@ impl Session {
     fn on_msg(&mut self, msg: Msg) -> Ask {
         match msg {
             Msg::Hello(h) => {
+                // GSX starts over: what it said of the aircraft no longer counts.
+                self.spot.forget();
                 let Some(on) = h.open() else { return Ask::End };
                 self.set_running(on, "hello");
                 if on {
@@ -482,6 +513,7 @@ impl Session {
                 if restarting {
                     *lock(&self.cfg.restart) = Some(Instant::now());
                 }
+                self.spot.forget();
                 self.set_running(on, why);
                 if on {
                     return Ask::StateGet;
@@ -491,6 +523,9 @@ impl Session {
                 let menu = u.menu.take();
                 let receipt = u.receipt.take();
                 let message = u.message.take();
+                if let Some(spot) = u.spot.take() {
+                    self.spot.apply(*spot);
+                }
                 let (plan_sent, gate_sent) = (u.simbrief.is_some(), u.handler.is_some());
                 self.state.apply(u);
                 if plan_sent {
@@ -597,14 +632,20 @@ impl Session {
 
     /// The next moment something has to happen without a message. What only
     /// [`Session::publish`] moves on counts only while it has a block.
-    fn deadline(&self) -> Option<Instant> {
+    /// `probe`: the gate probe's times count too (not while a command waits:
+    /// it goes first).
+    fn deadline(&self, probe: bool) -> Option<Instant> {
         let latch = lock(&self.cfg.latch).deadline().filter(|_| self.shows());
         let line = self.timeline.deadline().filter(|_| self.shows());
         let waits = lock(&self.cfg.waits).deadline().filter(|_| self.shows());
         let message = lock(&self.cfg.messages).deadline().filter(|_| self.shows());
         // Also while GSX does not run.
         let bills = lock(&self.cfg.bills).deadline();
-        [self.next_poll, latch, line, waits, message, bills]
+        let (hold, recheck) = match probe {
+            true => (self.hold.due(self.cfg.probe_hold), self.recheck),
+            false => (None, None),
+        };
+        [self.next_poll, latch, line, waits, message, bills, hold, recheck]
             .into_iter()
             .flatten()
             .min()
@@ -730,6 +771,30 @@ impl Session {
         Some((id, cmd))
     }
 
+    /// Whether GSX is parked as the gate probe needs it ([`gate_probe::look`]).
+    /// `fresh`: also that this gate was not probed in this run, and that
+    /// probing is not over; asked first, so a gate probed costs nothing.
+    fn probe_look(&self, fresh: bool) -> Result<Parked, &'static str> {
+        self.probe_look_by(fresh, self.hands_off())
+    }
+
+    fn probe_look_by(&self, fresh: bool, hands_off: Option<&'static str>) -> Result<Parked, &'static str> {
+        let probes = &self.cfg.probes;
+        let may = |a: &str, g: &str| !fresh || lock(probes).may(a, g);
+        gate_probe::look(&self.state, &self.spot, self.runs(), hands_off, &may)
+    }
+
+    /// Looks whether the gate probe may run, and whether that held long
+    /// enough: once per airport and gate, and not after the route said no.
+    fn probe_due(&mut self, now: Instant) -> bool {
+        let look = self.probe_look(true);
+        let key = look.as_ref().ok();
+        self.hold.see(key.map(|p| (p.airport.as_str(), p.gate.as_str())), now);
+        let only_hands = look.is_err() && self.hands_off().is_some() && self.probe_look_by(true, None).is_ok();
+        self.recheck = only_hands.then(|| now + PROBE_RECHECK);
+        self.hold.due(self.cfg.probe_hold).is_some_and(|at| now >= at)
+    }
+
     /// How GSX is asked for `gate` now. Only a gate on GSX's own list for its
     /// airport is.
     fn plan(&self, gate: &str) -> Result<Plan, &'static str> {
@@ -811,7 +876,7 @@ async fn read_on(
     loop {
         ask(client, todo).await?;
         todo = Ask::Nothing;
-        let deadline = s.deadline();
+        let deadline = s.deadline(cmds.is_empty());
         tokio::select! {
             // What GSX already said goes first, so no command runs on a GSX
             // that said it stopped.
@@ -825,40 +890,65 @@ async fn read_on(
             c = cmds.recv() => match c {
                 None => return Err(Over::LetGo),
                 Some(ToReader::Show(r)) => s.last = Some(r),
-                Some(ToReader::Run(id, cmd, at)) => {
-                    if let Some((id, cmd)) = s.accept(id, cmd, at) {
-                        s.last = Some(run_cmd(client, s, cmds, &id, cmd).await?);
-                        // Before anything is published or run: GSX may have stopped.
-                        while let Some(msg) = client.kept() {
-                            let what = take(client, s, msg);
-                            ask(client, what).await?;
-                        }
-                    }
-                }
+                Some(ToReader::Run(id, cmd, at)) => run_now(client, s, cmds, (id, cmd, at)).await?,
             },
         }
         s.publish();
+        // A command that waits goes first: the probe is not started over it.
+        if cmds.is_empty() && s.probe_due(Instant::now()) {
+            let came = probe_gate(client, s, cmds).await?;
+            hear_kept(client, s).await?;
+            s.publish();
+            // One that came while the probe waited to send ends it, and runs.
+            if let Some(c) = came {
+                run_now(client, s, cmds, c).await?;
+                s.publish();
+            }
+        }
     }
 }
 
-/// Waits for `run`; a command that comes meanwhile is `busy`.
-async fn wait(
-    run: impl Future<Output = CmdResult>,
+/// An EFB command for GSX, and when the relay delivered it.
+type Waiting = (String, Cmd, Instant);
+
+/// Runs an EFB command on GSX now; its result is `last`.
+async fn run_now(
+    client: &mut GsxClient,
     s: &mut Session,
     cmds: &mut mpsc::Receiver<ToReader>,
-) -> Result<CmdResult, Over> {
+    (id, cmd, at): Waiting,
+) -> Result<(), Over> {
+    if let Some((id, cmd)) = s.accept(id, cmd, at) {
+        s.last = Some(run_cmd(client, s, cmds, &id, cmd).await?);
+        // Before anything is published or run: GSX may have stopped.
+        hear_kept(client, s).await?;
+        // A command ran: the gate probe's wait starts over.
+        s.hold.clear();
+    }
+    Ok(())
+}
+
+/// Handles what GSX said while a command waited.
+async fn hear_kept(client: &mut GsxClient, s: &mut Session) -> Result<(), Over> {
+    while let Some(msg) = client.kept() {
+        let what = take(client, s, msg);
+        ask(client, what).await?;
+    }
+    Ok(())
+}
+
+/// Waits for `run`; a command that comes meanwhile is `busy`.
+async fn wait<T>(
+    run: impl Future<Output = T>,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+) -> Result<T, Over> {
     tokio::pin!(run);
     loop {
         tokio::select! {
             biased;
             r = &mut run => return Ok(r),
-            c = cmds.recv() => {
-                match c.ok_or(Over::LetGo)? {
-                    ToReader::Run(id, ..) => s.last = Some(refused(id, BUSY)),
-                    ToReader::Show(r) => s.last = Some(r),
-                }
-                s.publish();
-            }
+            c = cmds.recv() => busy(s, c)?,
         }
     }
 }
@@ -946,6 +1036,161 @@ async fn ask_gate(
         tries = s.plan(gate).map_or_else(|_| vec![], |p| p.tries);
     }
     Ok(last)
+}
+
+/// The gate probe ([`gate_probe`]) for the gate the aircraft is parked at:
+/// one line in the log and a body for the post when anything was sent. A
+/// socket that fails meanwhile ends the read loop after that. An EFB command
+/// that comes while it waits to send ends it, and is handed back to be run.
+async fn probe_gate(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+) -> Result<Option<Waiting>, Over> {
+    s.hold.clear();
+    let Ok(first) = s.probe_look(true) else { return Ok(None) };
+    let mut r = Report {
+        airport: first.airport.clone(),
+        gate: first.gate.clone(),
+        ui: first.ui.clone(),
+        parkings: s.state.parkings().len(),
+        profile: gate_probe::profile(s.state.parkings()),
+        tries: vec![],
+        found: None,
+        stopped: None,
+    };
+    let over = probe_tries(client, s, cmds, &first, &mut r).await;
+    if r.tries.is_empty() {
+        let why = r.stopped.unwrap_or("-");
+        log::info!("gsx: gate probe at {} not sent: {why}", r.airport);
+    } else {
+        log::info!("{}", gate_probe::line(&r));
+        let body = gate_probe::body(&r, env!("CARGO_PKG_VERSION"));
+        if s.cfg.probe_out.try_send(body).is_err() {
+            log::info!("gsx: the gate probe is not posted: too many are waiting to be posted");
+        }
+    }
+    over
+}
+
+/// Asks GSX for the parked gate by one identifier after the other, at least
+/// [`GAP`] after anything sent before, while it does not find it. Right
+/// before every message what GSX said is heard and everything looked at
+/// again; what broke stops it, as does an EFB command (handed back).
+async fn probe_tries(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+    first: &Parked,
+    r: &mut Report,
+) -> Result<Option<Waiting>, Over> {
+    for t in &first.tries {
+        if let Some(c) = gap(client, s, cmds).await? {
+            r.stopped = Some("an EFB command came");
+            return Ok(Some(c));
+        }
+        match s.probe_look(false) {
+            Ok(p) if p.airport == first.airport && p.gate == first.gate && p.tries.contains(t) => {}
+            Ok(_) => {
+                r.stopped = Some("the gate or what it is asked by is another");
+                return Ok(None);
+            }
+            Err(why) => {
+                r.stopped = Some(why);
+                return Ok(None);
+            }
+        }
+        if r.tries.is_empty() {
+            lock(&s.cfg.probes).start(&first.airport, &first.gate);
+        }
+        let answer = wait(client.command(GATE_SELECT, select_args(&t.value)), s, cmds).await?;
+        let code = gate_probe::code_of(&answer);
+        r.tries.push(Tried {
+            field: t.field,
+            value: t.value.clone(),
+            code: code.clone(),
+        });
+        if code == gate_probe::OK {
+            let v = brief(&t.value, LOG_VALUE);
+            let took = answer.as_ref().ok().and_then(|a| a.raw.pointer("/payload/gate"));
+            let took = brief(took.unwrap_or(&Value::Null), LOG_GATE);
+            log::info!(
+                "gsx: gate probe: GSX answered ok to {} {v} at {}: it prepared a gate although the aircraft \
+                 is parked there; GSX took {took}; the probe stops",
+                t.field,
+                first.airport
+            );
+            return Ok(None);
+        }
+        if !gate_probe::goes_on(&code) {
+            r.found = answer.ok().and_then(|a| gate_probe::found(&code, &a.raw));
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+/// Waits until [`GAP`] passed since anything was sent to GSX, reading what
+/// GSX says meanwhile, and hears what is left; waits again when what it said
+/// made the loop send something. An EFB command that comes meanwhile, or
+/// waits at the end, is handed back: the probe ends and it runs.
+async fn gap(
+    client: &mut GsxClient,
+    s: &mut Session,
+    cmds: &mut mpsc::Receiver<ToReader>,
+) -> Result<Option<Waiting>, Over> {
+    loop {
+        let Some(at) = client.sent_at().map(|t| t + GAP).filter(|at| Instant::now() < *at) else {
+            let before = client.sent_at();
+            hear(client, s).await?;
+            if client.sent_at() != before {
+                continue;
+            }
+            return match cmds.try_recv() {
+                Ok(c) => Ok(handed(s, c)),
+                Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => Err(Over::LetGo),
+            };
+        };
+        tokio::select! {
+            biased;
+            msg = client.next() => {
+                let Some(msg) = msg else { return Err(socket_gone(client)) };
+                let what = take(client, s, msg);
+                ask(client, what).await?;
+                s.publish();
+            }
+            c = cmds.recv() => {
+                if let Some(c) = handed(s, c.ok_or(Over::LetGo)?) {
+                    return Ok(Some(c));
+                }
+            }
+            _ = sleep_until(at) => {}
+        }
+    }
+}
+
+/// What came for the read loop while the probe waits to send: a command to
+/// run is handed back, a `gsx.read` result goes on the blocks.
+fn handed(s: &mut Session, c: ToReader) -> Option<Waiting> {
+    match c {
+        ToReader::Run(id, cmd, at) => Some((id, cmd, at)),
+        ToReader::Show(r) => {
+            s.last = Some(r);
+            s.publish();
+            None
+        }
+    }
+}
+
+/// A command for the read loop while it does something else: `busy`.
+fn busy(s: &mut Session, c: Option<ToReader>) -> Result<(), Over> {
+    match c.ok_or(Over::LetGo)? {
+        ToReader::Run(id, ..) => s.last = Some(refused(id, BUSY)),
+        ToReader::Show(r) => s.last = Some(r),
+    }
+    s.publish();
+    Ok(())
 }
 
 /// Handles what GSX has said until now.
@@ -1115,6 +1360,15 @@ impl Redial {
 
 type Features = Option<(bool, bool)>;
 
+/// A task that ends with the runner.
+struct Background(JoinHandle<()>);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The current ticket's features, and whether it is a ticket not seen before;
 /// it is now. One look, so none can land in between.
 fn take_ticket(features: &mut watch::Receiver<Features>) -> (Features, bool) {
@@ -1160,6 +1414,17 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
     let bills = Arc::new(Mutex::new(Bills::default()));
     let hands = Arc::new(Mutex::new(Hands::new(t.gate_stands)));
     let restart: Arc<Mutex<Option<Instant>>> = Arc::default();
+    // The gate probes of this run, and their posts in the background: a post
+    // that fails never touches reading GSX.
+    let probes = Arc::new(Mutex::new(Probes::default()));
+    let (probe_out, probe_bodies) = mpsc::channel(gate_probe::MAX_PROBES);
+    let _poster = Background(tokio::spawn(gate_probe::post_all(
+        api.clone(),
+        cfg.credential.clone(),
+        probe_bodies,
+        probes.clone(),
+        t.probe_retry,
+    )));
     // The account the latch is of, and since when MSFS is away and lost.
     let mut latch_of: Option<String> = None;
     let mut away_since: Option<Instant> = None;
@@ -1254,6 +1519,9 @@ pub async fn run(mut cfg: GsxRunnerCfg, api: ApiClient, out: watch::Sender<Optio
                                     hands: hands.clone(),
                                     restart: restart.clone(),
                                     clock: cfg.clock.clone(),
+                                    probes: probes.clone(),
+                                    probe_out: probe_out.clone(),
+                                    probe_hold: t.probe_hold,
                                 };
                                 let session = Session::new(reading, running_tx);
                                 let task = tokio::spawn(read_loop(client, session, rx));
@@ -1585,6 +1853,8 @@ mod tests {
             post_backoff: Duration::from_millis(10),
             post_backoff_max: Duration::from_millis(40),
             gate_stands: Duration::ZERO,
+            probe_hold: Duration::from_millis(50),
+            probe_retry: Duration::from_millis(50),
         }
     }
 
@@ -2667,6 +2937,59 @@ mod tests {
             h.last_is("r1", true, None).await;
             h.features.send_replace(Some((true, false)));
             h.out.wait_for(Option::is_none).await.unwrap();
+        })
+        .await;
+    }
+
+    /// The read loop on its own: GSX's snapshot parked at H1 is already on
+    /// the socket and an EFB command already waits when the loop starts, so
+    /// the gate probe is due at the same time as the command.
+    #[tokio::test]
+    async fn a_command_that_waits_when_the_probe_is_due_goes_first() {
+        fixtures::limit(async {
+            let mut snap: Value = serde_json::from_str(&snapshot("Gate H1")).unwrap();
+            snap["menuShown"] = json!(false);
+            let script = vec![HELLO.to_string(), snap.to_string()];
+            let g = fake_gsx_answering(vec![(script, false)], Some((Duration::ZERO, true))).await;
+            fixtures::capture_log();
+            let (client, _) = GsxClient::connect(g.port).await.unwrap_or_else(|_| panic!("refused"));
+            // The snapshot is in the socket's buffer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (probe_out, mut bodies) = mpsc::channel(4);
+            // Held: a watch whose sender is gone ends the loop.
+            let (_extras, extras) = watch::channel(SimExtras::default());
+            let reading = Reading {
+                on_ground: watch::channel(None).1,
+                weight: watch::channel(Weight::default()).1,
+                extras,
+                out: watch::channel(None).0,
+                latch: Arc::default(),
+                waits: Arc::default(),
+                messages: Arc::default(),
+                bills: Arc::default(),
+                hands: Arc::new(Mutex::new(Hands::new(Duration::ZERO))),
+                restart: Arc::default(),
+                clock: Arc::new(crate::frame::now_ms),
+                probes: Arc::default(),
+                probe_out,
+                probe_hold: Duration::ZERO,
+            };
+            let s = Session::new(reading, watch::channel(true).0);
+            let (tx, rx) = mpsc::channel(READER_QUEUE);
+            tx.send(ToReader::Run("c1".into(), Cmd::Simbrief, Instant::now()))
+                .await
+                .unwrap();
+            let task = tokio::spawn(read_loop(client, s, rx));
+            let body = tokio::time::timeout(Duration::from_secs(5), bodies.recv()).await;
+            assert!(
+                body.is_ok_and(|b| b.is_some()),
+                "{:#?} {:?}",
+                fixtures::logged(),
+                sent(&g)
+            );
+            let verbs: Vec<Value> = sent(&g).iter().map(|c| c["verb"].clone()).collect();
+            assert_eq!(verbs, ["command.run", "gate.select"]);
+            task.abort();
         })
         .await;
     }

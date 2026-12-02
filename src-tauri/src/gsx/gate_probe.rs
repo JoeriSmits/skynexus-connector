@@ -73,6 +73,7 @@ pub const NO_GATE: &str = "GSX has no gate that can be reported";
 pub const MENU: &str = "GSX's menu is shown, or GSX does not say";
 pub const NOT_ON_LIST: &str = "the gate is not once on GSX's list";
 pub const NOT_PLANNED: &str = "the gate has nothing unique to ask by";
+pub const PROBED: &str = "the gate was probed already, or probing is over for this run";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -96,14 +97,16 @@ fn reportable_airport(a: &str) -> bool {
 }
 
 /// Whether GSX may be probed now, and for what; why not otherwise. Every
-/// condition but the time it held, how often it ran and that no EFB command
-/// runs (the read loop does one thing at a time). `hands_off`:
-/// [`super::hands::Hands::off`].
+/// condition but the time it held and that no EFB command runs (the read loop
+/// does one thing at a time). `hands_off`: [`super::hands::Hands::off`].
+/// `may`: whether this airport and gate may still be probed ([`Probes::may`]),
+/// asked before anything costly, so a gate probed already costs nothing.
 pub fn look(
     st: &GsxState,
     spot: &Spot,
     running: bool,
     hands_off: Option<&'static str>,
+    may: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Parked, &'static str> {
     if !running {
         return Err(NOT_RUNNING);
@@ -113,6 +116,9 @@ pub fn look(
     let gate = padded.trim();
     if clean(gate, GATE_MAX).as_deref() != Some(gate) {
         return Err(NO_GATE);
+    }
+    if !may(airport, gate) {
+        return Err(PROBED);
     }
     let p = st.parkings().iter().find(|p| p.is_called(gate)).ok_or(NOT_ON_LIST)?;
     let idle = !st.services().is_empty() && st.services().iter().all(|s| quiet(u64::from(s.state)));
@@ -402,7 +408,8 @@ async fn post_one(api: &ApiClient, credential: &str, body: &Value) -> Posted {
 
 /// Posts the probes' bodies one after the other with the credential of the
 /// moment, each once more after `retry` when that failed. A 404 or 503 stops
-/// probing for the rest of the run. Runs until `bodies` closes.
+/// probing for the rest of the run, and drops what waits to be posted. Runs
+/// until `bodies` closes.
 pub async fn post_all(
     api: ApiClient,
     credential: watch::Receiver<Option<String>>,
@@ -411,6 +418,10 @@ pub async fn post_all(
     retry: Duration,
 ) {
     while let Some(body) = bodies.recv().await {
+        // After a 404 or 503 what still waits is dropped too.
+        if lock(&probes).stopped() {
+            continue;
+        }
         for attempt in 0..2 {
             if attempt > 0 {
                 tokio::time::sleep(retry).await;
@@ -495,7 +506,23 @@ mod tests {
     }
 
     fn look_at(w: &World) -> Result<Parked, &'static str> {
-        look(&w.st, &w.spot, w.running, w.hands)
+        look(&w.st, &w.spot, w.running, w.hands, &|_: &str, _: &str| true)
+    }
+
+    #[test]
+    fn a_gate_already_probed_is_not_planned_again() {
+        let mut w = parked();
+        let mut twice = hd(" Stand 142");
+        twice["airport"]["parkings"][1]["uiGateName"] = json!("Stand 142 ");
+        put(&mut w, patch("/handlerData", twice));
+        let mut p = Probes::default();
+        let of = |w: &World, p: &Probes| look(&w.st, &w.spot, true, None, &|a: &str, g: &str| p.may(a, g));
+        assert_eq!(of(&w, &p), Err(NOT_PLANNED));
+        p.start("LPPT", "Stand 142");
+        assert_eq!(of(&w, &p), Err(PROBED), "before the list and the plan are looked at");
+        let mut p = Probes::default();
+        p.stop();
+        assert_eq!(of(&parked(), &p), Err(PROBED));
     }
 
     fn patch(path: &str, v: Value) -> Value {
@@ -902,8 +929,8 @@ mod tests {
         let off = ResponseTemplate::new(503).set_body_json(json!({"error":"disabled"}));
         let down = ResponseTemplate::new(503).set_body_json(json!({"error":"unavailable"}));
         for r in [ResponseTemplate::new(404), off, down, ResponseTemplate::new(503)] {
-            let (got, stopped) = post_to(vec![r], 1).await;
-            assert_eq!((got.len(), stopped), (1, true));
+            let (got, stopped) = post_to(vec![r], 3).await;
+            assert_eq!((got.len(), stopped), (1, true), "what still waits is dropped too");
         }
     }
 

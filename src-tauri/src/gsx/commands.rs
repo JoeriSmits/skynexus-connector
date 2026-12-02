@@ -69,7 +69,7 @@ const ABSENT: &str = "absent";
 const NOT_UNIQUE: &str = "not unique";
 /// The most of a value, and of the gate in a result, that goes in the log.
 pub const LOG_VALUE: usize = 80;
-const LOG_GATE: usize = 300;
+pub const LOG_GATE: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {

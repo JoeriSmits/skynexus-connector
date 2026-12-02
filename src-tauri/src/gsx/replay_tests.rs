@@ -3142,11 +3142,14 @@ async fn an_ok_stops_the_probe_at_once_and_says_so() {
     assert_eq!(posted[0]["found"], Value::Null);
     assert_eq!(r.commands().len(), 1);
     let lines = r.probe_lines();
+    let ok = lines
+        .iter()
+        .find(|l| l.contains("GSX answered ok"))
+        .expect("the ok in the log");
+    assert!(ok.contains("prepared a gate"), "{ok}");
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("GSX answered ok") && l.contains("prepared a gate")),
-        "{lines:#?}"
+        ok.contains(r#"GSX took {"gate":"H1","uiName":"H-Pier | Gate H1 "}"#),
+        "{ok}"
     );
     assert_eq!(r.block().get("last"), None);
 }
@@ -3184,4 +3187,39 @@ async fn a_hello_forgets_what_gsx_said_of_the_aircraft_and_its_menu() {
         .await;
     r.pass(21).await;
     r.probes_posted(1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_efb_command_that_waits_when_the_probe_is_due_runs_first() {
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![]).await;
+    r.pass(19).await;
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    advance(Duration::from_millis(1_500)).await;
+    r.settle().await;
+    r.last_is("c1", true, None).await;
+    assert_eq!(r.commands()[0]["verb"], "command.run", "{:?}", r.commands());
+    // The probe comes after it, 20 s later.
+    r.brain.lock().unwrap().answers = VecDeque::from([already_parked()]);
+    r.pass(21).await;
+    r.probes_posted(1).await;
+    let verbs: Vec<Value> = r.commands().iter().map(|c| c["verb"].clone()).collect();
+    assert_eq!(verbs, ["command.run", "gate.select"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_efb_command_between_two_tries_ends_the_probe_and_runs() {
+    let mut r = probe_rig(ResponseTemplate::new(204), vec![not_found()]).await;
+    r.pass(20).await;
+    r.until("the first try", |r| r.commands().len() == 1).await;
+    r.cmd("c1", "gsx.simbrief", json!({})).await;
+    r.last_is("c1", true, None).await;
+    let verbs: Vec<Value> = r.commands().iter().map(|c| c["verb"].clone()).collect();
+    assert_eq!(verbs, ["gate.select", "command.run"]);
+    let posted = r.probes_posted(1).await;
+    assert_eq!(posted[0]["tries"].as_array().unwrap().len(), 1);
+    let lines = r.probe_lines();
+    assert!(lines[0].ends_with("stopped: an EFB command came"), "{}", lines[0]);
+    // Not again for this gate.
+    r.pass(30).await;
+    assert_eq!(r.commands().len(), 2);
 }

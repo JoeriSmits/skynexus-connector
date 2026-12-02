@@ -14,8 +14,9 @@
 //! only when it did not find the one before (`not_found`): `uiGateName` as
 //! GSX has it (padded) and trimmed, `uiName` the same two ways, `bglName` or,
 //! when GSX does not say one, that of the airport's profile ([`BglList`]),
-//! `number`, and a BGL name derived from `uiGateName` ([`Spaced`]) when the
-//! profile says nothing of the gate and does not have that name already. An
+//! `number`, a BGL name derived from `uiGateName` ([`Spaced`]) when the
+//! profile says nothing of the gate and does not have that name already, and
+//! last the digits of `uiGateName` as a number. An
 //! identifier that GSX could take for another parking too is
 //! left out. GSX's own codes are passed on: `not_found`, `ambiguous`,
 //! `already_parked`, `already_selected`, `services_active`,
@@ -54,6 +55,9 @@ pub const WRONG_GATE: &str = "wrong_gate";
 const BGL_DERIVED: &str = "bglName from uiGateName";
 /// The field of a BGL name that the airport's profile says ([`BglList`]).
 const BGL_LISTED: &str = "bglName from customizedParkings";
+/// The number in `uiGateName`, sent as a number: GSX knows a parking by its
+/// number when it does not say it (seen at LPPT: `number` null, 116 found).
+const DIGITS: &str = "the digits of uiGateName";
 const RELOAD_SIMBRIEF: &str = "RELOAD_SIMBRIEF";
 /// GSX's code for a gate it does not know by that name.
 pub const NOT_FOUND: &str = "not_found";
@@ -249,6 +253,16 @@ pub fn plan(gate: &str, shown: Option<&[String]>, all: &[Parking], bgl: &BglList
     if !out.tries.iter().any(|t| t.field == BGL_DERIVED) {
         out.unused.push((BGL_DERIVED, none));
     }
+    // Last, and only where GSX says neither its BGL name nor its number: GSX
+    // may also take a number for a parking that is not named by it.
+    // Said in the log only when there are such digits.
+    let says = p.bgl.is_some() || p.number.is_some_and(|n| n != 0);
+    match p.gate_name.as_deref().and_then(digits_in) {
+        Some(_) if says => {}
+        Some(n) if others.iter().any(|q| may_have_number(q, n)) => out.unused.push((DIGITS, NOT_UNIQUE)),
+        Some(n) => out.add(DIGITS, json!(n)),
+        None => {}
+    }
     if out.tries.is_empty() {
         return Err(AMBIGUOUS);
     }
@@ -333,6 +347,19 @@ pub fn answers_to(p: &Parking, v: &str, tail: bool) -> bool {
 /// Whether the text `v` is only digits, and those may be the number of `p`.
 pub fn digits_mean(p: &Parking, v: &str) -> bool {
     v.trim().parse().is_ok_and(|n| may_have_number(p, n))
+}
+
+/// The number of a gate name that has one word of digits and no other digit
+/// ("Stand 142"), not 0. Not of "Gate K35": a profile may give its letter
+/// another number ([`super::bgl`]), and of those there is a BGL name to try.
+fn digits_in(name: &str) -> Option<u32> {
+    let mut with = name
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()));
+    match (with.next(), with.next()) {
+        (Some(w), None) if w.chars().all(|c| c.is_ascii_digit()) => w.parse().ok().filter(|n| *n != 0),
+        _ => None,
+    }
 }
 
 /// Whether `p` has the number `n`, or does not say its number and has `n` in
@@ -458,7 +485,7 @@ fn judge(result: &Value, asked: &str) -> Judged {
     let (ui_gate, ui, short) = (name("uiGateName"), name("uiName"), name("gate"));
     let tail = |n: &str, t: &str, sep: &str| n.strip_suffix(t).is_some_and(|rest| rest.ends_with(sep));
     let full = [ui_gate, ui, short].contains(&Some(asked))
-        || ui.is_some_and(|n| tail(n, asked, " | ") || tail(n, asked, "   "));
+        || ui.is_some_and(|n| tail(n, asked, "| ") || tail(n, asked, "   "));
     let by_short = ui_gate.is_none() && ui.is_none() && short.is_some_and(|n| tail(asked, n, " "));
     match (ui_gate, ui, short) {
         (None, None, None) => Judged::Unknown,
@@ -568,7 +595,10 @@ mod tests {
     #[test]
     fn only_a_gate_on_the_list_is_selected() {
         let list = json!([{"uiGateName":"D 7"},{"uiGateName":"D 8"}]);
-        assert_eq!(asks("D 8", list.clone()), Ok(vec![("uiGateName", json!("D 8"))]));
+        assert_eq!(
+            asks("D 8", list.clone()),
+            Ok(vec![("uiGateName", json!("D 8")), (DIGITS, json!(8))])
+        );
         for g in ["d 8", "D8", "D 8 ", "Gate 14"] {
             assert_eq!(asks(g, list.clone()), Err(UNKNOWN_GATE), "{g}");
         }
@@ -605,10 +635,13 @@ mod tests {
         let same = json!([{"uiGateName":"Gate 16","uiName":"Gate 16","bglName":"Gate 16"}]);
         assert_eq!(asks("Gate 16", same), Ok(vec![("uiGateName", json!("Gate 16"))]));
         let eham = json!([{"uiGateName":" Gate 16 ","uiName":null}]);
-        assert_eq!(asks("Gate 16", eham).unwrap().len(), 2);
-        // GSX may take a number of 0 for none.
+        assert_eq!(asks("Gate 16", eham).unwrap().len(), 3);
+        // GSX may take a number of 0 for none: then its digits are sent instead.
         let zero = json!([{"uiGateName":"Gate 16","number":0}]);
-        assert_eq!(asks("Gate 16", zero).unwrap().len(), 1);
+        assert_eq!(
+            asks("Gate 16", zero),
+            Ok(vec![("uiGateName", json!("Gate 16")), (DIGITS, json!(16))])
+        );
     }
 
     /// The fields GSX is asked by for "Gate 16" next to this other parking.
@@ -696,9 +729,56 @@ mod tests {
         // Without a digit at its end a number 0 is put behind it, too.
         let list = json!([{"uiGateName":"Gate 0"},{"uiGateName":"x","bglName":"Gate","number":0}]);
         assert_eq!(asks("Gate 0", list), Err(AMBIGUOUS));
-        // Its last digit is not its number: GSX may put it behind it.
+        // Its last digit is not its number: GSX may put it behind it. Only
+        // 111 itself, a number no other parking has, is left.
         let list = json!([{"uiGateName":"Gate 111"},{"uiGateName":"x","bglName":"Gate 11","number":1}]);
-        assert_eq!(asks("Gate 111", list), Err(AMBIGUOUS));
+        assert_eq!(asks("Gate 111", list), Ok(vec![(DIGITS, json!(111))]));
+    }
+
+    #[test]
+    fn the_digits_of_a_gate_go_out_as_its_number_last_when_no_other_parking_may_have_it() {
+        // LPPT as Ramon has it: no BGL name nor number, an area glued to the name.
+        let stand = |n: u32| json!({"uiGateName":format!(" Stand {n}"),"uiName":format!("Apron 14| Stand {n}")});
+        let lppt = json!([stand(141), stand(142), stand(143)]);
+        let got = asks("Stand 142", lppt).unwrap();
+        assert_eq!(got.last(), Some(&(DIGITS, json!(142))));
+        assert_eq!(got.iter().filter(|(f, _)| *f == DIGITS).count(), 1);
+        // Not where another parking may have that number, by its own or in a name.
+        for o in [
+            json!({"uiGateName":"Remote","number":142}),
+            json!({"uiGateName":"Stand 142A"}),
+            json!({"uiGateName":"Cargo 0142"}),
+        ] {
+            let got = asks("Stand 142", json!([stand(142), o.clone()])).unwrap();
+            assert!(got.iter().all(|(f, _)| *f != DIGITS), "{o}");
+        }
+        // Nor of a name with no digits, two runs of them, or 0.
+        for g in [
+            "Remote",
+            "Stand 1 West 2",
+            "Stand 0",
+            "Gate K35",
+            "Gate 4A",
+            "T1|Gate 4",
+        ] {
+            let got = asks(g, json!([{"uiGateName":g}])).unwrap();
+            assert!(got.iter().all(|(f, _)| *f != DIGITS), "{g}");
+        }
+        // Not where GSX says its number or BGL name, a number of 0 being none.
+        let said = asks("Gate 16", json!([{"uiGateName":"Gate 16","number":16}])).unwrap();
+        assert_eq!(said, [("uiGateName", json!("Gate 16")), ("number", json!(16))]);
+        let named = asks("Gate 16", json!([{"uiGateName":"Gate 16","bglName":"Parking 7"}])).unwrap();
+        assert!(named.iter().all(|(f, _)| *f != DIGITS));
+        let zero = asks("Gate 16", json!([{"uiGateName":"Gate 16","number":0}])).unwrap();
+        assert_eq!(zero.last(), Some(&(DIGITS, json!(16))));
+        // Why it is not used goes in the log.
+        let all = gates(json!([stand(142), {"uiGateName":"Remote","number":142}]));
+        let p = plan("Stand 142", Some(&shown(&all)), &all, &BglList::default()).unwrap();
+        assert!(
+            p.unused_text().contains("; the digits of uiGateName not unique"),
+            "{}",
+            p.unused_text()
+        );
     }
 
     #[test]
@@ -1010,11 +1090,12 @@ mod tests {
             json!({"10":{"3":["AlternativeStopPositions"]}}),
         ] {
             for gate in ["Gate 3", "Gate 4", "Gate 4A"] {
-                assert_eq!(
-                    tried_by(gate, &list, &profile),
-                    ["uiGateName", "uiName"],
-                    "{gate} {profile}"
-                );
+                // Of "Gate 4" the 4 is also "Gate 4A"'s.
+                let want: &[&str] = match gate {
+                    "Gate 3" => &["uiGateName", "uiName", DIGITS],
+                    _ => &["uiGateName", "uiName"],
+                };
+                assert_eq!(tried_by(gate, &list, &profile), want, "{gate} {profile}");
             }
         }
         // A letter the sim has, in its own name: the gate itself.
@@ -1255,6 +1336,14 @@ mod tests {
             };
             asked += 1;
             for t in plan.tries.into_iter().filter(|t| t.field != BGL_DERIVED) {
+                if t.field == DIGITS {
+                    let n = t.value.as_u64().unwrap() as u32;
+                    assert!(
+                        !all.iter().any(|q| !std::ptr::eq(q, p) && may_have_number(q, n)),
+                        "{t:?}"
+                    );
+                    continue;
+                }
                 let v = t.value.as_str().unwrap().trim().to_string();
                 let has = |q: &&Parking| {
                     [&q.gate_name, &q.name]
@@ -1377,6 +1466,8 @@ mod tests {
         for g in same {
             assert_eq!(judge(&took(g.clone()), " Gate H1 "), Judged::Same, "{g}");
         }
+        let glued = json!({"uiName":"Apron 14| Stand 142"});
+        assert_eq!(judge(&took(glued), " Stand 142"), Judged::Same);
         let other = [
             json!({"uiName":"H-Pier | Gate H2 ","gate":"H2"}),
             json!({"uiName":"H-Pier | Gate H12 "}),

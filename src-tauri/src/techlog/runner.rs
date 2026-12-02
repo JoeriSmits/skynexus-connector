@@ -230,7 +230,7 @@ pub async fn run(
             last_code = Some(code.clone());
         }
         let snap = match (&code, &state) {
-            (Code::Ok, Some(s)) => version
+            (Code::Ok, Some((s, _extras))) => version
                 .as_deref()
                 .and_then(|v| snapshot::build(s, v, chrono::Utc::now())),
             _ => None,

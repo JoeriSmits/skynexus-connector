@@ -366,13 +366,14 @@ fn digits_in(name: &str) -> Option<u32> {
 /// one of its names (the area before the name does not count).
 pub fn may_have_number(p: &Parking, n: u32) -> bool {
     let named = |t: &String| {
-        let name = t.rsplit(" | ").next().unwrap_or(t);
+        let name = t.rsplit('|').next().unwrap_or(t);
         let mut runs = name.split(|c: char| !c.is_ascii_digit());
         runs.any(|run| run.parse() == Ok(n))
     };
+    // A number of 0 is none.
     match p.number {
-        Some(other) => other == n,
-        None => [&p.gate_name, &p.name, &p.bgl].into_iter().flatten().any(named),
+        Some(other) if other != 0 => other == n,
+        _ => [&p.gate_name, &p.name, &p.bgl].into_iter().flatten().any(named),
     }
 }
 
@@ -752,6 +753,11 @@ mod tests {
             let got = asks("Stand 142", json!([stand(142), o.clone()])).unwrap();
             assert!(got.iter().all(|(f, _)| *f != DIGITS), "{o}");
         }
+        // A number of 0 is none: the name says it. An area glued to the name is no part of it.
+        let zero = asks("Stand 142", json!([stand(142), {"uiGateName":"Gate 142","number":0}])).unwrap();
+        assert!(zero.iter().all(|(f, _)| *f != DIGITS));
+        let area = asks("Stand 14", json!([{"uiGateName":"Stand 14"}, stand(141)])).unwrap();
+        assert_eq!(area.last(), Some(&(DIGITS, json!(14))));
         // Nor of a name with no digits, two runs of them, or 0.
         for g in [
             "Remote",

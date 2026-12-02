@@ -289,6 +289,11 @@ pub fn parse_extras(body: &str) -> Extras {
 
     if let Some(defects) = root.get("defects").and_then(|d| d.as_array()) {
         for d in defects {
+            // Rectified defects are left out of the snapshot, so a broken
+            // field on one must not raise a soft name.
+            if d.get("rectifiedUtc").is_some_and(|r| !r.is_null()) {
+                continue;
+            }
             // Items without an id are skipped: parse_state already requires ids.
             let Some(id) = d.get("id").and_then(|i| i.as_i64()) else {
                 continue;
@@ -428,6 +433,28 @@ pub(crate) mod tests {
         assert!(e.checks.is_none());
         assert!(e.aircraft.is_some());
         assert_eq!(e.soft, ["checks", "items[].report"]);
+    }
+
+    #[test]
+    fn a_broken_field_on_a_rectified_defect_is_not_soft() {
+        let body = edit("state-fenix-go-mel.json", |v| {
+            let d = &mut v["defects"][0];
+            d["rectifiedUtc"] = serde_json::json!("2026-11-26T09:00:00+00:00");
+            d["fixHours"] = serde_json::json!("soon");
+        });
+        let e = parse_extras(&body);
+        assert!(e.soft.is_empty(), "{:?}", e.soft);
+        assert!(!e.items.contains_key(&v_id(&body)));
+        // The same break on an open defect is soft.
+        let body = edit("state-fenix-go-mel.json", |v| {
+            v["defects"][0]["fixHours"] = serde_json::json!("soon");
+        });
+        assert_eq!(parse_extras(&body).soft, ["items[].fixHours"]);
+    }
+
+    fn v_id(body: &str) -> i64 {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["defects"][0]["id"].as_i64().unwrap()
     }
 
     #[test]

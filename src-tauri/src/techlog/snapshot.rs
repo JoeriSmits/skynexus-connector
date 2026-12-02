@@ -620,6 +620,56 @@ mod tests {
         want_item.sort_unstable();
         assert_eq!(item_keys, want_item);
         assert!(item["position"].is_null());
+
+        // Nested blocks, from the fixture that fills every one of them.
+        let (state, extras) = go_mel_with_extras();
+        let v = serde_json::to_value(build(&state, &extras, "2.1.2", at(0)).unwrap()).unwrap();
+        let sorted = |o: &serde_json::Value, mut want: Vec<&str>| {
+            let mut got: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want);
+        };
+        sorted(
+            &v["aircraft"],
+            vec![
+                "ageYears",
+                "flightHours",
+                "cycles",
+                "landings",
+                "apuHours",
+                "apuStarts",
+                "engines",
+                "llpCycles",
+                "airframeFuelPct",
+                "apuFuelPct",
+                "lastFlightId",
+                "lastTakeoff",
+                "lastFlightParts",
+                "systemsFhPerFailure",
+            ],
+        );
+        sorted(
+            &v["aircraft"]["engines"][0],
+            vec!["cyclesSinceShop", "cycles", "egtMarginC", "fodSuspected", "fuelPct"],
+        );
+        sorted(&v["aircraft"]["lastFlightParts"][0], vec!["item", "pct"]);
+        sorted(
+            &v["checks"][0],
+            vec![
+                "key",
+                "name",
+                "lastDoneUtc",
+                "dueUtc",
+                "dueFh",
+                "dueFc",
+                "intervalDays",
+                "intervalFh",
+                "intervalFc",
+                "overdue",
+            ],
+        );
+        sorted(&v["items"][0]["report"], vec!["reporter", "phase", "pattern", "action"]);
     }
 
     fn go_mel_with_extras() -> (State, Extras) {

@@ -124,6 +124,30 @@ fn checked_version(code: Code, version: Option<String>) -> (Code, Option<String>
     }
 }
 
+/// Remembers the last (TechLog version, soft set) so the run log gets one
+/// warning per change, not one per read.
+#[derive(Default)]
+struct DriftLog {
+    last: Option<(Option<String>, Vec<String>)>,
+}
+
+impl DriftLog {
+    /// True when `soft` is non-empty and differs, as a set, from the last
+    /// call's or the TechLog version changed.
+    fn changed(&mut self, version: Option<&str>, soft: &[String]) -> bool {
+        let mut names = soft.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        let key = (version.map(str::to_string), names);
+        if self.last.as_ref() == Some(&key) {
+            return false;
+        }
+        let warn = !key.1.is_empty();
+        self.last = Some(key);
+        warn
+    }
+}
+
 /// The `health` object. Optional keys are left out, never sent as null.
 ///
 /// `soft` names the blocks or item fields read as null because TechLog's
@@ -249,6 +273,7 @@ pub async fn run(
     let timing = cfg.timing;
     let mut tracker = Tracker::default();
     let mut last_code: Option<Code> = None;
+    let mut drift = DriftLog::default();
     // The credential SkyNexus refused with 401; skip it until it changes.
     let mut refused: Option<String> = None;
     // 503 `disabled`: wait for the next ticket.
@@ -284,6 +309,15 @@ pub async fn run(
         if last_code.as_ref() != Some(&code) {
             log::info!("techlog: {}", describe(&code));
             last_code = Some(code.clone());
+        }
+        if let Some((_, extras)) = &state {
+            if drift.changed(version.as_deref(), &extras.soft) {
+                log::warn!(
+                    "techlog: TechLog {} has a changed shape; read as empty: {}",
+                    version.as_deref().unwrap_or("?"),
+                    extras.soft.join(", ")
+                );
+            }
         }
         let snap = match (&code, &state) {
             (Code::Ok, Some((s, extras))) => version
@@ -915,8 +949,8 @@ mod tests {
     fn extras_drop_in_order() {
         let health = health(&Code::Ok, Some("2.1.2"), &[]);
         let snap = loaded_snapshot(60, 20, 20);
-        // One byte of report gone is enough: shrink the cap check by trimming
-        // the snapshot until only the report step is needed.
+        // The fixture is sized so that dropping only the reports brings the
+        // body under the cap: the first step must be enough, nothing else goes.
         let mut no_report = snap.clone();
         no_report.items.iter_mut().for_each(|i| i.report = None);
         let need = size(&json!({ "health": health, "snapshot": no_report }));
@@ -951,6 +985,22 @@ mod tests {
         assert!(items.len() < 60);
         assert!(items.iter().all(|i| i["report"].is_null() && i["maint"].is_null()));
         assert_eq!(hash.as_deref(), s["hash"].as_str());
+    }
+
+    #[test]
+    fn drift_is_logged_once_per_change() {
+        let mut d = DriftLog::default();
+        let a = vec!["checks".to_string()];
+        let ab = vec!["checks".to_string(), "aircraft".to_string()];
+        let ba = vec!["aircraft".to_string(), "checks".to_string()];
+        assert!(!d.changed(Some("2.1.2"), &[]), "no drift, no warning");
+        assert!(d.changed(Some("2.1.2"), &a));
+        assert!(!d.changed(Some("2.1.2"), &a), "same read again");
+        assert!(d.changed(Some("2.1.2"), &ab), "set changed");
+        assert!(!d.changed(Some("2.1.2"), &ba), "order does not matter");
+        assert!(d.changed(Some("2.1.3"), &ba), "new TechLog version");
+        assert!(!d.changed(Some("2.1.3"), &[]), "recovery is silent");
+        assert!(d.changed(Some("2.1.3"), &a), "drift after recovery warns again");
     }
 
     #[test]

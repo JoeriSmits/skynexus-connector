@@ -1,12 +1,12 @@
-//! Is GSX Pro on this PC, running, and does it speak the Remote API v2?
+//! Is GSX Pro on this PC, running, and does it speak the Remote API?
 //! One code answers that, for the SkyNexus tray and the EFB.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// The lowest Remote API protocol we speak.
-pub const MIN_PROTOCOL: u32 = 2;
+/// The lowest wire protocol we speak: what GSX's Remote API says in `hello`.
+pub const MIN_PROTOCOL: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GsxCode {
@@ -29,8 +29,9 @@ pub enum Hello {
     Refused,
     Valid {
         protocol: u32,
-        engine: String,
         auth_required: bool,
+        /// The port answers before GSX itself runs.
+        gsx_running: bool,
     },
     /// Connected, but not a hello we understand.
     Invalid,
@@ -39,9 +40,9 @@ pub enum Hello {
 /// `installed`: the add-ons ini or the registry root exists. `couatl` is
 /// `L:FSDT_GSX_COUATL_STARTED`, None when unreadable (not MSFS, or the
 /// L:var definition was refused). The socket is always asked: a valid hello
-/// wins over the L:var, which can read 0 while GSX runs. The L:var only
-/// tells a GSX that is not up yet (`NOT_RUNNING`) from one up without the
-/// Remote API (`NO_API`).
+/// wins over the L:var, which can read 0 while GSX runs, and says itself
+/// whether GSX runs. The L:var only tells a GSX that is not up yet
+/// (`NOT_RUNNING`) from one up without the Remote API (`NO_API`).
 pub fn classify(installed: bool, couatl: Option<bool>, hello: Hello) -> GsxCode {
     if !installed {
         return GsxCode::NotInstalled;
@@ -51,10 +52,26 @@ pub fn classify(installed: bool, couatl: Option<bool>, hello: Hello) -> GsxCode 
         Hello::Invalid if couatl == Some(false) => GsxCode::NotRunning,
         Hello::Refused | Hello::Invalid => GsxCode::NoApi,
         Hello::Valid { protocol, .. } if protocol < MIN_PROTOCOL => GsxCode::NoApi,
+        Hello::Valid { gsx_running: false, .. } => GsxCode::NotRunning,
         Hello::Valid {
             auth_required: true, ..
         } => GsxCode::Auth,
         Hello::Valid { .. } => GsxCode::Ok,
+    }
+}
+
+impl Hello {
+    /// `Some(gsx_running)` for a GSX that can be read: a protocol we speak,
+    /// and no code asked for. None for anything else.
+    pub fn open(&self) -> Option<bool> {
+        match self {
+            Hello::Valid {
+                protocol,
+                auth_required: false,
+                gsx_running,
+            } if *protocol >= MIN_PROTOCOL => Some(*gsx_running),
+            _ => None,
+        }
     }
 }
 
@@ -145,22 +162,30 @@ mod tests {
     fn valid(protocol: u32, auth_required: bool) -> Hello {
         Hello::Valid {
             protocol,
-            engine: "couatl".into(),
             auth_required,
+            gsx_running: true,
+        }
+    }
+
+    fn idle(protocol: u32, auth_required: bool) -> Hello {
+        Hello::Valid {
+            protocol,
+            auth_required,
+            gsx_running: false,
         }
     }
 
     #[test]
     fn not_installed_beats_everything() {
-        let c = classify(false, Some(true), valid(2, false));
+        let c = classify(false, Some(true), valid(1, false));
         assert_eq!(c, GsxCode::NotInstalled);
     }
 
     #[test]
     fn a_valid_hello_wins_over_couatl_reading_zero() {
-        let c = classify(true, Some(false), valid(2, false));
+        let c = classify(true, Some(false), valid(1, false));
         assert_eq!(c, GsxCode::Ok);
-        let c = classify(true, Some(false), valid(2, true));
+        let c = classify(true, Some(false), valid(1, true));
         assert_eq!(c, GsxCode::Auth);
     }
 
@@ -181,23 +206,47 @@ mod tests {
     }
 
     #[test]
-    fn protocol_one_is_no_api() {
-        let c = classify(true, Some(true), valid(1, false));
-        assert_eq!(c, GsxCode::NoApi);
+    fn protocol_zero_is_no_api() {
+        for hello in [valid(0, false), idle(0, false)] {
+            assert_eq!(classify(true, Some(true), hello), GsxCode::NoApi);
+        }
     }
 
     #[test]
     fn auth_required_is_auth() {
-        let c = classify(true, Some(true), valid(2, true));
+        let c = classify(true, Some(true), valid(1, true));
         assert_eq!(c, GsxCode::Auth);
     }
 
     #[test]
-    fn protocol_two_is_ok() {
-        let c = classify(true, Some(true), valid(2, false));
-        assert_eq!(c, GsxCode::Ok);
-        let c = classify(true, Some(true), valid(3, false));
-        assert_eq!(c, GsxCode::Ok);
+    fn protocol_one_and_up_is_ok() {
+        for p in [1, 2, 3] {
+            assert_eq!(classify(true, Some(true), valid(p, false)), GsxCode::Ok, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_port_that_answers_before_gsx_runs_is_not_running() {
+        for couatl in [None, Some(false), Some(true)] {
+            assert_eq!(classify(true, couatl, idle(1, false)), GsxCode::NotRunning);
+            assert_eq!(classify(true, couatl, idle(1, true)), GsxCode::NotRunning);
+        }
+    }
+
+    #[test]
+    fn only_an_open_hello_we_speak_can_be_read() {
+        assert_eq!(valid(1, false).open(), Some(true));
+        assert_eq!(idle(1, false).open(), Some(false));
+        let shut = [
+            valid(0, false),
+            valid(1, true),
+            idle(1, true),
+            Hello::Refused,
+            Hello::Invalid,
+        ];
+        for hello in shut {
+            assert_eq!(hello.open(), None, "{hello:?}");
+        }
     }
 
     #[test]
@@ -208,7 +257,7 @@ mod tests {
 
     #[test]
     fn unreadable_couatl_still_trusts_a_valid_hello() {
-        let c = classify(true, None, valid(2, false));
+        let c = classify(true, None, valid(1, false));
         assert_eq!(c, GsxCode::Ok);
     }
 

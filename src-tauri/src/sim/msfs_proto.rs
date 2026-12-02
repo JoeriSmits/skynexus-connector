@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::rate::RateMode;
+use super::SimExtras;
 use crate::frame::units::LB_TO_KG;
 use crate::frame::{infer_on_ground, valid_position, Own, Traffic};
 
@@ -121,6 +122,10 @@ pub const DEF_TITLE: u32 = 3;
 pub const REQ_TITLE: u32 = 5;
 pub const DEF_GSX: u32 = 4;
 pub const REQ_GSX: u32 = 6;
+pub const DEF_WEIGHT: u32 = 5;
+pub const REQ_WEIGHT: u32 = 7;
+pub const DEF_DEICING: u32 = 6;
+pub const REQ_DEICING: u32 = 8;
 
 /// Traffic radius in metres (the API maximum is 200 000).
 pub const TRAFFIC_RADIUS_M: u32 = 80_000;
@@ -205,28 +210,64 @@ pub fn decode_title(d: &[u8]) -> Option<String> {
 
 /// GSX Pro's L:vars, in a definition of their own so that a failure here
 /// never touches own-ship reading: couatl started, passengers boarding in
-/// total, passengers. L:vars are added by name with the `L:` prefix (SU12+).
-pub const GSX_DATUMS: [Datum; 3] = [
+/// total, passengers, cargo boarding percent. L:vars are added by name with
+/// the `L:` prefix (SU12+).
+pub const GSX_DATUMS: [Datum; 4] = [
     f64d("L:FSDT_GSX_COUATL_STARTED", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS_BOARDING_TOTAL", "number", 0.0),
     f64d("L:FSDT_GSX_NUMPASSENGERS", "number", 0.0),
+    f64d("L:FSDT_GSX_BOARDING_CARGO_PERCENT", "number", 0.0),
 ];
-pub const GSX_DATA_LEN: usize = 3 * 8;
+pub const GSX_DATA_LEN: usize = GSX_DATUMS.len() * 8;
 
-/// A GSX L:var block as (couatl started, pax boarding total, pax). Counts
-/// are rounded and clamped; NaN or negative reads as 0.
-pub fn decode_gsx(d: &[u8]) -> Option<(bool, u32, u32)> {
+/// A GSX L:var block. Counts are rounded and clamped, the percentage to
+/// 100; NaN or negative reads as 0. All None when the block is too short.
+pub fn decode_gsx(d: &[u8]) -> SimExtras {
     if d.len() < GSX_DATA_LEN {
-        return None;
+        return SimExtras::default();
     }
-    let count = |v: f64| {
-        if v.is_finite() && v > 0.0 {
+    let count = |off: usize| {
+        let v = f64_at(d, off)?;
+        Some(if v.is_finite() && v > 0.0 {
             v.round().min(u32::MAX as f64) as u32
         } else {
             0
-        }
+        })
     };
-    Some((f64_at(d, 0)? >= 0.5, count(f64_at(d, 8)?), count(f64_at(d, 16)?)))
+    SimExtras {
+        couatl_started: f64_at(d, 0).map(|v| v >= 0.5),
+        pax_board: count(8),
+        pax_total: count(16),
+        cargo_pct: count(24).map(|p| p.min(100) as u8),
+        // Comes on its own ([`decode_deicing`]).
+        deicing_type: None,
+    }
+}
+
+/// The de-icing fluid, in a definition of its own: a sim drops a datum it
+/// refuses from the block, and with this one behind the four above a block
+/// without one of those would have their size.
+pub const DEICING_DATUMS: [Datum; 1] = [f64d("L:FSDT_GSX_DEICING_TYPE", "number", 0.0)];
+pub const DEICING_DATA_LEN: usize = 8;
+
+/// The fluid from a de-icing block, 1 to 4; None for anything else.
+pub fn decode_deicing(d: &[u8]) -> Option<u8> {
+    let v = f64_at(d, 0)?.round();
+    (1.0..=4.0).contains(&v).then_some(v as u8)
+}
+
+/// The weight of the whole aircraft, in a definition of its own: the blocks
+/// above stay as they are, and a sim that refuses it costs nothing else.
+pub const WEIGHT_DATUMS: [Datum; 1] = [f64d("TOTAL WEIGHT", "pounds", 0.0)];
+pub const WEIGHT_DATA_LEN: usize = 8;
+
+/// Seconds between the answers of the slow requests (GSX's L:vars, the
+/// weight), as SimConnect's interval: this many are left out in between.
+pub const SLOW_INTERVAL: u32 = 4;
+
+/// A weight block in kilograms.
+pub fn decode_weight(d: &[u8]) -> Option<f64> {
+    f64_at(d, 0).map(|lb| lb * LB_TO_KG).filter(|kg| kg.is_finite())
 }
 
 fn u32_at(b: &[u8], off: usize) -> Option<u32> {
@@ -322,6 +363,8 @@ pub fn decode_own(d: &[u8]) -> Option<Own> {
         vs_fpm: v(6)?,
         on_ground: v(7)? >= 0.5,
         fuel_kg: Some(v(9)? * LB_TO_KG),
+        // Comes on its own ([`decode_weight`]).
+        gw_kg: None,
         callsign: str_at(d, 10 * 8, 32),
         tl: None,
     })
@@ -433,12 +476,96 @@ pub(crate) mod tests {
 
     #[test]
     fn gsx_block_decodes_and_clamps() {
-        let mut d = Vec::new();
-        for v in [1.0f64, 12.4, -3.0] {
-            d.extend_from_slice(&v.to_le_bytes());
+        let bytes = |vals: [f64; 4]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let want = |started, board, total, pct| SimExtras {
+            couatl_started: Some(started),
+            pax_board: Some(board),
+            pax_total: Some(total),
+            cargo_pct: Some(pct),
+            deicing_type: None,
+        };
+        let d = bytes([1.0, 12.4, -3.0, 34.6]);
+        assert_eq!(decode_gsx(&d), want(true, 12, 0, 35));
+        assert_eq!(
+            decode_gsx(&bytes([0.0, 1.0, 2.0, 250.0])),
+            want(false, 1, 2, 100),
+            "at most 100"
+        );
+        assert_eq!(
+            decode_gsx(&bytes([0.0, f64::NAN, f64::INFINITY, f64::NAN])),
+            want(false, 0, 0, 0)
+        );
+        assert_eq!(decode_gsx(&d[..24]), SimExtras::default(), "too short");
+        // One of the four refused: the block is short, and none of it is read.
+        assert_eq!(
+            decode_gsx(&bytes([1.0, 2.0, 3.0, 4.0])[..GSX_DATA_LEN - 8]),
+            SimExtras::default()
+        );
+        let names: Vec<&str> = GSX_DATUMS.iter().map(|d| d.name).collect();
+        assert!(!names.contains(&DEICING_DATUMS[0].name), "it would fill the gap");
+    }
+
+    #[test]
+    fn the_fluid_is_1_to_4_and_an_l_var_nobody_set_is_none() {
+        for (v, fluid) in [
+            (0.0, None),
+            (0.4, None),
+            (1.0, Some(1)),
+            (2.0, Some(2)),
+            (3.0, Some(3)),
+            (4.0, Some(4)),
+            (5.0, None),
+            (-1.0, None),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+        ] {
+            assert_eq!(decode_deicing(&f64::to_le_bytes(v)), fluid, "{v}");
         }
-        assert_eq!(decode_gsx(&d), Some((true, 12, 0)));
-        assert_eq!(decode_gsx(&d[..16]), None);
+        assert_eq!(decode_deicing(&f64::to_le_bytes(4.0)[..7]), None, "short block");
+        assert_eq!(decode_deicing(&[]), None, "refused");
+    }
+
+    #[test]
+    fn the_weight_has_a_block_of_its_own_and_leaves_the_others_alone() {
+        let lb = 141_800.0_f64;
+        let m = object_message(
+            RECV_ID_SIMOBJECT_DATA,
+            REQ_WEIGHT,
+            OBJECT_ID_USER,
+            DEF_WEIGHT,
+            1,
+            1,
+            &lb.to_le_bytes(),
+        );
+        let od = parse_object_data(&m).unwrap();
+        assert_eq!((od.request_id, od.define_id), (REQ_WEIGHT, DEF_WEIGHT));
+        assert!(
+            (decode_weight(od.data).unwrap() - 64_319.4).abs() < 0.1,
+            "pounds become kilograms"
+        );
+        assert_eq!(decode_weight(&od.data[..7]), None, "short block");
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(decode_weight(&bad.to_le_bytes()), None);
+        }
+        // Another block is never taken for it, nor it for another.
+        assert!(decode_own(od.data).is_none());
+        assert_eq!(decode_gsx(od.data), SimExtras::default());
+        let mut defs = [DEF_OWN, DEF_TRAFFIC, DEF_TITLE, DEF_GSX, DEF_WEIGHT, DEF_DEICING];
+        let mut reqs = [
+            REQ_OWN,
+            REQ_TRAFFIC_AIRCRAFT,
+            REQ_TRAFFIC_HELICOPTER,
+            REQ_SIM_STATE,
+            REQ_TITLE,
+            REQ_GSX,
+            REQ_WEIGHT,
+            REQ_DEICING,
+        ];
+        defs.sort();
+        reqs.sort();
+        assert!(defs.windows(2).all(|w| w[0] < w[1]) && reqs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!((OWN_DATA_LEN, TRAFFIC_DATA_LEN, GSX_DATA_LEN), (112, 88, 32));
+        assert_eq!(decode_own(&own_block(50.0, 8.0, 0.0, "")).unwrap().gw_kg, None);
     }
 
     #[test]
@@ -481,6 +608,9 @@ pub(crate) mod tests {
         assert_eq!(len(&OWN_DATUMS), OWN_DATA_LEN);
         assert_eq!(len(&TRAFFIC_DATUMS), TRAFFIC_DATA_LEN);
         assert_eq!(len(&TITLE_DATUMS), TITLE_DATA_LEN);
+        assert_eq!(len(&WEIGHT_DATUMS), WEIGHT_DATA_LEN);
+        assert_eq!(len(&GSX_DATUMS), GSX_DATA_LEN);
+        assert_eq!(len(&DEICING_DATUMS), DEICING_DATA_LEN);
     }
 
     fn title_block(title: &str) -> Vec<u8> {

@@ -23,7 +23,10 @@
 //!   per second with the changed-only flag (one answer per aircraft loaded),
 //!   for the TechLog presence check.
 //! - GSX L:vars: their own definition, every 5 s, for the GSX integration.
-//!   If the definition is refused the extras stay `None`.
+//!   If the definition is refused the extras stay `None`. The de-icing fluid
+//!   has another one, so neither can shift or lose the other.
+//! - The aircraft's weight: its own definition, every 5 s; it rides on the
+//!   frames and never makes one. If it is refused there is none.
 //! - Flight or menu: `RequestSystemState("Sim")` every 2 s. In the menus and
 //!   while a flight loads there is no user aircraft, so the requests above
 //!   get no answers; this one does, which keeps the connection from looking
@@ -39,6 +42,7 @@ use libloading::os::windows::{
 };
 use libloading::Library;
 
+use super::msfs_probe::may_connect;
 use super::msfs_proto::*;
 use super::rate::{RateMode, RateSelector};
 use super::{Sim, SimError, SimExtras};
@@ -101,6 +105,14 @@ pub struct MsfsSim {
     /// True once the GSX definition was added (only ever done once, as
     /// AddToDataDefinition appends); nothing is requested without it.
     gsx_defined: bool,
+    /// The weight in kilograms; None outside a flight and until it was read.
+    gw_kg: Option<f64>,
+    /// As `gsx_defined`, of the weight.
+    weight_defined: bool,
+    /// The fluid GSX was asked for; None outside a flight and until it was read.
+    deicing_type: Option<u8>,
+    /// As `gsx_defined`, of the de-icing fluid.
+    deicing_defined: bool,
     /// The last "Sim" system state: None until MSFS first answers.
     in_flight: Option<bool>,
     next_traffic_request: Instant,
@@ -231,6 +243,9 @@ impl MsfsSim {
     /// every 3rd visual frame whatever `hz` is. All keep the CHANGED flag.
     pub fn connect(hz: u32) -> Result<Self, ConnectError> {
         let api = simconnect()?;
+        if !may_connect() {
+            return Err(ConnectError::Other("not running".into()));
+        }
         let name = CString::new("SkyNexus Connector").expect("no NUL");
         let mut handle: Handle = ptr::null_mut();
         // SAFETY: valid out-pointer and NUL-terminated name; no window or
@@ -250,6 +265,10 @@ impl MsfsSim {
             title: None,
             extras: SimExtras::default(),
             gsx_defined: false,
+            gw_kg: None,
+            weight_defined: false,
+            deicing_type: None,
+            deicing_defined: false,
             in_flight: None,
             next_traffic_request: Instant::now(),
             last_answer: Instant::now(),
@@ -260,41 +279,57 @@ impl MsfsSim {
         sim.define(DEF_TITLE, &TITLE_DATUMS)?;
         sim.request_own()?;
         sim.request_title()?;
-        sim.gsx_defined = match sim.define(DEF_GSX, &GSX_DATUMS) {
-            Ok(()) => true,
-            Err(e) => {
-                log::debug!("msfs: GSX L:vars unavailable ({e})");
-                false
-            }
-        };
-        sim.request_gsx();
+        sim.gsx_defined = sim.define_optional(DEF_GSX, &GSX_DATUMS);
+        sim.weight_defined = sim.define_optional(DEF_WEIGHT, &WEIGHT_DATUMS);
+        sim.deicing_defined = sim.define_optional(DEF_DEICING, &DEICING_DATUMS);
+        sim.request_slow();
         Ok(sim)
     }
 
-    /// Requests the GSX L:vars every 5 s (the definition is made once, in
-    /// `open`). Any failure only leaves the extras None; own-ship reading is
-    /// unaffected.
-    fn request_gsx(&mut self) {
-        if !self.gsx_defined {
-            return;
+    /// A definition the rest does without.
+    fn define_optional(&mut self, def: u32, datums: &[Datum]) -> bool {
+        match self.define(def, datums) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("msfs: {} unavailable ({e})", datums[0].name);
+                false
+            }
         }
+    }
+
+    /// Requests the GSX L:vars, the fluid and the weight every 5 s (the definitions are
+    /// made once, in `open`). Any failure only leaves the extras or the weight
+    /// None; own-ship reading is unaffected.
+    fn request_slow(&mut self) {
+        if self.gsx_defined {
+            self.request_every_5_s(REQ_GSX, DEF_GSX);
+        }
+        if self.weight_defined {
+            self.request_every_5_s(REQ_WEIGHT, DEF_WEIGHT);
+        }
+        if self.deicing_defined {
+            self.request_every_5_s(REQ_DEICING, DEF_DEICING);
+        }
+    }
+
+    fn request_every_5_s(&mut self, req: u32, def: u32) {
         // SAFETY: open handle, our own definition and request ids. The
         // interval skips 4 once-per-second events, so one answer per 5 s.
         let hr = unsafe {
             (self.api.request_data_on_sim_object)(
                 self.handle,
-                REQ_GSX,
-                DEF_GSX,
+                req,
+                def,
                 OBJECT_ID_USER,
                 PERIOD_SECOND,
                 0,
                 0,
-                4,
+                SLOW_INTERVAL,
                 0,
             )
         };
         if hr != S_OK {
-            log::debug!("msfs: GSX L:var request failed ({hr:#x})");
+            log::debug!("msfs: request {req} failed ({hr:#x})");
         }
     }
 
@@ -430,7 +465,10 @@ impl Sim for MsfsSim {
         if !self.flying() {
             return SimExtras::default();
         }
-        self.extras.clone()
+        SimExtras {
+            deicing_type: self.deicing_type,
+            ..self.extras.clone()
+        }
     }
 
     fn poll(&mut self) -> Result<Option<Frame>, SimError> {
@@ -440,6 +478,7 @@ impl Sim for MsfsSim {
             self.next_traffic_request = now + TRAFFIC_EVERY;
         }
         let mut own_changed = false;
+        let mut weight_changed = false;
         let mut snapshot = None;
         for _ in 0..500 {
             let mut data: *mut u8 = ptr::null_mut();
@@ -469,14 +508,15 @@ impl Sim for MsfsSim {
                             self.title = decode_title(od.data);
                         }
                         if od.request_id == REQ_GSX && self.gsx_defined {
-                            self.extras = match decode_gsx(od.data) {
-                                Some((started, board, total)) => SimExtras {
-                                    couatl_started: Some(started),
-                                    pax_board: Some(board),
-                                    pax_total: Some(total),
-                                },
-                                None => SimExtras::default(),
-                            };
+                            self.extras = decode_gsx(od.data);
+                        }
+                        if od.request_id == REQ_DEICING && self.deicing_defined {
+                            self.deicing_type = decode_deicing(od.data);
+                        }
+                        if od.request_id == REQ_WEIGHT && self.weight_defined {
+                            let gw_kg = decode_weight(od.data);
+                            weight_changed |= self.gw_kg != gw_kg;
+                            self.gw_kg = gw_kg;
                         }
                         if od.request_id == REQ_OWN {
                             if let Some(own) = decode_own(od.data) {
@@ -506,13 +546,15 @@ impl Sim for MsfsSim {
                                 // Back from the menus: ask for the new user aircraft.
                                 self.request_own().map_err(SimError::Other)?;
                                 self.request_title().map_err(SimError::Other)?;
-                                self.request_gsx();
+                                self.request_slow();
                             }
                             if !flying {
                                 // The next flight starts at the air rate.
                                 self.rate = RateSelector::default();
                                 self.own = None;
                                 self.title = None;
+                                self.gw_kg = None;
+                                self.deicing_type = None;
                                 self.traffic = TrafficAssembler::default();
                             }
                             self.in_flight = Some(flying);
@@ -540,12 +582,15 @@ impl Sim for MsfsSim {
             self.own = None;
             return Ok(None);
         }
-        if !own_changed && snapshot.is_none() {
+        // A new weight hands the driver a frame for its heartbeat; it is no
+        // motion, so it does not send one for it.
+        if !own_changed && !weight_changed && snapshot.is_none() {
             return Ok(None);
         }
-        let Some(own) = self.own.clone() else {
+        let Some(mut own) = self.own.clone() else {
             return Ok(None);
         };
+        own.gw_kg = self.gw_kg;
         let mut f = Frame::new(SimKind::Msfs, now_ms(), own.clone());
         f.traffic = snapshot.map(|t| drop_own_echo(t, &own));
         Ok(Some(f))

@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::gsx::block::{GsxBlock, GsxParkings};
+use crate::gsx::receipt::GsxBill;
 
 /// The schema version this connector speaks.
 pub const FRAME_VERSION: u8 = 1;
@@ -63,6 +64,9 @@ pub struct Own {
     /// recordings and sims without it leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuel_kg: Option<f64>,
+    /// The weight of the whole aircraft in kilograms, from MSFS only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gw_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callsign: Option<String>,
     /// The short hash (12 hex) of the TechLog snapshot SkyNexus last
@@ -72,10 +76,10 @@ pub struct Own {
 }
 
 impl Own {
-    /// Whether the aircraft moved or changed state since `other`. Fuel and
-    /// `tl` are left out on purpose: an APU burns fuel while parked, and that
-    /// alone must not lift a parked aircraft off its 5 s heartbeat; a new
-    /// TechLog hash is not motion either. Both ride along on every frame
+    /// Whether the aircraft moved or changed state since `other`. Fuel, weight
+    /// and `tl` are left out on purpose: an APU burns fuel while parked, and
+    /// boarding makes the aircraft heavier; that alone must not lift a parked aircraft off its 5 s heartbeat; a new
+    /// TechLog hash is not motion either. They ride along on every frame
     /// that is sent anyway.
     pub fn same_motion(&self, other: &Own) -> bool {
         self.lat == other.lat
@@ -124,6 +128,9 @@ pub struct Frame {
     pub gsx: Option<Option<GsxBlock>>,
     #[serde(rename = "gsxParkings", default, skip_serializing_if = "Option::is_none")]
     pub gsx_parkings: Option<GsxParkings>,
+    /// GSX's receipts, the newest last.
+    #[serde(rename = "gsxBills", default, skip_serializing_if = "Option::is_none")]
+    pub gsx_bills: Option<Vec<GsxBill>>,
 }
 
 impl Frame {
@@ -136,6 +143,7 @@ impl Frame {
             traffic: None,
             gsx: None,
             gsx_parkings: None,
+            gsx_bills: None,
         }
     }
 
@@ -175,6 +183,7 @@ impl Frame {
         // Whole kilograms; a value the relay would not take is dropped, never
         // the frame (fuel is optional on the wire).
         o.fuel_kg = o.fuel_kg.filter(|f| f.is_finite() && *f >= 0.0).map(f64::round);
+        o.gw_kg = o.gw_kg.map(f64::round).filter(|w| GW_KG.contains(w));
         if let Some(list) = self.traffic.as_mut() {
             for t in list.iter_mut() {
                 t.lat = round_to(t.lat, 5);
@@ -245,6 +254,8 @@ impl Frame {
             gsx: &'a Option<Option<GsxBlock>>,
             #[serde(rename = "gsxParkings", skip_serializing_if = "Option::is_none")]
             gsx_parkings: &'a Option<GsxParkings>,
+            #[serde(rename = "gsxBills", skip_serializing_if = "Option::is_none")]
+            gsx_bills: &'a Option<Vec<GsxBill>>,
         }
         let view = View {
             v: self.v,
@@ -254,6 +265,7 @@ impl Frame {
             traffic: &self.traffic,
             gsx: &self.gsx,
             gsx_parkings: &self.gsx_parkings,
+            gsx_bills: &self.gsx_bills,
         };
         serde_json::to_string(&view).expect("frame serialises")
     }
@@ -326,6 +338,9 @@ pub fn infer_on_ground(agl_ft: f64, gs_kt: f64) -> bool {
     agl_ft.is_finite() && gs_kt.is_finite() && agl_ft < 10.0 && gs_kt < 60.0
 }
 
+/// The weights the relay takes, in kilograms.
+const GW_KG: std::ops::RangeInclusive<f64> = 1_000.0..=1_000_000.0;
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -349,6 +364,7 @@ mod tests {
             vs_fpm: 0.0,
             on_ground: true,
             fuel_kg: None,
+            gw_kg: None,
             callsign: Some("SNX101".into()),
             tl: None,
         }
@@ -401,6 +417,30 @@ mod tests {
             assert!(f.is_valid(), "the frame survives {bad}");
             assert!(!f.to_json().contains("fuelKg"));
         }
+    }
+
+    #[test]
+    fn the_weight_goes_out_as_whole_kilograms_and_an_odd_one_is_dropped() {
+        let sent = |w: f64| {
+            let mut o = own();
+            o.gw_kg = Some(w);
+            let f = Frame::new(SimKind::Msfs, 1, o).rounded();
+            assert!(f.is_valid(), "the frame survives {w}");
+            let v: serde_json::Value = serde_json::from_str(&f.to_json()).unwrap();
+            v["own"].get("gwKg").and_then(|w| w.as_f64())
+        };
+        assert_eq!(sent(64_321.6), Some(64_322.0));
+        assert_eq!(sent(1_000.0), Some(1_000.0));
+        assert_eq!(sent(1_000_000.0), Some(1_000_000.0));
+        for bad in [999.4, 1_000_000.6, 0.0, -64_000.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sent(bad), None, "{bad}");
+        }
+        let mut heavier = own();
+        heavier.gw_kg = Some(64_000.0);
+        assert!(heavier.same_motion(&own()), "a heavier aircraft did not move");
+        assert!(!Frame::new(SimKind::Xplane, 1, own()).to_json().contains("gwKg"));
+        let f = Frame::new(SimKind::Msfs, 1, heavier);
+        assert!(f.to_json_with_tl(Some("0123456789ab")).contains("\"gwKg\":64000.0"));
     }
 
     #[test]

@@ -23,8 +23,9 @@ pub struct GsxPosted {
     /// [`credential_fingerprint`] of the credential it was posted with.
     pub credential: String,
     pub code: GsxCode,
+    /// The version of the Connector that posted it, so an update posts once.
     #[serde(default)]
-    pub gsx_version: Option<String>,
+    pub version: String,
     pub reading: bool,
 }
 
@@ -112,6 +113,18 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub gsx_record: Option<PathBuf>,
 
+    /// Find out by which form of its name GSX knows the gate the aircraft is
+    /// parked at, and write it to FILE. Run it parked at the gate. Runs
+    /// without tray, pairing or relay.
+    #[arg(long, value_name = "FILE")]
+    pub gsx_gate_test: Option<PathBuf>,
+
+    /// After --gsx-gate-test: write what changes in GSX's state for 30
+    /// minutes more, or until Ctrl+C. Leave the GSX menu closed and alone,
+    /// and do not press Ctrl+C, until it says "watching".
+    #[arg(long, requires = "gsx_gate_test")]
+    pub watch: bool,
+
     /// Run without the tray: log status to the terminal and pair on the command line.
     #[arg(long)]
     pub headless: bool,
@@ -161,6 +174,8 @@ pub struct Config {
     pub headless: bool,
     /// Capture mode: record the GSX Remote API to this file.
     pub gsx_record: Option<PathBuf>,
+    /// The gate test: where it writes, and whether it watches after it.
+    pub gsx_gate_test: Option<(PathBuf, bool)>,
     pub offline: bool,
     pub print_frames: bool,
     pub ephemeral: bool,
@@ -207,6 +222,7 @@ impl Config {
             },
             headless: cli.headless,
             gsx_record: cli.gsx_record,
+            gsx_gate_test: cli.gsx_gate_test.map(|f| (f, cli.watch)),
             offline: cli.offline,
             print_frames: cli.print_frames || cli.offline,
             ephemeral: cli.ephemeral,
@@ -355,6 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_test_takes_a_file_and_watch_only_comes_with_it() {
+        let of = |args: &[&str]| Cli::try_parse_from([&["x"], args].concat()).map(Config::from_cli);
+        let got = of(&["--gsx-gate-test", "a b.txt", "--watch"]).unwrap().gsx_gate_test;
+        assert_eq!(got, Some(("a b.txt".into(), true)));
+        let got = of(&["--gsx-gate-test", "x"]).unwrap().gsx_gate_test;
+        assert_eq!(got, Some(("x".into(), false)));
+        assert_eq!(of(&[]).unwrap().gsx_gate_test, None);
+        assert!(of(&["--watch"]).is_err());
+    }
+
+    #[test]
     fn defaults() {
         let c = cfg(&[]);
         assert_eq!(c.base_url, DEFAULT_BASE_URL);
@@ -470,7 +497,7 @@ mod tests {
         let p = GsxPosted {
             credential: credential_fingerprint("snc_1"),
             code: GsxCode::Ok,
-            gsx_version: Some("4.0.8".into()),
+            version: "0.1.9".into(),
             reading: true,
         };
         save_gsx_posted(&f, &p).unwrap();

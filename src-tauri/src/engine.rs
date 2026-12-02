@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::credentials::CredentialStore;
 use crate::frame::{Frame, SimKind};
 use crate::gsx::block::Emitter;
-use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming};
+use crate::gsx::runner::{self as gsx_runner, GsxFeed, GsxProbe, GsxRunnerCfg, GsxTiming, SimLink, Weight};
 use crate::pairing::{self, PairEvent, PollTiming};
 use crate::relay::{FrameSlot, Relay, RelayExit, RelayState, RelayTiming};
 use crate::sim::{self, SimState, Source};
@@ -148,8 +148,12 @@ pub struct Engine {
     aircraft: watch::Sender<Option<String>>,
     /// GSX L:vars from MSFS, every 5 s; all None without them.
     sim_extras: watch::Sender<sim::SimExtras>,
-    /// The connected sim while a flight is loaded; None otherwise.
-    sim_kind: watch::Sender<Option<SimKind>>,
+    /// The connected sim while a flight is loaded, and since when it is lost.
+    sim_link: watch::Sender<SimLink>,
+    /// `own.onGround` of the last frame; None without a flight.
+    on_ground: watch::Sender<Option<bool>>,
+    /// What the aircraft weighs in the last frame; nothing without a flight.
+    weight: watch::Sender<Weight>,
     /// `(features.gsx, features.gsxRead)` of every ticket; None until the
     /// first ticket, so GSX is neither read nor posted before one.
     gsx_features: watch::Sender<Option<(bool, bool)>>,
@@ -195,7 +199,9 @@ impl Engine {
             sim_on: watch::channel(false).0,
             aircraft: watch::channel(None).0,
             sim_extras: watch::channel(sim::SimExtras::default()).0,
-            sim_kind: watch::channel(None).0,
+            sim_link: watch::channel(SimLink::default()).0,
+            on_ground: watch::channel(None).0,
+            weight: watch::channel(Weight::default()).0,
             gsx_features: watch::channel(None).0,
             read_gsx: watch::channel(true).0,
             gsx: watch::channel(None).0,
@@ -300,7 +306,9 @@ impl Engine {
         let sim_on = self.sim_on.clone();
         let aircraft = self.aircraft.clone();
         let sim_extras = self.sim_extras.clone();
-        let sim_kind = self.sim_kind.clone();
+        let sim_link = self.sim_link.clone();
+        let (on_ground, no_ground) = (self.on_ground.clone(), self.on_ground.clone());
+        let (weight, no_weight) = (self.weight.clone(), self.weight.clone());
         let gsx = self.gsx.subscribe();
         let relay = self.relay_state.subscribe();
         let mut gsx_emitter = Emitter::default();
@@ -313,6 +321,10 @@ impl Engine {
                     &stop,
                     |f: &Frame, hz: u32| {
                         let tl = tl.borrow().clone();
+                        let ground = Some(f.own.on_ground);
+                        on_ground.send_if_modified(|cur| std::mem::replace(cur, ground) != ground);
+                        let (gross, fuel) = (f.own.gw_kg, f.own.fuel_kg);
+                        weight.send_replace(Weight { gross, fuel });
                         // Only frames that reach the relay spend the GSX emitter: one built while
                         // the relay is down may be replaced in the slot before it is sent.
                         let sending = !offline && *relay.borrow() == RelayState::Connected;
@@ -342,12 +354,13 @@ impl Engine {
                         let connected = matches!(s, SimState::Connected { .. });
                         if !connected {
                             frames.send_replace(None);
+                            no_ground.send_replace(None);
+                            no_weight.send_if_modified(|cur| std::mem::take(cur) != Weight::default());
                         }
-                        let kind = match &s {
-                            SimState::Connected { kind, .. } => Some(*kind),
-                            _ => None,
-                        };
-                        sim_kind.send_if_modified(|cur| std::mem::replace(cur, kind) != kind);
+                        sim_link.send_if_modified(|cur| {
+                            let next = cur.after(&s, tokio::time::Instant::now());
+                            std::mem::replace(cur, next) != next
+                        });
                         sim_on.send_if_modified(|cur| std::mem::replace(cur, connected) != connected);
                         status.send_modify(|st| st.sim = s)
                     },
@@ -430,11 +443,14 @@ impl Engine {
             credential: self.credential_tx.subscribe(),
             features: self.gsx_features.subscribe(),
             tray: self.read_gsx.subscribe(),
-            sim: self.sim_kind.subscribe(),
+            sim: self.sim_link.subscribe(),
+            on_ground: self.on_ground.subscribe(),
+            weight: self.weight.subscribe(),
             extras: self.sim_extras.subscribe(),
             probe,
             posted_file,
             timing: GsxTiming::default(),
+            clock: Arc::new(crate::frame::now_ms),
             cmds: {
                 let (tx, rx) = mpsc::channel(GSX_CMD_QUEUE);
                 *self.gsx_cmds.lock().unwrap() = tx;
@@ -702,7 +718,8 @@ mod tests {
             trk: 249.0,
             vs_fpm: 0.0,
             on_ground: true,
-            fuel_kg: None,
+            fuel_kg: Some(4_000.0),
+            gw_kg: None,
             callsign: None,
             tl: None,
         };
@@ -735,6 +752,8 @@ mod tests {
             rt.handle().clone(),
         );
         let mut frames = engine.frames.subscribe();
+        let mut on_ground = engine.on_ground.subscribe();
+        let mut weight = engine.weight.subscribe();
         engine.start();
         let mut rx = engine.status();
         rt.block_on(async {
@@ -752,6 +771,10 @@ mod tests {
             .unwrap();
         });
         assert!(engine.frames.borrow().is_none(), "no stale frame left for a reconnect");
+        assert!(on_ground.has_changed().unwrap(), "a frame said so");
+        assert_eq!(*on_ground.borrow_and_update(), None, "and it is gone with the sim");
+        assert!(weight.has_changed().unwrap(), "likewise");
+        assert_eq!(*weight.borrow_and_update(), Weight::default());
         engine.shutdown();
     }
 
@@ -767,6 +790,7 @@ mod tests {
             vs_fpm: 0.0,
             on_ground: true,
             fuel_kg: None,
+            gw_kg: None,
             callsign: None,
             tl: None,
         };
@@ -861,8 +885,8 @@ mod tests {
             tokio::spawn(async move {
                 let (s, _) = l.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
-                let hello = r#"{"type":"hello","protocol":2,"engine":"4.0.8"}"#;
-                let snap = r#"{"type":"snapshot","state":3,"handlerData":{"airport":{"icao":"EHAM"}}}"#;
+                let hello = r#"{"v":1,"type":"hello","protocol":1,"engine":"couatl","gsxRunning":true}"#;
+                let snap = r#"{"v":1,"type":"snapshot","state":3,"handlerData":{"airport":{"icao":"EHAM"}}}"#;
                 ws.send(Message::text(hello)).await.unwrap();
                 ws.send(Message::text(snap)).await.unwrap();
                 while let Some(Ok(_)) = ws.next().await {}
@@ -886,7 +910,7 @@ mod tests {
         let secs = std::time::Duration::from_secs;
         engine.credential_tx.send_replace(Some("snc_1".into()));
         engine.gsx_features.send_replace(Some((true, true)));
-        engine.sim_kind.send_replace(Some(SimKind::Msfs));
+        engine.sim_link.send_replace(SimLink::flying(SimKind::Msfs));
         rt.block_on(async {
             let up = tokio::time::timeout(secs(5), gsx.wait_for(Option::is_some));
             let feed = up.await.unwrap().unwrap().clone().unwrap();

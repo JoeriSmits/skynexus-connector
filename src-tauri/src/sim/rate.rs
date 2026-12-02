@@ -90,6 +90,7 @@ mod tests {
             vs_fpm: 0.0,
             on_ground,
             fuel_kg: None,
+            gw_kg: None,
             callsign: None,
             tl: None,
         }

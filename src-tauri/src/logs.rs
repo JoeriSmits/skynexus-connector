@@ -5,7 +5,9 @@
 //! file over [`ROTATE_AT`] moves to `connector.1.log` and the oldest of
 //! [`KEEP`] goes. "Open logs" in the tray writes `diagnostics.txt` next to
 //! it and opens the folder. Nothing secret is logged: no credential, no
-//! ticket, no frame contents.
+//! ticket, no frame contents (of GSX only the states and counts of its
+//! services, the gates asked for, where, and its answers, the status of its SimBrief
+//! plan and why it stopped).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

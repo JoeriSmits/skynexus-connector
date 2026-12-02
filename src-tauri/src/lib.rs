@@ -34,9 +34,11 @@ use engine::Engine;
 use frame::SimKind;
 use sim::SimState;
 
-/// Logs to stderr and to the log file (see `logs`), panics included.
-fn init_logging() {
-    let dir = logs::log_dir();
+/// Logs to stderr and, `to_file`, to the log file (see `logs`), panics
+/// included. Not for a process next to the tray app: opening the file may
+/// rotate it, and the log says how that app's run ended, not this one's.
+fn init_logging(to_file: bool) {
+    let dir = logs::log_dir().filter(|_| to_file);
     let file = dir.as_deref().and_then(logs::open);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,tao=warn,wry=warn"))
         .format_timestamp_secs()
@@ -67,7 +69,7 @@ fn store_for(cfg: &Config) -> Arc<dyn CredentialStore> {
 /// Entry point for the binary.
 pub fn run() {
     let cfg = Config::from_env_args();
-    init_logging();
+    init_logging(cfg.gsx_record.is_none() && cfg.gsx_gate_test.is_none());
     if cfg.remove_msfs_entry {
         remove_msfs_entries();
         run_log::end("exe.xml entries removed");
@@ -75,6 +77,10 @@ pub fn run() {
     }
     if let Some(path) = cfg.gsx_record.clone() {
         run_gsx_record(&path);
+        return;
+    }
+    if let Some((path, watch)) = cfg.gsx_gate_test.clone() {
+        run_gsx_gate_test(&path, watch);
         return;
     }
     log::info!(
@@ -137,6 +143,23 @@ fn run_gsx_record(path: &std::path::Path) {
         std::process::exit(1);
     }
     run_log::end("gsx-record done");
+}
+
+/// `--gsx-gate-test FILE`: headless, no tray, pairing or relay.
+fn run_gsx_gate_test(path: &std::path::Path, watch: bool) {
+    attach_parent_console();
+    let port = gsx::port::remote_port(&gsx::port::ini_path());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(e) = rt.block_on(gsx::gate_test::run(path, port, watch)) {
+        log::warn!("gsx-gate-test: {e:#}");
+        run_log::end("gsx-gate-test failed");
+        std::process::exit(1);
+    }
+    run_log::end("gsx-gate-test done");
 }
 
 /// Logs each change of the tray lines, in both modes.

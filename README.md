@@ -6,7 +6,7 @@ An optional tray app for [SkyNexus](https://skynexus.nl), the EFB for flight-sim
 
 Tauri 2, Rust core, tray only (no window). Windows first; the macOS build covers X-Plane. MIT licensed.
 
-What it does not do: install anything in the sim, write to the sim, open a listening port, scan processes, or store frames. Connections are outbound only: the SkyNexus web app (pairing, tickets, health and GSX gate probes) and the relay, and on this computer the sim and the add-ons it reads (GSX Pro, TechLog). The one file of the sim's it touches is MSFS's `exe.xml` add-on list, for "Start with MSFS" (see below), and only its own entry there.
+What it does not do: install anything in the sim, write to the sim, open a listening port, scan processes, or store frames. Connections are outbound only: the SkyNexus web app (pairing, tickets, health, GSX gate probes and the airports you have scenery for) and the relay, and on this computer the sim and the add-ons it reads (GSX Pro, TechLog). The one file of the sim's it writes is MSFS's `exe.xml` add-on list, for "Start with MSFS" (see below), and only its own entry there. It reads MSFS's `UserCfg.opt` and your packages' manifests and `.bgl` files for the airport codes of your installed scenery (see below), and changes none of them.
 
 ## Dev quick start
 
@@ -95,6 +95,17 @@ While MSFS is connected, the connector looks for GSX Pro and reads its local Rem
 - **Log:** one line per change, such as `gsx timeline Boarding 5 pax 4/11 cargo 1/2 pct 35`, at most one a second. Also every gate SkyNexus asked for, with GSX's airport and whether the aircraft was on the ground, and every try of it (the identifier, its value, and GSX's code, with the names of the candidates of an ambiguous one, or the code and gate of its ok), the outcome of a SimBrief reload and the `gen` and status of GSX's plan, when GSX has a gate and which, which service waits for the pilot, for what, and how long that stood, every text GSX shows that asks for something (the rule of `msg`, at most 100 characters, once per showing; no other text), the gross weight and the fuel of the sim when Boarding completes and when the push starts, whether the plan GSX does not take differs in aircraft or airports, that the aircraft was de-iced and the fluid type, of a receipt what it is for and the total, of a bill GSX is making what it is for and the amount (of each kind at most one a minute, and the last), that and why SkyNexus keeps its hands off, one line per gate probe (the airport, the gate, every try with GSX's answer, and what was found), and why GSX stopped (the engine event, a hello, or how the socket went) with the verb last sent to it and how long before. It stays on this computer.
 
 The tests replay two sanitised recordings (`src-tauri/tests/fixtures/gsx/turnaround-*.jsonl`) over a local WebSocket through all of that. What the frames carried is in `turnaround-*.blocks.jsonl`; `GSX_UPDATE_GOLDEN=1 cargo test golden` writes those again. `--gsx-record <file>` records the Remote API; keep recordings out of the repo.
+
+## Installed scenery (MSFS on Windows)
+
+The Connector tells SkyNexus which airports you have scenery for in MSFS 2020 and 2024, so the booking map of a virtual airline can mark them. It sends the sim and a list of airport codes (ICAO), nothing else of your packages.
+
+- **Where it looks:** `InstalledPackagesPath` in `UserCfg.opt`, then the packages in `Community` and the `Official` folders. Only packages whose `manifest.json` says scenery; base, model library and navdata packages and any package with more than 500 airports are skipped.
+- **How:** the airport idents in each package's `.bgl` files, read with seeks only. Where those give nothing (encrypted Marketplace files), ICAO-shaped words in the package title and folder name.
+- **When:** 20 s after start once paired, then at most every 6 hours. `installed-scenery.json` in the settings folder keeps each package's result, so a rescan reads only changed packages.
+- **Sent:** `POST /api/connector/scenery` with `{sim, icaos}`, one post per sim found. SkyNexus stores it only for accounts linked to a virtual airline.
+
+X-Plane and macOS: nothing is scanned or sent.
 
 ## Start with MSFS (Windows)
 

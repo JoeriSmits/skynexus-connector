@@ -27,6 +27,10 @@
 //!   probe ([`crate::gsx::gate_probe::body`]) -> 204; 400 `{error:
 //!   "invalid_body", path}`; 401; 429; 503 `disabled` or `unavailable`. A 404
 //!   (an older SkyNexus) is [`ApiError::NotFound`].
+//! - `POST /api/connector/scenery` with the bearer credential and
+//!   `{sim: "msfs2020" | "msfs2024", icaos: [..]}` (see [`crate::scenery`])
+//!   -> 204; 401; 429; 503. A 404 (an older SkyNexus) is
+//!   [`ApiError::NotFound`].
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +44,7 @@ pub const DEVICES_PATH: &str = "/api/connector/devices";
 pub const TECHLOG_PATH: &str = "/api/connector/techlog";
 pub const GSX_PATH: &str = "/api/connector/gsx";
 pub const GSX_GATE_PATH: &str = "/api/connector/gsx-gate";
+pub const SCENERY_PATH: &str = "/api/connector/scenery";
 
 /// RFC 8628 section 3.2: the default poll interval when the server sends none.
 pub const DEFAULT_POLL_INTERVAL_S: u64 = 5;
@@ -638,6 +643,29 @@ impl ApiClient {
             503 if error_code(&text).as_deref() == Some("disabled") => Err(ApiError::Disabled),
             503 => Err(ApiError::Unavailable { retry_after }),
             s => Err(ApiError::Protocol(format!("gsx-gate answered HTTP {s}"))),
+        }
+    }
+
+    /// Sends the airports installed in one sim.
+    pub async fn post_scenery(&self, credential: &str, body: &serde_json::Value) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url(SCENERY_PATH))
+            .bearer_auth(credential)
+            .header("X-Connector-Version", env!("CARGO_PKG_VERSION"))
+            .json(body)
+            .send()
+            .await?;
+        let status = res.status().as_u16();
+        let retry_after = retry_after_of(&res);
+        let text = res.text().await?;
+        match status {
+            200..=299 => Ok(()),
+            401 => Err(ApiError::Unauthorized),
+            404 => Err(ApiError::NotFound),
+            429 => Err(ApiError::RateLimited { retry_after }),
+            503 => Err(service_unavailable(&text, retry_after)),
+            s => Err(ApiError::Protocol(format!("scenery answered HTTP {s}"))),
         }
     }
 

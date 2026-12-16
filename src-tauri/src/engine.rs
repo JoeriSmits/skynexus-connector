@@ -1,6 +1,7 @@
 //! The engine ties the parts together and owns their lifetimes: the sim
 //! driver thread, the pairing task, the relay task, the TechLog runner and presence check, and the GSX
-//! runner. The tray and the headless mode are both thin shells around it.
+//! runner and the installed-scenery report. The tray and the headless mode
+//! are both thin shells around it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,7 @@ struct Tasks {
     techlog: Option<JoinHandle<()>>,
     presence: Option<JoinHandle<()>>,
     gsx: Option<JoinHandle<()>>,
+    scenery: Option<JoinHandle<()>>,
     sim: Option<std::thread::JoinHandle<()>>,
     /// Signals when the sign-out revoke finished, so Quit can wait for it.
     revoke_done: Option<std::sync::mpsc::Receiver<()>>,
@@ -266,6 +268,7 @@ impl Engine {
         // GSX Pro exists only for MSFS on Windows: elsewhere it never probes.
         if cfg!(windows) {
             self.start_gsx(GsxProbe::system());
+            self.start_scenery();
         }
         match self.store.load() {
             Ok(Some(c)) => {
@@ -463,6 +466,23 @@ impl Engine {
         }
     }
 
+    /// Starts the installed-scenery report: MSFS on Windows only.
+    fn start_scenery(self: &Arc<Self>) {
+        let cache_file = if self.cfg.ephemeral {
+            None
+        } else {
+            crate::config::app_config_dir().map(|d| d.join(crate::scenery::CACHE_FILE))
+        };
+        let task = self.rt.spawn(crate::scenery::run(
+            self.credential_tx.subscribe(),
+            self.api.clone(),
+            cache_file,
+        ));
+        if let Some(old) = self.tasks.lock().unwrap().scenery.replace(task) {
+            old.abort();
+        }
+    }
+
     fn start_relay(self: &Arc<Self>, c: Credential) {
         *self.credential.lock().unwrap() = Some(c.clone());
         self.set_credential(Some(&c));
@@ -604,6 +624,7 @@ impl Engine {
             t.techlog.take(),
             t.presence.take(),
             t.gsx.take(),
+            t.scenery.take(),
         ]
         .into_iter()
         .flatten()

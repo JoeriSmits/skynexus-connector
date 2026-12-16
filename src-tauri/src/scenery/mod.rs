@@ -744,7 +744,7 @@ mod tests {
     fn unchanged_packages_come_from_the_cache_and_changed_ones_are_read_again() {
         let d = temp("cache");
         let root = d.join("Packages");
-        let p = root.join("Community/vendor-eham");
+        let p = root.join("Community").join("vendor-eham");
         package(&p, "SCENERY", "", &[("a.bgl", synthetic_bgl(&[("EHAM", 0x44)]))]);
         set_mtime(&p.join("manifest.json"), 1_000_000);
         set_mtime(&p.join("layout.json"), 1_000_000);

@@ -67,6 +67,10 @@ pub struct Own {
     /// The weight of the whole aircraft in kilograms, from MSFS only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gw_kg: Option<f64>,
+    /// The simulator's own UTC clock, in seconds since its midnight. It is
+    /// not `Frame::t`, the real time, when the pilot flies at another hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zulu_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callsign: Option<String>,
     /// The short hash (12 hex) of the TechLog snapshot SkyNexus last
@@ -76,8 +80,8 @@ pub struct Own {
 }
 
 impl Own {
-    /// Whether the aircraft moved or changed state since `other`. Fuel, weight
-    /// and `tl` are left out on purpose: an APU burns fuel while parked, and
+    /// Whether the aircraft moved or changed state since `other`. Fuel, weight,
+    /// the sim clock and `tl` are left out on purpose: an APU burns fuel while parked, and
     /// boarding makes the aircraft heavier; that alone must not lift a parked aircraft off its 5 s heartbeat; a new
     /// TechLog hash is not motion either. They ride along on every frame
     /// that is sent anyway.
@@ -184,6 +188,7 @@ impl Frame {
         // the frame (fuel is optional on the wire).
         o.fuel_kg = o.fuel_kg.filter(|f| f.is_finite() && *f >= 0.0).map(f64::round);
         o.gw_kg = o.gw_kg.map(f64::round).filter(|w| GW_KG.contains(w));
+        o.zulu_sec = o.zulu_sec.map(f64::floor).filter(|s| ZULU_SEC.contains(s));
         if let Some(list) = self.traffic.as_mut() {
             for t in list.iter_mut() {
                 t.lat = round_to(t.lat, 5);
@@ -341,6 +346,9 @@ pub fn infer_on_ground(agl_ft: f64, gs_kt: f64) -> bool {
 /// The weights the relay takes, in kilograms.
 const GW_KG: std::ops::RangeInclusive<f64> = 1_000.0..=1_000_000.0;
 
+/// The seconds of a day, as the relay takes them.
+const ZULU_SEC: std::ops::Range<f64> = 0.0..86_400.0;
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -365,6 +373,7 @@ mod tests {
             on_ground: true,
             fuel_kg: None,
             gw_kg: None,
+            zulu_sec: None,
             callsign: Some("SNX101".into()),
             tl: None,
         }
@@ -441,6 +450,25 @@ mod tests {
         assert!(!Frame::new(SimKind::Xplane, 1, own()).to_json().contains("gwKg"));
         let f = Frame::new(SimKind::Msfs, 1, heavier);
         assert!(f.to_json_with_tl(Some("0123456789ab")).contains("\"gwKg\":64000.0"));
+    }
+
+    #[test]
+    fn the_sim_clock_goes_out_in_whole_seconds_and_is_not_motion() {
+        let sent = |sec: f64| {
+            let mut o = own();
+            o.zulu_sec = Some(sec);
+            assert!(o.same_motion(&own()), "the clock alone sends nothing");
+            let f = Frame::new(SimKind::Msfs, 1, o).rounded();
+            assert!(f.is_valid(), "the frame survives {sec}");
+            let v: serde_json::Value = serde_json::from_str(&f.to_json()).unwrap();
+            v["own"].get("zuluSec").and_then(|s| s.as_f64())
+        };
+        assert_eq!(sent(0.0), Some(0.0), "midnight");
+        assert_eq!(sent(69_300.9), Some(69_300.0));
+        assert_eq!(sent(86_399.99), Some(86_399.0));
+        for bad in [86_400.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sent(bad), None, "{bad}");
+        }
     }
 
     #[test]

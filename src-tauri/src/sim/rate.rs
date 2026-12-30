@@ -91,6 +91,7 @@ mod tests {
             on_ground,
             fuel_kg: None,
             gw_kg: None,
+            zulu_sec: None,
             callsign: None,
             tl: None,
         }

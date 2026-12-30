@@ -741,6 +741,7 @@ mod tests {
             on_ground: true,
             fuel_kg: Some(4_000.0),
             gw_kg: None,
+            zulu_sec: None,
             callsign: None,
             tl: None,
         };
@@ -812,6 +813,7 @@ mod tests {
             on_ground: true,
             fuel_kg: None,
             gw_kg: None,
+            zulu_sec: None,
             callsign: None,
             tl: None,
         };

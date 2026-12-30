@@ -3006,6 +3006,7 @@ mod tests {
             on_ground: true,
             fuel_kg: None,
             gw_kg: None,
+            zulu_sec: None,
             callsign: None,
             tl: None,
         };

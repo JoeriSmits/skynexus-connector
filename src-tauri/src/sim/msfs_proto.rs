@@ -126,6 +126,8 @@ pub const DEF_WEIGHT: u32 = 5;
 pub const REQ_WEIGHT: u32 = 7;
 pub const DEF_DEICING: u32 = 6;
 pub const REQ_DEICING: u32 = 8;
+pub const DEF_CLOCK: u32 = 7;
+pub const REQ_CLOCK: u32 = 9;
 
 /// Traffic radius in metres (the API maximum is 200 000).
 pub const TRAFFIC_RADIUS_M: u32 = 80_000;
@@ -270,6 +272,16 @@ pub fn decode_weight(d: &[u8]) -> Option<f64> {
     f64_at(d, 0).map(|lb| lb * LB_TO_KG).filter(|kg| kg.is_finite())
 }
 
+/// The simulator's own UTC clock, seconds since midnight, in a definition of
+/// its own for the same reason.
+pub const CLOCK_DATUMS: [Datum; 1] = [f64d("ZULU TIME", "seconds", 0.0)];
+pub const CLOCK_DATA_LEN: usize = 8;
+
+/// The sim clock from its block.
+pub fn decode_clock(d: &[u8]) -> Option<f64> {
+    f64_at(d, 0).filter(|s| s.is_finite())
+}
+
 fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
@@ -365,6 +377,8 @@ pub fn decode_own(d: &[u8]) -> Option<Own> {
         fuel_kg: Some(v(9)? * LB_TO_KG),
         // Comes on its own ([`decode_weight`]).
         gw_kg: None,
+        // As the weight ([`decode_clock`]).
+        zulu_sec: None,
         callsign: str_at(d, 10 * 8, 32),
         tl: None,
     })
@@ -550,7 +564,15 @@ pub(crate) mod tests {
         // Another block is never taken for it, nor it for another.
         assert!(decode_own(od.data).is_none());
         assert_eq!(decode_gsx(od.data), SimExtras::default());
-        let mut defs = [DEF_OWN, DEF_TRAFFIC, DEF_TITLE, DEF_GSX, DEF_WEIGHT, DEF_DEICING];
+        let mut defs = [
+            DEF_OWN,
+            DEF_TRAFFIC,
+            DEF_TITLE,
+            DEF_GSX,
+            DEF_WEIGHT,
+            DEF_DEICING,
+            DEF_CLOCK,
+        ];
         let mut reqs = [
             REQ_OWN,
             REQ_TRAFFIC_AIRCRAFT,
@@ -560,12 +582,21 @@ pub(crate) mod tests {
             REQ_GSX,
             REQ_WEIGHT,
             REQ_DEICING,
+            REQ_CLOCK,
         ];
         defs.sort();
         reqs.sort();
         assert!(defs.windows(2).all(|w| w[0] < w[1]) && reqs.windows(2).all(|w| w[0] < w[1]));
         assert_eq!((OWN_DATA_LEN, TRAFFIC_DATA_LEN, GSX_DATA_LEN), (112, 88, 32));
         assert_eq!(decode_own(&own_block(50.0, 8.0, 0.0, "")).unwrap().gw_kg, None);
+    }
+
+    #[test]
+    fn reads_the_sim_clock() {
+        assert_eq!(decode_clock(&69_300.25f64.to_le_bytes()), Some(69_300.25));
+        assert_eq!(decode_clock(&[0u8; 7]), None, "short block");
+        assert_eq!(decode_clock(&f64::NAN.to_le_bytes()), None);
+        assert_eq!(decode_own(&own_block(50.0, 8.0, 0.0, "")).unwrap().zulu_sec, None);
     }
 
     #[test]

@@ -27,6 +27,8 @@
 //!   has another one, so neither can shift or lose the other.
 //! - The aircraft's weight: its own definition, every 5 s; it rides on the
 //!   frames and never makes one. If it is refused there is none.
+//! - The sim's UTC clock: its own definition, once per second; it rides on
+//!   the frames like the weight.
 //! - Flight or menu: `RequestSystemState("Sim")` every 2 s. In the menus and
 //!   while a flight loads there is no user aircraft, so the requests above
 //!   get no answers; this one does, which keeps the connection from looking
@@ -109,6 +111,10 @@ pub struct MsfsSim {
     gw_kg: Option<f64>,
     /// As `gsx_defined`, of the weight.
     weight_defined: bool,
+    /// The sim's UTC clock; None outside a flight and until it was read.
+    zulu_sec: Option<f64>,
+    /// As `gsx_defined`, of the clock.
+    clock_defined: bool,
     /// The fluid GSX was asked for; None outside a flight and until it was read.
     deicing_type: Option<u8>,
     /// As `gsx_defined`, of the de-icing fluid.
@@ -267,6 +273,8 @@ impl MsfsSim {
             gsx_defined: false,
             gw_kg: None,
             weight_defined: false,
+            zulu_sec: None,
+            clock_defined: false,
             deicing_type: None,
             deicing_defined: false,
             in_flight: None,
@@ -282,6 +290,7 @@ impl MsfsSim {
         sim.gsx_defined = sim.define_optional(DEF_GSX, &GSX_DATUMS);
         sim.weight_defined = sim.define_optional(DEF_WEIGHT, &WEIGHT_DATUMS);
         sim.deicing_defined = sim.define_optional(DEF_DEICING, &DEICING_DATUMS);
+        sim.clock_defined = sim.define_optional(DEF_CLOCK, &CLOCK_DATUMS);
         sim.request_slow();
         Ok(sim)
     }
@@ -297,36 +306,29 @@ impl MsfsSim {
         }
     }
 
-    /// Requests the GSX L:vars, the fluid and the weight every 5 s (the definitions are
-    /// made once, in `open`). Any failure only leaves the extras or the weight
-    /// None; own-ship reading is unaffected.
+    /// Requests the GSX L:vars, the fluid and the weight every 5 s, and the clock every second (the definitions are
+    /// made once, in `open`). Any failure only leaves the extras, the weight or
+    /// the clock None; own-ship reading is unaffected.
     fn request_slow(&mut self) {
         if self.gsx_defined {
-            self.request_every_5_s(REQ_GSX, DEF_GSX);
+            self.request_every(REQ_GSX, DEF_GSX, SLOW_INTERVAL);
         }
         if self.weight_defined {
-            self.request_every_5_s(REQ_WEIGHT, DEF_WEIGHT);
+            self.request_every(REQ_WEIGHT, DEF_WEIGHT, SLOW_INTERVAL);
         }
         if self.deicing_defined {
-            self.request_every_5_s(REQ_DEICING, DEF_DEICING);
+            self.request_every(REQ_DEICING, DEF_DEICING, SLOW_INTERVAL);
+        }
+        if self.clock_defined {
+            self.request_every(REQ_CLOCK, DEF_CLOCK, 0);
         }
     }
 
-    fn request_every_5_s(&mut self, req: u32, def: u32) {
-        // SAFETY: open handle, our own definition and request ids. The
-        // interval skips 4 once-per-second events, so one answer per 5 s.
+    /// One answer per second, leaving out `skip` seconds in between.
+    fn request_every(&mut self, req: u32, def: u32, skip: u32) {
+        // SAFETY: open handle, our own definition and request ids.
         let hr = unsafe {
-            (self.api.request_data_on_sim_object)(
-                self.handle,
-                req,
-                def,
-                OBJECT_ID_USER,
-                PERIOD_SECOND,
-                0,
-                0,
-                SLOW_INTERVAL,
-                0,
-            )
+            (self.api.request_data_on_sim_object)(self.handle, req, def, OBJECT_ID_USER, PERIOD_SECOND, 0, 0, skip, 0)
         };
         if hr != S_OK {
             log::debug!("msfs: request {req} failed ({hr:#x})");
@@ -478,7 +480,8 @@ impl Sim for MsfsSim {
             self.next_traffic_request = now + TRAFFIC_EVERY;
         }
         let mut own_changed = false;
-        let mut weight_changed = false;
+        // The weight or the clock.
+        let mut reading_changed = false;
         let mut snapshot = None;
         for _ in 0..500 {
             let mut data: *mut u8 = ptr::null_mut();
@@ -515,8 +518,13 @@ impl Sim for MsfsSim {
                         }
                         if od.request_id == REQ_WEIGHT && self.weight_defined {
                             let gw_kg = decode_weight(od.data);
-                            weight_changed |= self.gw_kg != gw_kg;
+                            reading_changed |= self.gw_kg != gw_kg;
                             self.gw_kg = gw_kg;
+                        }
+                        if od.request_id == REQ_CLOCK && self.clock_defined {
+                            let zulu_sec = decode_clock(od.data);
+                            reading_changed |= self.zulu_sec != zulu_sec;
+                            self.zulu_sec = zulu_sec;
                         }
                         if od.request_id == REQ_OWN {
                             if let Some(own) = decode_own(od.data) {
@@ -554,6 +562,7 @@ impl Sim for MsfsSim {
                                 self.own = None;
                                 self.title = None;
                                 self.gw_kg = None;
+                                self.zulu_sec = None;
                                 self.deicing_type = None;
                                 self.traffic = TrafficAssembler::default();
                             }
@@ -582,15 +591,16 @@ impl Sim for MsfsSim {
             self.own = None;
             return Ok(None);
         }
-        // A new weight hands the driver a frame for its heartbeat; it is no
-        // motion, so it does not send one for it.
-        if !own_changed && !weight_changed && snapshot.is_none() {
+        // A new weight or clock hands the driver a frame for its heartbeat; it
+        // is no motion, so it does not send one for it.
+        if !own_changed && !reading_changed && snapshot.is_none() {
             return Ok(None);
         }
         let Some(mut own) = self.own.clone() else {
             return Ok(None);
         };
         own.gw_kg = self.gw_kg;
+        own.zulu_sec = self.zulu_sec;
         let mut f = Frame::new(SimKind::Msfs, now_ms(), own.clone());
         f.traffic = snapshot.map(|t| drop_own_echo(t, &own));
         Ok(Some(f))

@@ -46,6 +46,8 @@ pub struct Feed {
     vars: Vec<Var>,
     /// The packets that defined a variable, to name one that is refused.
     sent: Vec<(u32, usize)>,
+    /// The same for the columns of the frame block.
+    sent_frame: Vec<(u32, &'static str)>,
     pace: Pace,
     opened: Instant,
     last_answer: Instant,
@@ -72,6 +74,7 @@ impl Feed {
             api,
             vars,
             sent: Vec::new(),
+            sent_frame: Vec::new(),
             pace: Pace::Second,
             opened: now,
             last_answer: now,
@@ -80,6 +83,9 @@ impl Feed {
         };
         for d in &FRAME_DATUMS {
             add_datum(&feed.api, handle, DEF_FRAME, d);
+            if let Some(id) = feed.last_packet() {
+                feed.sent_frame.push((id, d.name));
+            }
         }
         for d in &TITLE_DATUMS {
             add_datum(&feed.api, handle, DEF_NAME, d);
@@ -109,12 +115,16 @@ impl Feed {
                 UNUSED,
             )
         };
+        if let (S_OK, Some(id)) = (hr, self.last_packet()) {
+            self.sent.push((id, i));
+        }
+    }
+
+    fn last_packet(&self) -> Option<u32> {
         let mut id = 0;
         // SAFETY: open handle and a valid out-pointer.
         let got = unsafe { (self.api.get_last_sent_packet_id)(self.handle, &mut id) };
-        if hr == S_OK && got == S_OK {
-            self.sent.push((id, i));
-        }
+        (got == S_OK).then_some(id)
     }
 
     /// Asking again replaces a request; needed for each flight loaded.
@@ -190,7 +200,10 @@ impl Feed {
                 RECV_ID_EXCEPTION => {
                     if let Some((code, packet, _)) = parse_exception(msg) {
                         let i = self.sent.iter().find(|s| s.0 == packet).map(|s| s.1);
-                        let name = i.and_then(|i| self.vars.get(i)).map_or("?", |v| v.name.as_str());
+                        let column = || self.sent_frame.iter().find(|s| s.0 == packet).map_or("?", |s| s.1);
+                        let name = i
+                            .and_then(|i| self.vars.get(i))
+                            .map_or_else(column, |v| v.name.as_str());
                         on(Event::Refused(code, i, name));
                     }
                 }

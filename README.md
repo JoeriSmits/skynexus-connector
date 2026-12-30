@@ -51,6 +51,7 @@ The Windows-only SimConnect code type-checks from a Mac with `rustup target add 
 | `--hz <1-2>` | Own-aircraft frame rate in the air. Default 1. On the ground below 40 kt it is always 4 Hz (the relay allows at most 5 frames per second). |
 | `--gsx-record <file>` | Record GSX Pro's local Remote API to a file until Ctrl+C. No tray, pairing or relay. |
 | `--gsx-gate-test <file>` | Find out by which form of its name GSX knows your gate; see [Diagnostics](#diagnostics). No tray, pairing or relay. `--watch` after it keeps writing what changes for 30 minutes. |
+| `--flight-record <path>` | Write what MSFS says around take-offs and landings to a file (or to a new file in a folder); see [Diagnostics](#diagnostics). MSFS on Windows. No tray, pairing or relay. |
 | `--launched-by-msfs` | Set by the `exe.xml` entry: quit once MSFS has closed. |
 
 The keychain entry is per web-app host, so a dev `--base-url` never touches the production credential. Release builds accept plain `http://` and `ws://` only for localhost; anything else must be `https://` or `wss://`, and a relay URL handed out in a ticket must be `wss://`. Release builds on Windows have no console, so use a debug build for `--headless` there.
@@ -139,6 +140,8 @@ Every ending is in the log: Quit, each other exit and a panic (source line and f
 With `--watch` it then writes what changes in GSX for 30 minutes, or until Ctrl+C: taxi and pick a gate in GSX by hand. That also goes for a run that did not start because the aircraft was not parked.
 
 The file has GSX's capabilities, the airport, the number of its parkings and how it is customised, the gate's names, every try with GSX's answer, and the changes of GSX's small values: flags, small numbers and gate names, of other text only whether a gate name is in it, and of what changes in the airport's gates the names of the fields. GSX's answers to the test are there with their code and gate; their other text the same way. Nothing of the flight, the aircraft, the airline or billing. Every line is in the file at once.
+
+`--flight-record <path>` finds out which variables an aircraft fills, before the Connector relies on them: add-ons often leave the simulator's own autopilot, autobrake or spoiler variables alone and use their own. It has a SimConnect connection of its own, works while the tray app runs, only reads, and sends nothing. The `flight-record` workflow builds a folder with the program and `Start recording.cmd`: unpack it, start that before the flight and leave the window open until MSFS closes. The file has the aircraft's title, about 140 variables (`src-tauri/src/sim/flight_vars.rs`) with each change once per second, and every simulation frame below 300 ft or rolling above 25 kt: position, height, speeds, attitude, G and whether it is on the ground. An add-on variable the aircraft does not have reads 0. The format is described at the top of `flight_vars.rs`.
 
 ## Replay files
 

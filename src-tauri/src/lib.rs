@@ -70,7 +70,7 @@ fn store_for(cfg: &Config) -> Arc<dyn CredentialStore> {
 /// Entry point for the binary.
 pub fn run() {
     let cfg = Config::from_env_args();
-    init_logging(cfg.gsx_record.is_none() && cfg.gsx_gate_test.is_none());
+    init_logging(cfg.gsx_record.is_none() && cfg.gsx_gate_test.is_none() && cfg.flight_record.is_none());
     if cfg.remove_msfs_entry {
         remove_msfs_entries();
         run_log::end("exe.xml entries removed");
@@ -82,6 +82,10 @@ pub fn run() {
     }
     if let Some((path, watch)) = cfg.gsx_gate_test.clone() {
         run_gsx_gate_test(&path, watch);
+        return;
+    }
+    if let Some(path) = cfg.flight_record.clone() {
+        run_flight_record(&path);
         return;
     }
     log::info!(
@@ -161,6 +165,33 @@ fn run_gsx_gate_test(path: &std::path::Path, watch: bool) {
         std::process::exit(1);
     }
     run_log::end("gsx-gate-test done");
+}
+
+/// `--flight-record PATH`: headless, no tray, pairing or relay.
+#[cfg(windows)]
+fn run_flight_record(path: &std::path::Path) {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    attach_parent_console();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            STOP.store(true, Ordering::SeqCst);
+        }
+    });
+    if let Err(e) = sim::msfs::flight_record::run(path, &STOP) {
+        eprintln!("flight-record: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn run_flight_record(_: &std::path::Path) {
+    eprintln!("flight-record: only on Windows, with MSFS");
+    std::process::exit(1);
 }
 
 /// Logs each change of the tray lines, in both modes.

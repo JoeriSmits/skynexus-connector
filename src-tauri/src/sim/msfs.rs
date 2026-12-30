@@ -34,6 +34,8 @@
 //!   get no answers; this one does, which keeps the connection from looking
 //!   dead and lets the tray say "no flight loaded" instead of reconnecting.
 
+pub mod flight_record;
+
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::OnceLock;
@@ -60,6 +62,7 @@ type FnAddToDataDefinition =
 type FnRequestDataOnSimObject = unsafe extern "system" fn(Handle, u32, u32, u32, u32, u32, u32, u32, u32) -> HResult;
 type FnRequestDataOnSimObjectType = unsafe extern "system" fn(Handle, u32, u32, u32, u32) -> HResult;
 type FnGetNextDispatch = unsafe extern "system" fn(Handle, *mut *mut u8, *mut u32) -> HResult;
+type FnGetLastSentPacketId = unsafe extern "system" fn(Handle, *mut u32) -> HResult;
 type FnRequestSystemState = unsafe extern "system" fn(Handle, u32, *const c_char) -> HResult;
 
 const S_OK: HResult = 0;
@@ -87,6 +90,7 @@ struct Api {
     request_data_on_sim_object_type: FnRequestDataOnSimObjectType,
     request_system_state: FnRequestSystemState,
     get_next_dispatch: FnGetNextDispatch,
+    get_last_sent_packet_id: FnGetLastSentPacketId,
 }
 
 pub struct MsfsSim {
@@ -156,6 +160,9 @@ fn load(lib: &Library) -> Result<Api, String> {
             )?),
             get_next_dispatch: std::mem::transmute::<*const c_void, FnGetNextDispatch>(sym(
                 b"SimConnect_GetNextDispatch\0",
+            )?),
+            get_last_sent_packet_id: std::mem::transmute::<*const c_void, FnGetLastSentPacketId>(sym(
+                b"SimConnect_GetLastSentPacketID\0",
             )?),
         };
         Ok(api)
@@ -243,23 +250,47 @@ fn simconnect() -> Result<Api, ConnectError> {
     Ok(*API.get_or_init(|| api))
 }
 
+/// A connection to a running MSFS, under this name.
+fn open(api: &Api, name: &str) -> Result<Handle, ConnectError> {
+    if !may_connect() {
+        return Err(ConnectError::Other("not running".into()));
+    }
+    let name = CString::new(name).expect("no NUL");
+    let mut handle: Handle = ptr::null_mut();
+    // SAFETY: valid out-pointer and NUL-terminated name; no window or
+    // event handle, the connector polls GetNextDispatch.
+    let hr = unsafe { (api.open)(&mut handle, name.as_ptr(), ptr::null_mut(), 0, ptr::null_mut(), 0) };
+    if hr != S_OK || handle.is_null() {
+        return Err(ConnectError::Other("not running".into()));
+    }
+    Ok(handle)
+}
+
+/// Adds one variable to a definition.
+fn add_datum(api: &Api, handle: Handle, def: u32, d: &Datum) -> HResult {
+    let name = CString::new(d.name).expect("no NUL");
+    let units = d.units.map(|u| CString::new(u).expect("no NUL"));
+    // SAFETY: open handle; strings live until the call returns.
+    unsafe {
+        (api.add_to_data_definition)(
+            handle,
+            def,
+            name.as_ptr(),
+            units.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
+            d.datatype,
+            d.epsilon,
+            UNUSED,
+        )
+    }
+}
+
 impl MsfsSim {
     /// `hz` is the air rate: 1 asks once per second, 2 asks every 11th
     /// visual frame (the pacer trims to 2 Hz). On the ground and slow it asks
     /// every 3rd visual frame whatever `hz` is. All keep the CHANGED flag.
     pub fn connect(hz: u32) -> Result<Self, ConnectError> {
         let api = simconnect()?;
-        if !may_connect() {
-            return Err(ConnectError::Other("not running".into()));
-        }
-        let name = CString::new("SkyNexus Connector").expect("no NUL");
-        let mut handle: Handle = ptr::null_mut();
-        // SAFETY: valid out-pointer and NUL-terminated name; no window or
-        // event handle, the connector polls GetNextDispatch.
-        let hr = unsafe { (api.open)(&mut handle, name.as_ptr(), ptr::null_mut(), 0, ptr::null_mut(), 0) };
-        if hr != S_OK || handle.is_null() {
-            return Err(ConnectError::Other("not running".into()));
-        }
+        let handle = open(&api, "SkyNexus Connector")?;
         let mut sim = MsfsSim {
             handle,
             api,
@@ -388,20 +419,7 @@ impl MsfsSim {
 
     fn define(&mut self, def: u32, datums: &[Datum]) -> Result<(), String> {
         for d in datums {
-            let name = CString::new(d.name).expect("no NUL");
-            let units = d.units.map(|u| CString::new(u).expect("no NUL"));
-            // SAFETY: open handle; strings live until the call returns.
-            let hr = unsafe {
-                (self.api.add_to_data_definition)(
-                    self.handle,
-                    def,
-                    name.as_ptr(),
-                    units.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
-                    d.datatype,
-                    d.epsilon,
-                    UNUSED,
-                )
-            };
+            let hr = add_datum(&self.api, self.handle, def, d);
             if hr != S_OK {
                 return Err(format!("AddToDataDefinition {} failed ({hr:#x})", d.name));
             }

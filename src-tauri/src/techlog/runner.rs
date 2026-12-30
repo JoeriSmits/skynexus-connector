@@ -476,6 +476,7 @@ mod tests {
         let f = Features {
             techlog: feature,
             techlog_read: false,
+            ..Default::default()
         };
         start_with(techlog, app, timing, f, true)
     }
@@ -651,6 +652,7 @@ mod tests {
         Features {
             techlog: true,
             techlog_read: false,
+            ..Default::default()
         }
     }
 
@@ -674,6 +676,7 @@ mod tests {
         let killed = Features {
             techlog: false,
             techlog_read: true,
+            ..Default::default()
         };
         h.features.send_replace(killed);
         tokio::time::sleep(Duration::from_millis(60)).await;

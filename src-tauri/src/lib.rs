@@ -5,12 +5,14 @@
 //! `credentials`, `ticket`, `relay`, `sim` (adapters and pacing), `engine`
 //! (lifetimes), `tray` (UI), `config` (flags), `msfs_launch` (start and stop
 //! with MSFS), `logs` (the log file), `run_log` (how a run ended), `techlog`
-//! (the TechLog link), `gsx` (GSX Pro), `scenery` (installed MSFS airports).
+//! (the TechLog link), `gsx` (GSX Pro), `scenery` (installed MSFS airports),
+//! `flight` (what the sim says around a take-off and a landing).
 
 pub mod api;
 pub mod config;
 pub mod credentials;
 pub mod engine;
+pub mod flight;
 pub mod frame;
 pub mod gsx;
 pub mod logs;

@@ -34,6 +34,7 @@
 //!   get no answers; this one does, which keeps the connection from looking
 //!   dead and lets the tray say "no flight loaded" instead of reconnecting.
 
+pub mod flight_feed;
 pub mod flight_record;
 
 use std::ffi::{c_char, c_void, CString};

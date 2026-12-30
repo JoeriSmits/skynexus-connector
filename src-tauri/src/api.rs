@@ -10,7 +10,7 @@
 //!   `expired_token` or `invalid_grant`; 429 `slow_down`; 5xx transient.
 //! - `POST /api/connector/ticket` with `Authorization: Bearer snc_...`
 //!   -> 200 `{ticket, role: "connector", expires_in: 900, expires_at: ISO,
-//!   features?: {techlog, techlogRead, gsx, gsxRead}}`;
+//!   features?: {techlog, techlogRead, gsx, gsxRead, flightLog}}`;
 //!   401 `invalid_credential` | `revoked` (signed out); 403 `not_enabled`
 //!   (keep the credential, retry later); 429; 503.
 //! - `DELETE /api/connector/devices` with the bearer credential: sign-out
@@ -31,6 +31,12 @@
 //!   `{sim: "msfs2020" | "msfs2024", icaos: [..]}` (see [`crate::scenery`])
 //!   -> 204; 401; 429; 503. A 404 (an older SkyNexus) is
 //!   [`ApiError::NotFound`].
+//! - `GET /api/connector/flight-log` with the bearer credential -> 200 `{add:
+//!   [{name, unit, epsilon?}], drop: [name]}`, the variables to ask for on
+//!   top of, or left out of, the built-in list ([`crate::flight::vars`]).
+//! - `POST /api/connector/flight-log` with one upload of
+//!   [`crate::flight::recorder`] -> 204; 400 `invalid_body`; 401; 413; 429;
+//!   503 `disabled` (kill switch) or another 503 (transient).
 
 use std::time::{Duration, Instant};
 
@@ -45,6 +51,7 @@ pub const TECHLOG_PATH: &str = "/api/connector/techlog";
 pub const GSX_PATH: &str = "/api/connector/gsx";
 pub const GSX_GATE_PATH: &str = "/api/connector/gsx-gate";
 pub const SCENERY_PATH: &str = "/api/connector/scenery";
+pub const FLIGHT_LOG_PATH: &str = "/api/connector/flight-log";
 
 /// RFC 8628 section 3.2: the default poll interval when the server sends none.
 pub const DEFAULT_POLL_INTERVAL_S: u64 = 5;
@@ -302,6 +309,9 @@ pub struct Features {
     /// `features.techlogRead`: the pilot turned TechLog on in the EFB, so
     /// the full reader runs without the tray switch.
     pub techlog_read: bool,
+    /// `features.flightLog`: the server wants the flight measurements
+    /// ([`crate::flight`]). Nothing of them runs without it.
+    pub flight_log: bool,
 }
 
 impl Features {
@@ -314,6 +324,7 @@ impl Features {
         Features {
             techlog: flag("techlog"),
             techlog_read: flag("techlogRead"),
+            flight_log: flag("flightLog"),
         }
     }
 }
@@ -669,6 +680,53 @@ impl ApiClient {
         }
     }
 
+    /// What the server changes on the list of variables of a flight.
+    pub async fn flight_vars(&self, credential: &str) -> Result<serde_json::Value, ApiError> {
+        let res = self
+            .http
+            .get(self.url(FLIGHT_LOG_PATH))
+            .bearer_auth(credential)
+            .header("X-Connector-Version", env!("CARGO_PKG_VERSION"))
+            .send()
+            .await?;
+        match res.status().as_u16() {
+            200..=299 => serde_json::from_str(&res.text().await?)
+                .map_err(|_| ApiError::Protocol("flight-log answered no JSON".into())),
+            401 => Err(ApiError::Unauthorized),
+            s => Err(ApiError::Protocol(format!("flight-log answered HTTP {s}"))),
+        }
+    }
+
+    /// Sends one upload of a flight.
+    pub async fn post_flight_log(&self, credential: &str, body: &serde_json::Value) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url(FLIGHT_LOG_PATH))
+            .bearer_auth(credential)
+            .header("X-Connector-Version", env!("CARGO_PKG_VERSION"))
+            .json(body)
+            .send()
+            .await?;
+        let status = res.status().as_u16();
+        let retry_after = retry_after_of(&res);
+        let text = res.text().await?;
+        match status {
+            200..=299 => Ok(()),
+            400 | 413 => Err(ApiError::InvalidBody {
+                path: serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("path")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "?".into()),
+            }),
+            401 => Err(ApiError::Unauthorized),
+            404 => Err(ApiError::NotFound),
+            429 => Err(ApiError::RateLimited { retry_after }),
+            503 if error_code(&text).as_deref() == Some("disabled") => Err(ApiError::Disabled),
+            503 => Err(ApiError::Unavailable { retry_after }),
+            s => Err(ApiError::Protocol(format!("flight-log answered HTTP {s}"))),
+        }
+    }
+
     /// Tells the server to revoke this device. Best effort: sign-out clears
     /// the local credential whatever the answer.
     pub async fn revoke(&self, credential: &str) -> Result<(), ApiError> {
@@ -865,6 +923,7 @@ mod tests {
         let want = Features {
             techlog: true,
             techlog_read: true,
+            ..Default::default()
         };
         assert_eq!(f(both), want);
     }

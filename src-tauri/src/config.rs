@@ -125,6 +125,12 @@ pub struct Cli {
     #[arg(long, requires = "gsx_gate_test")]
     pub watch: bool,
 
+    /// Record what MSFS says around take-offs and landings to PATH (a file, or
+    /// a folder for a name of its own) until Ctrl+C or MSFS closes. Runs
+    /// without tray, pairing or relay (Windows).
+    #[arg(long, value_name = "PATH")]
+    pub flight_record: Option<PathBuf>,
+
     /// Run without the tray: log status to the terminal and pair on the command line.
     #[arg(long)]
     pub headless: bool,
@@ -176,6 +182,8 @@ pub struct Config {
     pub gsx_record: Option<PathBuf>,
     /// The gate test: where it writes, and whether it watches after it.
     pub gsx_gate_test: Option<(PathBuf, bool)>,
+    /// Write a flight recording to this file or folder.
+    pub flight_record: Option<PathBuf>,
     pub offline: bool,
     pub print_frames: bool,
     pub ephemeral: bool,
@@ -223,6 +231,7 @@ impl Config {
             headless: cli.headless,
             gsx_record: cli.gsx_record,
             gsx_gate_test: cli.gsx_gate_test.map(|f| (f, cli.watch)),
+            flight_record: cli.flight_record,
             offline: cli.offline,
             print_frames: cli.print_frames || cli.offline,
             ephemeral: cli.ephemeral,

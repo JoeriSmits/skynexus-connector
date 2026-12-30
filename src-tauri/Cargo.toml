@@ -1,6 +1,6 @@
 [package]
 name = "skynexus-connector"
-version = "0.2.5"
+version = "0.3.0"
 description = "SkyNexus Connector: streams your own simulator aircraft and its traffic to your SkyNexus map"
 authors = ["SkyNexus"]
 edition = "2021"
@@ -57,5 +57,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# A panic still ends the process (`run_log::log_panics` aborts), except in the
+# thread of the flight measurements.
+panic = "unwind"
 strip = true

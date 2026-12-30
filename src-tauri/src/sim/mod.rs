@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::frame::{now_ms, Frame, Own, SimKind, Traffic};
 use rate::{interval_for, RateSelector};
 
+pub mod flight_vars;
 #[cfg(windows)]
 pub mod msfs;
 #[cfg(windows)]

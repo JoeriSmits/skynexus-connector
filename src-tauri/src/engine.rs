@@ -114,7 +114,14 @@ struct Tasks {
     sim: Option<std::thread::JoinHandle<()>>,
     /// Signals when the sign-out revoke finished, so Quit can wait for it.
     revoke_done: Option<std::sync::mpsc::Receiver<()>>,
+    /// Signals when the flight measurements closed their connection.
+    #[cfg(windows)]
+    flight_done: Option<std::sync::mpsc::Receiver<()>>,
 }
+
+/// How long Quit waits for the flight measurements, at most.
+#[cfg(windows)]
+const FLIGHT_WAIT_ON_QUIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long Quit waits for a sign-out revoke still in flight.
 pub const REVOKE_WAIT_ON_QUIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -269,6 +276,10 @@ impl Engine {
         if cfg!(windows) {
             self.start_gsx(GsxProbe::system());
             self.start_scenery();
+        }
+        #[cfg(windows)]
+        if self.cfg.replay.is_none() {
+            self.start_flight();
         }
         match self.store.load() {
             Ok(Some(c)) => {
@@ -483,6 +494,21 @@ impl Engine {
         }
     }
 
+    /// Starts the flight measurements. They wait until the server asks for
+    /// them and MSFS has a flight.
+    #[cfg(windows)]
+    fn start_flight(self: &Arc<Self>) {
+        let cfg = crate::flight::runner::RunnerCfg {
+            api: self.api.clone(),
+            rt: self.rt.clone(),
+            credential: self.credential_tx.subscribe(),
+            features: self.techlog_features.subscribe(),
+            aircraft: self.aircraft.subscribe(),
+            stop: self.stop.clone(),
+        };
+        self.tasks.lock().unwrap().flight_done = crate::flight::runner::start(cfg);
+    }
+
     fn start_relay(self: &Arc<Self>, c: Credential) {
         *self.credential.lock().unwrap() = Some(c.clone());
         self.set_credential(Some(&c));
@@ -633,6 +659,8 @@ impl Engine {
         }
         let revoke = t.revoke_done.take();
         let sim = t.sim.take();
+        #[cfg(windows)]
+        let flight = t.flight_done.take();
         drop(t);
         // Sign out then Quit at once: give the revoke a moment to reach SkyNexus.
         if let Some(rx) = revoke {
@@ -642,6 +670,10 @@ impl Engine {
         }
         if let Some(sim) = sim {
             let _ = sim.join();
+        }
+        #[cfg(windows)]
+        if let Some(rx) = flight {
+            let _ = rx.recv_timeout(FLIGHT_WAIT_ON_QUIT);
         }
     }
 }
@@ -864,6 +896,7 @@ mod tests {
         let both = Features {
             techlog: true,
             techlog_read: true,
+            ..Default::default()
         };
         engine.techlog_features.send_replace(both);
         engine.gsx_features.send_replace(Some((false, false)));

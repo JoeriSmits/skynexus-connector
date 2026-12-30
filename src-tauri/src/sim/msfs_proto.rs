@@ -141,7 +141,7 @@ pub struct Datum {
     pub epsilon: f32,
 }
 
-const fn f64d(name: &'static str, units: &'static str, epsilon: f32) -> Datum {
+pub const fn f64d(name: &'static str, units: &'static str, epsilon: f32) -> Datum {
     Datum {
         name,
         units: Some(units),

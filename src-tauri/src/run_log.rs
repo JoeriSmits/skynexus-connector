@@ -28,7 +28,15 @@ fn utc_now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// From here on a panic leaves a line in the log.
+/// Whether a panic in this thread ends the process, as every panic did when
+/// the release build aborted on one. Only the flight measurements may fail on
+/// their own: nothing else reads or waits for that thread.
+fn is_fatal(thread: Option<&str>) -> bool {
+    thread != Some(crate::flight::THREAD)
+}
+
+/// From here on a panic leaves a line in the log, and ends the process
+/// ([`is_fatal`]).
 pub fn log_panics(dir: Option<PathBuf>) {
     if let Some(dir) = dir {
         let _ = DIR.set(dir);
@@ -51,6 +59,10 @@ pub fn log_panics(dir: Option<PathBuf>) {
             }
         }
         default_hook(info);
+        // The release build unwinds only for the sake of that one thread.
+        if !cfg!(debug_assertions) && is_fatal(std::thread::current().name()) {
+            std::process::abort();
+        }
     }));
 }
 
@@ -146,6 +158,14 @@ mod tests {
             panic_line(None, Some(("lib.rs", 1)), None),
             "panic in thread \"unnamed\" at lib.rs:1: (message not logged)"
         );
+    }
+
+    #[test]
+    fn only_the_flight_measurements_may_fail_alone() {
+        assert!(!is_fatal(Some("flight-watch")));
+        for name in [None, Some("main"), Some("sim-driver"), Some("connector")] {
+            assert!(is_fatal(name));
+        }
     }
 
     #[test]

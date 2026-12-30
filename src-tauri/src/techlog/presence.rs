@@ -285,6 +285,7 @@ mod tests {
         Features {
             techlog: true,
             techlog_read: false,
+            ..Default::default()
         }
     }
 
@@ -463,6 +464,7 @@ mod tests {
         let killed = Features {
             techlog: false,
             techlog_read: true,
+            ..Default::default()
         };
         h.features.send_replace(killed);
         quiet().await;

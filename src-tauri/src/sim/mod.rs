@@ -378,6 +378,8 @@ mod tests {
             fuel_kg: None,
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         }
@@ -393,6 +395,9 @@ mod tests {
             gs_kt: 200.0,
             hdg: 90.0,
             on_ground: None,
+            kind: None,
+            from: None,
+            to: None,
         }]
     }
 

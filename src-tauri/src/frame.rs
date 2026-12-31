@@ -71,6 +71,14 @@ pub struct Own {
     /// not `Frame::t`, the real time, when the pilot flies at another hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zulu_sec: Option<f64>,
+    /// When the sim last loaded a flight or moved the aircraft itself (MSFS
+    /// only), on the clock of `Frame::t`. It stays on every frame after that,
+    /// so a frame that is missed loses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<u64>,
+    /// When the aircraft last crashed (MSFS only), as `placed_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callsign: Option<String>,
     /// The short hash (12 hex) of the TechLog snapshot SkyNexus last
@@ -81,7 +89,7 @@ pub struct Own {
 
 impl Own {
     /// Whether the aircraft moved or changed state since `other`. Fuel, weight,
-    /// the sim clock and `tl` are left out on purpose: an APU burns fuel while parked, and
+    /// the sim clock, `placed_at`, `crashed_at` and `tl` are left out on purpose: an APU burns fuel while parked, and
     /// boarding makes the aircraft heavier; that alone must not lift a parked aircraft off its 5 s heartbeat; a new
     /// TechLog hash is not motion either. They ride along on every frame
     /// that is sent anyway.
@@ -112,6 +120,14 @@ pub struct Traffic {
     pub hdg: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_ground: Option<bool>,
+    /// The ICAO type designator, when the aircraft's files give one (MSFS only).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Departure and destination, for traffic with a schedule (MSFS only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,7 +218,8 @@ impl Frame {
     }
 
     /// Keeps the frame inside the relay's guard: string lengths, and the
-    /// size limit by dropping the farthest traffic first. Own position is
+    /// size limit by dropping first the traffic's details, then the farthest
+    /// traffic. Own position is
     /// never dropped.
     pub fn fit_to_budget(mut self) -> Self {
         let (lat, lon) = (self.own.lat, self.own.lon);
@@ -215,6 +232,17 @@ impl Frame {
             list.retain(|t| valid_position(t.lat, t.lon) && !t.id.is_empty());
             list.sort_by(|a, b| approx_dist2(lat, lon, a.lat, a.lon).total_cmp(&approx_dist2(lat, lon, b.lat, b.lon)));
             list.truncate(MAX_TRAFFIC);
+        }
+        // The details go before any aircraft does.
+        if self.to_json().len() > MAX_FRAME_BYTES {
+            for t in self.traffic.iter_mut().flatten() {
+                (t.from, t.to) = (None, None);
+            }
+        }
+        if self.to_json().len() > MAX_FRAME_BYTES {
+            for t in self.traffic.iter_mut().flatten() {
+                t.kind = None;
+            }
         }
         while self.to_json().len() > MAX_FRAME_BYTES {
             match self.traffic.as_mut() {
@@ -374,6 +402,8 @@ mod tests {
             fuel_kg: None,
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: Some("SNX101".into()),
             tl: None,
         }
@@ -389,6 +419,9 @@ mod tests {
             gs_kt: 180.0,
             hdg: 70.0,
             on_ground: Some(false),
+            kind: None,
+            from: None,
+            to: None,
         }
     }
 
@@ -649,5 +682,41 @@ mod tests {
         assert!(!infer_on_ground(2.0, 140.0));
         assert!(!infer_on_ground(400.0, 20.0));
         assert!(!infer_on_ground(f64::NAN, 0.0));
+    }
+
+    #[test]
+    fn details_go_before_aircraft_when_a_frame_is_too_big() {
+        let mut own = own();
+        own.placed_at = Some(5);
+        let mut f = Frame::new(SimKind::Msfs, 1, own);
+        f.traffic = Some(
+            (0..MAX_TRAFFIC)
+                .map(|i| Traffic {
+                    id: format!("{i:012}"),
+                    callsign: Some("ABCDEFGHIJKL".into()),
+                    lat: 50.12345,
+                    lon: -100.12345,
+                    alt_ft: 39000.0,
+                    gs_kt: 480.0,
+                    hdg: 270.0,
+                    on_ground: Some(false),
+                    kind: Some("A20N".into()),
+                    from: Some("EHAM".into()),
+                    to: Some("EGLC".into()),
+                })
+                .collect(),
+        );
+        let json = f.to_json();
+        assert!(json.contains(r#""type":"A20N","from":"EHAM","to":"EGLC""#));
+        assert!(json.contains(r#""placedAt":5"#) && !json.contains("crashedAt"));
+        assert!(json.len() > MAX_FRAME_BYTES);
+        let mut bare = f.clone();
+        for t in bare.traffic.iter_mut().flatten() {
+            (t.kind, t.from, t.to) = (None, None, None);
+        }
+        let bare = bare.fit_to_budget();
+        let f = f.fit_to_budget();
+        assert!(f.to_json().len() <= MAX_FRAME_BYTES);
+        assert_eq!(f.traffic.unwrap().len(), bare.traffic.unwrap().len());
     }
 }

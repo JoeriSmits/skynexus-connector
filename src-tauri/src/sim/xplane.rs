@@ -103,6 +103,8 @@ impl OwnRaw {
             fuel_kg: self.fuel_kg,
             gw_kg: None,
             zulu_sec: self.zulu_sec,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         })
@@ -162,6 +164,9 @@ impl TcasRaw {
                     hdg: self.psi.get(i).copied().unwrap_or(0.0),
                     // XPMP2 does not fill weight_on_wheels; slow means taxiing.
                     on_ground: Some(gs_kt < 40.0),
+                    kind: None,
+                    from: None,
+                    to: None,
                 })
             })
             .collect()

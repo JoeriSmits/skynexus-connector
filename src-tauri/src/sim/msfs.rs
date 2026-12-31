@@ -19,6 +19,10 @@
 //!   airborne part of a flight costs no more SimConnect traffic than before.
 //! - Traffic: `RequestDataOnSimObjectType` every 2 s for aircraft and
 //!   helicopters within 80 km; answers arrive one object per message.
+//! - What that traffic is and where it flies: its own definition, every
+//!   10 s, joined to the positions by object id.
+//! - A flight that is loaded, an aircraft the sim moves and a crash: system
+//!   events. Their time rides on the frames like the weight.
 //! - Aircraft title: the `TITLE` string in a definition of its own, once
 //!   per second with the changed-only flag (one answer per aircraft loaded),
 //!   for the TechLog presence check.
@@ -64,6 +68,7 @@ type FnRequestDataOnSimObject = unsafe extern "system" fn(Handle, u32, u32, u32,
 type FnRequestDataOnSimObjectType = unsafe extern "system" fn(Handle, u32, u32, u32, u32) -> HResult;
 type FnGetNextDispatch = unsafe extern "system" fn(Handle, *mut *mut u8, *mut u32) -> HResult;
 type FnGetLastSentPacketId = unsafe extern "system" fn(Handle, *mut u32) -> HResult;
+type FnSubscribeToSystemEvent = unsafe extern "system" fn(Handle, u32, *const c_char) -> HResult;
 type FnRequestSystemState = unsafe extern "system" fn(Handle, u32, *const c_char) -> HResult;
 
 const S_OK: HResult = 0;
@@ -90,6 +95,7 @@ struct Api {
     request_data_on_sim_object: FnRequestDataOnSimObject,
     request_data_on_sim_object_type: FnRequestDataOnSimObjectType,
     request_system_state: FnRequestSystemState,
+    subscribe_to_system_event: FnSubscribeToSystemEvent,
     get_next_dispatch: FnGetNextDispatch,
     get_last_sent_packet_id: FnGetLastSentPacketId,
 }
@@ -104,6 +110,14 @@ pub struct MsfsSim {
     /// The mode the current own-aircraft request was made for.
     requested: RateMode,
     traffic: TrafficAssembler,
+    details: DetailsBook,
+    /// As `gsx_defined`, of the traffic's details.
+    details_defined: bool,
+    next_details_request: Instant,
+    /// When the sim last loaded a flight or moved the aircraft (epoch ms).
+    placed_at: Option<u64>,
+    /// When the aircraft last crashed (epoch ms).
+    crashed_at: Option<u64>,
     own: Option<Own>,
     /// The loaded aircraft's `TITLE`; None outside a flight.
     title: Option<String>,
@@ -158,6 +172,9 @@ fn load(lib: &Library) -> Result<Api, String> {
             )?),
             request_system_state: std::mem::transmute::<*const c_void, FnRequestSystemState>(sym(
                 b"SimConnect_RequestSystemState\0",
+            )?),
+            subscribe_to_system_event: std::mem::transmute::<*const c_void, FnSubscribeToSystemEvent>(sym(
+                b"SimConnect_SubscribeToSystemEvent\0",
             )?),
             get_next_dispatch: std::mem::transmute::<*const c_void, FnGetNextDispatch>(sym(
                 b"SimConnect_GetNextDispatch\0",
@@ -299,6 +316,11 @@ impl MsfsSim {
             rate: RateSelector::default(),
             requested: RateMode::Air,
             traffic: TrafficAssembler::default(),
+            details: DetailsBook::default(),
+            details_defined: false,
+            next_details_request: Instant::now(),
+            placed_at: None,
+            crashed_at: None,
             own: None,
             title: None,
             extras: SimExtras::default(),
@@ -323,8 +345,40 @@ impl MsfsSim {
         sim.weight_defined = sim.define_optional(DEF_WEIGHT, &WEIGHT_DATUMS);
         sim.deicing_defined = sim.define_optional(DEF_DEICING, &DEICING_DATUMS);
         sim.clock_defined = sim.define_optional(DEF_CLOCK, &CLOCK_DATUMS);
+        sim.details_defined = sim.define_optional(DEF_DETAILS, &DETAILS_DATUMS);
         sim.request_slow();
+        sim.subscribe_events();
         Ok(sim)
+    }
+
+    /// Without one of these events the sim's own moves are only seen in the
+    /// positions, as before.
+    fn subscribe_events(&mut self) {
+        for (id, name) in SYSTEM_EVENTS {
+            let c_name = CString::new(name).expect("no NUL");
+            // SAFETY: open handle, our own event id, NUL-terminated name that
+            // lives until the call returns.
+            let hr = unsafe { (self.api.subscribe_to_system_event)(self.handle, id, c_name.as_ptr()) };
+            if hr != S_OK {
+                log::debug!("msfs: event {name} unavailable ({hr:#x})");
+            }
+        }
+    }
+
+    /// Asks what the traffic is; a failure leaves it unknown.
+    fn request_details(&mut self) {
+        for (req, kind) in [
+            (REQ_DETAILS_AIRCRAFT, SIMOBJECT_TYPE_AIRCRAFT),
+            (REQ_DETAILS_HELICOPTER, SIMOBJECT_TYPE_HELICOPTER),
+        ] {
+            // SAFETY: open handle, our own ids, radius inside the API maximum.
+            let hr = unsafe {
+                (self.api.request_data_on_sim_object_type)(self.handle, req, DEF_DETAILS, TRAFFIC_RADIUS_M, kind)
+            };
+            if hr != S_OK {
+                log::debug!("msfs: request {req} failed ({hr:#x})");
+            }
+        }
     }
 
     /// A definition the rest does without.
@@ -498,6 +552,11 @@ impl Sim for MsfsSim {
             self.request_periodic()?;
             self.next_traffic_request = now + TRAFFIC_EVERY;
         }
+        if self.details_defined && now >= self.next_details_request {
+            self.request_details();
+            self.details.forget_old(now);
+            self.next_details_request = now + DETAILS_EVERY;
+        }
         let mut own_changed = false;
         // The weight or the clock.
         let mut reading_changed = false;
@@ -559,11 +618,24 @@ impl Sim for MsfsSim {
                 }
                 RECV_ID_SIMOBJECT_DATA_BYTYPE => {
                     if let Some(od) = parse_object_data(msg) {
-                        if let Some(s) = self.traffic.push(&od, now) {
+                        if od.define_id == DEF_DETAILS {
+                            self.details.push(&od, now);
+                        } else if let Some(s) = self.traffic.push(&od, now) {
                             snapshot = Some(s);
                         }
                     }
                 }
+                RECV_ID_EVENT | RECV_ID_EVENT_FILENAME => match parse_event(msg) {
+                    Some(EVENT_FLIGHT_LOADED | EVENT_POSITION_CHANGED) => {
+                        log::debug!("msfs: the sim placed the aircraft");
+                        self.placed_at = Some(now_ms());
+                    }
+                    Some(EVENT_CRASHED) => {
+                        log::debug!("msfs: crashed");
+                        self.crashed_at = Some(now_ms());
+                    }
+                    _ => {}
+                },
                 RECV_ID_SYSTEM_STATE => {
                     if let Some((REQ_SIM_STATE, value)) = parse_system_state(msg) {
                         let flying = value == 1;
@@ -584,6 +656,7 @@ impl Sim for MsfsSim {
                                 self.zulu_sec = None;
                                 self.deicing_type = None;
                                 self.traffic = TrafficAssembler::default();
+                                self.details = DetailsBook::default();
                             }
                             self.in_flight = Some(flying);
                         }
@@ -620,8 +693,13 @@ impl Sim for MsfsSim {
         };
         own.gw_kg = self.gw_kg;
         own.zulu_sec = self.zulu_sec;
+        own.placed_at = self.placed_at;
+        own.crashed_at = self.crashed_at;
         let mut f = Frame::new(SimKind::Msfs, now_ms(), own.clone());
-        f.traffic = snapshot.map(|t| drop_own_echo(t, &own));
+        f.traffic = snapshot.map(|mut t| {
+            self.details.fill(&mut t);
+            drop_own_echo(t, &own)
+        });
         Ok(Some(f))
     }
 }

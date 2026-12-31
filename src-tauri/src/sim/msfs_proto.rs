@@ -36,6 +36,8 @@ pub const RECV_ID_NULL: u32 = 0;
 pub const RECV_ID_EXCEPTION: u32 = 1;
 pub const RECV_ID_OPEN: u32 = 2;
 pub const RECV_ID_QUIT: u32 = 3;
+pub const RECV_ID_EVENT: u32 = 4;
+pub const RECV_ID_EVENT_FILENAME: u32 = 6;
 pub const RECV_ID_SIMOBJECT_DATA: u32 = 8;
 pub const RECV_ID_SIMOBJECT_DATA_BYTYPE: u32 = 9;
 pub const RECV_ID_SYSTEM_STATE: u32 = 15;
@@ -47,7 +49,9 @@ pub const SYSTEM_STATE_SIM: &str = "Sim";
 
 // SIMCONNECT_DATATYPE
 pub const DATATYPE_FLOAT64: u32 = 4;
+pub const DATATYPE_STRING8: u32 = 5;
 pub const DATATYPE_STRING32: u32 = 6;
+pub const DATATYPE_STRING64: u32 = 7;
 pub const DATATYPE_STRING256: u32 = 9;
 
 // SIMCONNECT_PERIOD
@@ -128,10 +132,28 @@ pub const DEF_DEICING: u32 = 6;
 pub const REQ_DEICING: u32 = 8;
 pub const DEF_CLOCK: u32 = 7;
 pub const REQ_CLOCK: u32 = 9;
+pub const DEF_DETAILS: u32 = 8;
+pub const REQ_DETAILS_AIRCRAFT: u32 = 10;
+pub const REQ_DETAILS_HELICOPTER: u32 = 11;
+
+// Our ids of the sim's system events.
+pub const EVENT_FLIGHT_LOADED: u32 = 1;
+pub const EVENT_POSITION_CHANGED: u32 = 2;
+pub const EVENT_CRASHED: u32 = 3;
+/// The events that say the sim, not the pilot, moved the aircraft, and a crash.
+pub const SYSTEM_EVENTS: [(u32, &str); 3] = [
+    (EVENT_FLIGHT_LOADED, "FlightLoaded"),
+    (EVENT_POSITION_CHANGED, "PositionChanged"),
+    (EVENT_CRASHED, "Crashed"),
+];
 
 /// Traffic radius in metres (the API maximum is 200 000).
 pub const TRAFFIC_RADIUS_M: u32 = 80_000;
 pub const TRAFFIC_EVERY: Duration = Duration::from_secs(2);
+/// What traffic is and where it goes hardly ever changes.
+pub const DETAILS_EVERY: Duration = Duration::from_secs(10);
+/// Details of an aircraft that did not come again for this long are dropped.
+const DETAILS_KEPT: Duration = Duration::from_secs(60);
 
 /// A datum: simvar name, units, type, epsilon for the changed-only flag.
 pub struct Datum {
@@ -190,6 +212,94 @@ pub const TRAFFIC_DATUMS: [Datum; 8] = [
     ATC_ID,
 ];
 pub const TRAFFIC_DATA_LEN: usize = 7 * 8 + 32;
+
+/// What traffic is and where it flies, in a definition of its own: one that
+/// is refused or comes short costs no positions.
+pub const DETAILS_DATUMS: [Datum; 3] = [
+    text("ATC MODEL", DATATYPE_STRING64),
+    text("AI TRAFFIC FROMAIRPORT", DATATYPE_STRING8),
+    text("AI TRAFFIC TOAIRPORT", DATATYPE_STRING8),
+];
+pub const DETAILS_DATA_LEN: usize = 64 + 8 + 8;
+
+const fn text(name: &'static str, datatype: u32) -> Datum {
+    Datum {
+        name,
+        units: None,
+        datatype,
+        epsilon: 0.0,
+    }
+}
+
+/// An aircraft's type and route, as far as the sim knows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Details {
+    pub kind: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// None for a block of another size: a sim leaves a refused datum out, and
+/// everything behind it would be read as another.
+pub fn decode_details(d: &[u8]) -> Option<Details> {
+    if d.len() != DETAILS_DATA_LEN {
+        return None;
+    }
+    let airport = |off| {
+        str_at(d, off, 8)
+            .map(|s| s.to_ascii_uppercase())
+            .filter(|s| s.len() == 4 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+    };
+    Some(Details {
+        kind: str_at(d, 0, 64).and_then(|s| type_designator(&s)),
+        from: airport(64),
+        to: airport(72),
+    })
+}
+
+/// The ICAO type designator in an `ATC MODEL`: plain ("A20N"), or inside the
+/// name of a translated text ("TT:ATCCOM.AC_MODEL_A320.0.text", with a space
+/// or an underscore). None for anything that does not look like one
+/// ("A320neo", "738"): the map then draws its standard aircraft.
+pub fn type_designator(model: &str) -> Option<String> {
+    let s = model.trim().to_ascii_uppercase();
+    let s = match s.split_once("AC_MODEL") {
+        Some((_, rest)) => rest.trim_start_matches(['_', ' ']).split('.').next()?.trim(),
+        None => s.trim_start_matches("$$:").trim(),
+    };
+    let ok = (2..=4).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    ok.then(|| s.to_string())
+}
+
+/// The latest details per sim object.
+#[derive(Debug, Default)]
+pub struct DetailsBook(HashMap<u32, (Details, Instant)>);
+
+impl DetailsBook {
+    pub fn push(&mut self, msg: &ObjectData<'_>, now: Instant) {
+        if msg.object_id == USER_OBJECT_IN_BYTYPE {
+            return;
+        }
+        if let Some(d) = decode_details(msg.data) {
+            self.0.insert(msg.object_id, (d, now));
+        }
+    }
+
+    pub fn forget_old(&mut self, now: Instant) {
+        self.0.retain(|_, (_, at)| now.duration_since(*at) <= DETAILS_KEPT);
+    }
+
+    pub fn fill(&self, traffic: &mut [Traffic]) {
+        for t in traffic {
+            let known = t.id.parse().ok().and_then(|id: u32| self.0.get(&id));
+            if let Some((d, _)) = known {
+                (t.kind, t.from, t.to) = (d.kind.clone(), d.from.clone(), d.to.clone());
+            }
+        }
+    }
+}
 
 /// The loaded aircraft's title (for example "FenixA320 Fenix House Livery"),
 /// in a definition of its own: asked once per second with the changed-only
@@ -349,6 +459,12 @@ pub fn parse_exception(b: &[u8]) -> Option<(u32, u32, u32)> {
     Some((u32_at(b, 12)?, u32_at(b, 16)?, u32_at(b, 20)?))
 }
 
+/// `SIMCONNECT_RECV_EVENT` (and `_FILENAME`, which adds to its end):
+/// uGroupID, uEventID, dwData. The event's id.
+pub fn parse_event(b: &[u8]) -> Option<u32> {
+    u32_at(b, 16)
+}
+
 /// `SIMCONNECT_RECV_SYSTEM_STATE`: dwRequestID, dwInteger (then fFloat and
 /// szString, unused here).
 pub fn parse_system_state(b: &[u8]) -> Option<(u32, u32)> {
@@ -379,6 +495,9 @@ pub fn decode_own(d: &[u8]) -> Option<Own> {
         gw_kg: None,
         // As the weight ([`decode_clock`]).
         zulu_sec: None,
+        // Come as events ([`SYSTEM_EVENTS`]).
+        placed_at: None,
+        crashed_at: None,
         callsign: str_at(d, 10 * 8, 32),
         tl: None,
     })
@@ -406,6 +525,10 @@ pub fn decode_traffic(object_id: u32, d: &[u8]) -> Option<Traffic> {
         gs_kt,
         hdg: v(4)?,
         on_ground: Some(on_ground),
+        // Come on their own ([`DetailsBook`]).
+        kind: None,
+        from: None,
+        to: None,
     })
 }
 
@@ -486,6 +609,72 @@ pub(crate) mod tests {
         }
         m.extend_from_slice(data);
         m
+    }
+
+    fn details_block(model: &str, from: &str, to: &str) -> Vec<u8> {
+        let mut d = Vec::new();
+        for (s, len) in [(model, 64), (from, 8), (to, 8)] {
+            let mut field = vec![0u8; len];
+            field[..s.len()].copy_from_slice(s.as_bytes());
+            d.extend(field);
+        }
+        d
+    }
+
+    #[test]
+    fn a_type_is_read_from_every_form_or_not_at_all() {
+        for (model, want) in [
+            ("A20N", Some("A20N")),
+            (" b738 ", Some("B738")),
+            ("TT:ATCCOM.AC_MODEL_A320.0.text", Some("A320")),
+            ("TT:ATCCOM.AC_MODEL B78X.0.text", Some("B78X")),
+            ("ATCCOM.AC_MODEL C172.0.text", Some("C172")),
+            ("$$:DH8D", Some("DH8D")),
+            ("A320neo", None),
+            ("738", None),
+            ("TT:ATCCOM.AC_MODEL_.0.text", None),
+            ("<b>", None),
+            ("", None),
+        ] {
+            assert_eq!(type_designator(model).as_deref(), want, "{model}");
+        }
+    }
+
+    #[test]
+    fn details_join_their_aircraft_and_age_out() {
+        let now = Instant::now();
+        let mut book = DetailsBook::default();
+        let push = |book: &mut DetailsBook, obj: u32, data: &[u8]| {
+            let m = object_message(9, REQ_DETAILS_AIRCRAFT, obj, DEF_DETAILS, 1, 1, data);
+            book.push(&parse_object_data(&m).unwrap(), now);
+        };
+        push(&mut book, 7, &details_block("A20N", "EHAM", "eglc"));
+        push(&mut book, 8, &details_block("", "", "X"));
+        // A datum refused: the block is short, and none of it is read.
+        push(&mut book, 9, &details_block("A20N", "EHAM", "EGLC")[..72]);
+        push(&mut book, USER_OBJECT_IN_BYTYPE, &details_block("A20N", "EHAM", "EGLC"));
+
+        let block = traffic_block(50.0, 200.0, 0.0, 9000.0, "KLM1");
+        let mut list: Vec<Traffic> = [7, 8, 9, 10]
+            .iter()
+            .filter_map(|id| decode_traffic(*id, &block))
+            .collect();
+        book.fill(&mut list);
+        let of = |t: &Traffic| (t.kind.clone(), t.from.clone(), t.to.clone());
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(of(&list[0]), (s("A20N"), s("EHAM"), s("EGLC")));
+        assert!(list[1..].iter().all(|t| of(t) == (None, None, None)));
+
+        book.forget_old(now + DETAILS_KEPT + Duration::from_secs(1));
+        assert!(book.0.is_empty());
+    }
+
+    #[test]
+    fn an_event_gives_its_id() {
+        let words = |list: &[u32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let m = words(&[24, 6, RECV_ID_EVENT, UNUSED, EVENT_CRASHED, 0]);
+        assert_eq!(parse_event(&m), Some(EVENT_CRASHED));
+        assert_eq!(parse_event(&m[..16]), None);
     }
 
     #[test]
@@ -735,6 +924,9 @@ pub(crate) mod tests {
             gs_kt: 0.0,
             hdg: 0.0,
             on_ground: None,
+            kind: None,
+            from: None,
+            to: None,
         };
         let kept = drop_own_echo(vec![at(10.0, 380.0), at(50.0, 364.0), at(10.0, 1000.0)], &own);
         assert_eq!(kept.len(), 2, "10 m and 16 ft away is the own aircraft");

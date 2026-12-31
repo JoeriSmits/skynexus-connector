@@ -774,6 +774,8 @@ mod tests {
             fuel_kg: Some(4_000.0),
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         };
@@ -846,6 +848,8 @@ mod tests {
             fuel_kg: None,
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         };

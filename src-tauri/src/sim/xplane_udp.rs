@@ -142,6 +142,9 @@ impl UdpState {
                     gs_kt,
                     hdg: f[3].unwrap_or(0.0),
                     on_ground: Some(gs_kt < 40.0),
+                    kind: None,
+                    from: None,
+                    to: None,
                 })
             })
             .collect()

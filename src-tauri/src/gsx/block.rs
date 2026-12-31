@@ -1075,6 +1075,8 @@ mod tests {
             fuel_kg: None,
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         };
@@ -1120,6 +1122,9 @@ mod tests {
                     gs_kt: 180.0,
                     hdg: 70.0,
                     on_ground: Some(false),
+                    kind: None,
+                    from: None,
+                    to: None,
                 })
                 .collect(),
         );

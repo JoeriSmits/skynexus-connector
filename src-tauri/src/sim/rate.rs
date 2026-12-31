@@ -92,6 +92,8 @@ mod tests {
             fuel_kg: None,
             gw_kg: None,
             zulu_sec: None,
+            placed_at: None,
+            crashed_at: None,
             callsign: None,
             tl: None,
         }
